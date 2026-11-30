@@ -400,7 +400,7 @@ class ProjectBoard(QWidget):
         return sum(len(lane.rows) for lane in self._displayed_lanes())
 
     def project_has_focus(self, project_id):
-        focus = self.focusWidget()
+        focus = self.window().focusWidget()
         return focus is not None and any(
             focus in (lane.rows.get(project_id), lane.actions.get(project_id))
             for lane in self._displayed_lanes()

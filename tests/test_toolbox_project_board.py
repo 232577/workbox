@@ -133,6 +133,18 @@ def test_inline_detail_keeps_card_focus_when_project_moves_to_another_column(boa
     assert panel.document_pane.project_id == project_id
 
 
+def test_inline_detail_refresh_keeps_focus_in_the_search_field(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名开发中项目']
+    card = panel.project_board.lanes['待开发'].rows[project_id]
+    card.click()
+    card.setFocus()
+    panel.search.setFocus()
+    panel.service.set_status(project_id, '待交付')
+    panel.refresh()
+    assert panel.focusWidget() is panel.search
+
+
 def test_all_projects_is_a_board_filter_and_project_navigation_returns_to_it(board_panel):
     panel, ids = board_panel
     project_id = ids['匿名待交付项目']
