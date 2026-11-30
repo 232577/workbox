@@ -2,7 +2,8 @@
 
 from collections import Counter
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -17,6 +18,7 @@ _LANES = (
     ('待交付', ('待交付',)),
     ('已完成', ('已交付',)),
 )
+_SELECTION_MODIFIERS = Qt.ControlModifier | Qt.ShiftModifier
 
 
 def _label(text, name):
@@ -34,6 +36,10 @@ def _original_batch(project):
 
 class ProjectTitle(QPushButton):
     drag_requested = Signal(int, object)
+    activation_requested = Signal(int, object)
+    select_all_requested = Signal()
+    copy_requested = Signal()
+    context_requested = Signal(int, object)
 
     def __init__(self, project_id, name, urgency, *, draggable):
         super().__init__()
@@ -47,6 +53,8 @@ class ProjectTitle(QPushButton):
         self._project_id = project_id
         self._drag_enabled = draggable
         self._press = None
+        self._modifiers = Qt.NoModifier
+        self.clicked.connect(lambda: self.activation_requested.emit(self._project_id, self._modifiers))
         row = QHBoxLayout(self)
         row.setContentsMargins(7, 5, 6, 5)
         row.setSpacing(4)
@@ -61,13 +69,46 @@ class ProjectTitle(QPushButton):
             row.addWidget(badge, 0, Qt.AlignVCenter)
 
     def mousePressEvent(self, event):
-        if self._drag_enabled and event.button() == Qt.LeftButton:
+        if (self._drag_enabled and event.button() == Qt.LeftButton
+                and not event.modifiers() & _SELECTION_MODIFIERS):
             self._press = event.position().toPoint()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._press = None
-        super().mouseReleaseEvent(event)
+        self._modifiers = event.modifiers()
+        try:
+            super().mouseReleaseEvent(event)
+        finally:
+            self._modifiers = Qt.NoModifier
+
+    def nextCheckState(self):
+        # 选中状态由看板统一更新，避免普通按钮点击先反转勾选状态。
+        pass
+
+    def keyPressEvent(self, event):
+        modifiers = event.modifiers()
+        if event.matches(QKeySequence.Copy):
+            self.copy_requested.emit()
+        elif event.key() == Qt.Key_A and modifiers == Qt.ControlModifier:
+            self.select_all_requested.emit()
+        elif event.key() == Qt.Key_Menu or (event.key() == Qt.Key_F10 and modifiers == Qt.ShiftModifier):
+            self.context_requested.emit(self._project_id, self.mapToGlobal(self.rect().center()))
+        else:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+
+    def keyReleaseEvent(self, event):
+        self._modifiers = event.modifiers()
+        try:
+            super().keyReleaseEvent(event)
+        finally:
+            self._modifiers = Qt.NoModifier
+
+    def contextMenuEvent(self, event):
+        self.context_requested.emit(self._project_id, event.globalPos())
+        event.accept()
 
     def mouseMoveEvent(self, event):
         if (self._press is not None and event.buttons() & Qt.LeftButton
@@ -161,6 +202,7 @@ class ProjectLane(QFrame):
             return
         self._signature = signature
         bar = self.scroll.verticalScrollBar()
+        selected_ids = set(board.selected_ids)
         scroll_position = bar.value()
         anchor = self._scroll_anchor()
         focus = QApplication.focusWidget()
@@ -202,8 +244,11 @@ class ProjectLane(QFrame):
                 layout.addWidget(batch_frame)
             for pid, name, urgency, status, archived, _ in group:
                 title = ProjectTitle(pid, name, urgency, draggable=status != '待开发' and not archived)
-                title.setChecked(pid == board.selected_id)
-                title.clicked.connect(lambda _checked=False, value=pid: board.select(value))
+                title.setChecked(pid in selected_ids)
+                title.activation_requested.connect(board.select)
+                title.select_all_requested.connect(board.select_all)
+                title.copy_requested.connect(board.copy_requested)
+                title.context_requested.connect(board.open_context)
                 title.drag_requested.connect(board.file_drag_requested)
                 self.rows[pid] = title
                 if status == '待交付' and not archived:
@@ -238,11 +283,16 @@ class ProjectBoard(QWidget):
     project_requested = Signal(int)
     delivery_requested = Signal(int)
     file_drag_requested = Signal(int, object)
+    selection_changed = Signal()
+    copy_requested = Signal()
+    context_requested = Signal(int, object)
 
     def __init__(self):
         super().__init__()
         self.setAccessibleName('项目看板')
-        self.selected_id = None
+        self.selected_ids = ()
+        self._selection_anchor = None
+        self._single_selection = False
         self.busy = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -291,18 +341,78 @@ class ProjectBoard(QWidget):
             QPushButton#projectBoardDeliver:disabled { color: %(disabled)s; background: %(disabled_bg)s; }
         ''' % tokens())
 
-    def update_projects(self, projects):
+    def update_projects(self, projects, *, single_selection=False):
+        self._single_selection = single_selection
         duplicates = Counter(project['name'] for project in projects)
         for name, states in _LANES:
             rows = [project for project in projects if project['status'] in states]
             self.lanes[name].update_projects(rows, duplicates, self, group_batches=name == '待开发')
+        visible_ids = self._visible_ids()
+        previous_selection = set(self.selected_ids)
+        selected_ids = tuple(pid for pid in visible_ids if pid in previous_selection)
+        self._set_selection(selected_ids[:1] if single_selection else selected_ids)
+        if self._selection_anchor not in visible_ids:
+            self._selection_anchor = next(iter(self.selected_ids), None)
 
-    def select(self, project_id):
-        self.selected_id = project_id
+    def _visible_ids(self):
+        return tuple(pid for lane in self.lanes.values() for pid in lane.rows)
+
+    def _set_selection(self, project_ids):
+        if self.selected_ids == project_ids:
+            return
+        self.selected_ids = project_ids
+        selected = set(project_ids)
         for lane in self.lanes.values():
             for row_id, title in lane.rows.items():
-                title.setChecked(row_id == project_id)
-        self.project_requested.emit(project_id)
+                title.setChecked(row_id in selected)
+        self.selection_changed.emit()
+
+    def select(self, project_id, modifiers=Qt.NoModifier):
+        visible_ids = self._visible_ids()
+        if project_id not in visible_ids:
+            return
+        if self._single_selection or not modifiers & _SELECTION_MODIFIERS:
+            self._selection_anchor = project_id
+            self._set_selection((project_id,))
+            self.project_requested.emit(project_id)
+        elif modifiers & Qt.ShiftModifier:
+            anchor = self._selection_anchor if self._selection_anchor in visible_ids else project_id
+            start, end = sorted((visible_ids.index(anchor), visible_ids.index(project_id)))
+            selected = set(visible_ids[start:end + 1])
+            if modifiers & Qt.ControlModifier:
+                selected.update(self.selected_ids)
+            self._set_selection(tuple(pid for pid in visible_ids if pid in selected))
+        else:
+            self._selection_anchor = project_id
+            selected = set(self.selected_ids) ^ {project_id}
+            self._set_selection(tuple(pid for pid in visible_ids if pid in selected))
+
+    def select_all(self):
+        if not self._single_selection:
+            self._set_selection(self._visible_ids())
+
+    def clear_selection(self):
+        self._selection_anchor = None
+        self._set_selection(())
+
+    def focus_project(self, project_id):
+        for lane in self.lanes.values():
+            title = lane.rows.get(project_id)
+            if title is not None:
+                if project_id not in self.selected_ids:
+                    self._selection_anchor = project_id
+                    self._set_selection((project_id,))
+                viewport = lane.scroll.viewport()
+                bounds = QRect(title.mapTo(viewport, QPoint()), title.size())
+                if not viewport.rect().intersects(bounds):
+                    lane.scroll.ensureWidgetVisible(title, 0, 0)
+                title.setFocus(Qt.OtherFocusReason)
+                return True
+        return False
+
+    def open_context(self, project_id, position):
+        if self.focus_project(project_id):
+            self.context_requested.emit(project_id, position)
 
     def set_busy(self, busy):
         self.busy = busy

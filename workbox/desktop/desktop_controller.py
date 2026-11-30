@@ -1129,7 +1129,7 @@ class FloatingController(QObject):
             message = '已移入历史文稿，以后交付仅包含当前文件。可在文件操作中查看历史文稿。'
         elif isinstance(worker.result, dict) and worker.result.get('operation') in ('rename', 'merge'):
             message = worker.result.get('message') or '项目变更已完成。'
-            if len(self.panel.project_list.selectedItems()) <= 1:
+            if len(self.panel.selected_project_ids()) <= 1:
                 changed_project_id = worker.result.get('project_id')
                 keep_project_detail = self.panel._project_detail_open
         elif isinstance(worker.result, dict) and 'deleted_project_ids' in worker.result:
@@ -1187,9 +1187,7 @@ class FloatingController(QObject):
         else:
             self.refresh()
         if changed_project_id and self.panel.tabs.currentIndex() == 0:
-            focused = self.panel.focus_visible_project(changed_project_id)
-            if focused and keep_project_detail:
-                self.panel.show_project_detail()
+            self.panel.focus_visible_project(changed_project_id, open_detail=keep_project_detail)
         if not self.queue and self.errors:
             if len(self.errors) == 1:
                 message = f'处理失败：{worker.error or self.errors[0]}'
