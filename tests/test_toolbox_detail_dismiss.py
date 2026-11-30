@@ -19,7 +19,7 @@ def detail_panel(tmp_path):
     for pid in (first, second):
         service.set_status(pid, '待交付')
         workspace = Path(service.workspaces.get_workspace(pid)['path'])
-        (workspace / '核验材料.txt').write_text('核验材料', encoding='utf-8')
+        (workspace / f'核验材料-{pid}.txt').write_text('核验材料', encoding='utf-8')
     panel = CompactPanel(service, project_board_default=True)
     panel.resize(660, 480)
     panel.show()
@@ -78,6 +78,25 @@ def test_detail_controls_and_file_rows_keep_their_normal_clicks(detail_panel):
     QTest.mouseDClick(lane.rows[second], Qt.LeftButton)
     assert panel.document_side.isVisible() and panel.document_pane.project_id == second
     assert lane.rows[second].isChecked() and not lane.rows[first].isChecked()
+
+
+def test_one_click_switches_to_the_new_projects_documents(detail_panel):
+    panel, lane, first, second = detail_panel
+    table = panel.document_pane.table
+    assert table.findItems(f'核验材料-{first}.txt', Qt.MatchExactly)
+    opened = QSignalSpy(panel.workspace_requested)
+
+    QTest.mouseClick(lane.rows[second], Qt.LeftButton)
+
+    assert panel.document_side.isVisible() and panel.document_pane.project_id == second
+    for _ in range(200):
+        QApplication.processEvents()
+        if table.findItems(f'核验材料-{second}.txt', Qt.MatchExactly):
+            break
+        sleep(0.01)
+    assert table.findItems(f'核验材料-{second}.txt', Qt.MatchExactly)
+    assert not table.findItems(f'核验材料-{first}.txt', Qt.MatchExactly)
+    assert opened.count() == 0
 
 
 def test_escape_applies_to_the_board_without_capturing_search_or_menu(detail_panel):

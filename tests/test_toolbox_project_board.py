@@ -88,7 +88,7 @@ def test_return_opens_the_focused_card_and_space_selects_it(board_panel):
     assert panel.document_pane.project_id == project_id
 
 
-def test_board_keeps_selected_lane_and_replaces_details_on_the_next_double_click(board_panel):
+def test_board_keeps_selected_lane_and_replaces_open_details_on_one_click(board_panel):
     panel, ids = board_panel
     lanes = panel.project_board.lanes
     pending, finished = lanes['待开发'], lanes['已完成']
@@ -98,12 +98,14 @@ def test_board_keeps_selected_lane_and_replaces_details_on_the_next_double_click
     assert pending.isVisible()
     assert pending.geometry().right() < panel.document_side.geometry().left()
     assert panel.document_pane.project_id == first
-    QTest.mouseClick(pending.rows[second], Qt.LeftButton)
-    assert pending.rows[second].isChecked()
+    QTest.mouseClick(pending.rows[second], Qt.LeftButton, Qt.ControlModifier)
     assert panel.document_pane.project_id == first
-    QTest.mouseDClick(pending.rows[second], Qt.LeftButton)
+    assert set(panel.selected_project_ids()) == {first, second}
+    QTest.mouseClick(pending.rows[second], Qt.LeftButton)
     assert panel.document_pane.project_id == second
-    assert pending.rows[second].isChecked()
+    assert panel.current_project['id'] == second
+    assert pending.rows[second].isChecked() and not pending.rows[first].isChecked()
+    assert pending.isVisible() and panel.document_side.isVisible()
     QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
 
     QTest.mouseDClick(finished.rows[ids['匿名已交付项目']], Qt.LeftButton)

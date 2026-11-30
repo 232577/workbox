@@ -833,6 +833,7 @@ class CompactPanel(DropSurface, QWidget):
         pl.addWidget(self.project_view_header)
         self.project_board = ProjectBoard()
         self.project_board.project_requested.connect(self.open_board_project)
+        self.project_board.project_title_clicked.connect(self.switch_board_project)
         self.project_board.delivery_requested.connect(self.deliver_from_board)
         self.project_board.file_drag_requested.connect(self._drag_from_board)
         self.project_board.context_requested.connect(self.show_project_context_menu)
@@ -2730,6 +2731,10 @@ class CompactPanel(DropSurface, QWidget):
         self.tabs.setCurrentIndex(0)
         if self._project_board_mode and self._project_detail_open:
             self.show_project_queue()
+
+    def switch_board_project(self, project_id):
+        if self._project_detail_open and project_id != self.document_pane.project_id:
+            self.open_board_project(project_id)
 
     def open_board_project(self, project_id):
         row = self._project_rows.get(project_id)

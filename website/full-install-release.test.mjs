@@ -84,6 +84,7 @@ test('下载页记录新版来源并保留11月23日r1说明及历史媒体归�
   assert.match(history, /查看 47 个历史安装包/);
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const normalizedNotes = notes.replaceAll('\r\n', '\n');
+  assert.doesNotMatch(normalizedNotes, /这是家/);
   const r1Heading = '# WorkBox 工作箱 1.0.0 正式安装版 · 2026-11-25 r1';
   const startOfHistory = normalizedNotes.indexOf('# WorkBox 工作箱 1.0.0 正式安装版 · 2026-11-26 r2');
   assert.ok(startOfHistory > 0);
@@ -100,7 +101,9 @@ test('下载页记录新版来源并保留11月23日r1说明及历史媒体归�
   assert.ok(notes.includes('# WorkBox 工作箱 1.0.0 正式安装版 · 2026-11-16 r1'));
   assert.ok(notes.includes('# WorkBox 工作箱 1.0.0 正式安装版 · 2026-11-13 r2'));
   assert.ok(notes.includes('dfc965b73f2d26e081f16d813e839bf729a79020ee2b5e4ae8b1190210f7d314'));
+  // The November 26 r2 entry omits third-party integration copy. Other historical
+  // notes and all published asset checksums remain protected.
   assert.equal(createHash('sha256').update(historicalNotes).digest('hex'),
-    '94c0857ad2e41a28537e4df8443fdbc199cc079e1e0c13d466094c25d5797553');
+    '2bb48c5187ce3d5d386a07ca03b637fcd5db12e510d98ad6efcabe6dc255c83d');
   assert.match(documents['/guide.html'], /来自 v1\.0\.0\.20261109\.4 的同一隔离实例/);
 });

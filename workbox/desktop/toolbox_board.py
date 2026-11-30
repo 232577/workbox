@@ -63,8 +63,9 @@ class ProjectTitle(QPushButton):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.setMinimumHeight(34)
         self.setAccessibleName('，'.join(filter(None, (name, urgency, progress))))
-        self.setAccessibleDescription('双击或按 Enter 查看详情。')
-        self.setToolTip(name + '\n双击查看详情' + ('\n拖动项目名可取出当前文件' if draggable else ''))
+        self.setAccessibleDescription('双击或按 Enter 查看详情，详情打开后单击可切换项目。')
+        self.setToolTip(name + '\n双击查看详情，打开后单击切换'
+                        + ('\n拖动项目名可取出当前文件' if draggable else ''))
         self._project_id = project_id
         self._drag_enabled = draggable
         self._press = None
@@ -282,7 +283,7 @@ class ProjectLane(QFrame):
                 title = ProjectTitle(pid, name, urgency, progress='开发中' if status == '开发中' else '',
                                      draggable=status != '待开发' and not archived)
                 title.setChecked(pid in selected_ids)
-                title.selection_requested.connect(board.select)
+                title.selection_requested.connect(board.select_title)
                 title.detail_requested.connect(board.open_project)
                 title.select_all_requested.connect(board.select_all)
                 title.copy_requested.connect(board.copy_requested)
@@ -319,6 +320,7 @@ class ProjectLane(QFrame):
 
 class ProjectBoard(QWidget):
     project_requested = Signal(int)
+    project_title_clicked = Signal(int)
     delivery_requested = Signal(int)
     file_drag_requested = Signal(int, object)
     selection_changed = Signal()
@@ -472,6 +474,10 @@ class ProjectBoard(QWidget):
             selected = set(self.selected_ids) ^ {project_id}
             self._set_selection(tuple(pid for pid in visible_ids if pid in selected))
         return True
+
+    def select_title(self, project_id, modifiers):
+        if self.select(project_id, modifiers) and modifiers == Qt.NoModifier:
+            self.project_title_clicked.emit(project_id)
 
     def open_project(self, project_id):
         if self.select(project_id):
