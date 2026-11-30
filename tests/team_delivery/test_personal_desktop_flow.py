@@ -97,7 +97,11 @@ def test_drop_then_confirm_submits_only_the_bound_original_task(site, target, nu
         assert rows[1]['matStatus'] == '待制作'
         until(lambda: tuple(task.id for task in page._own_tasks()) == ('202',))
         until(lambda: page_script(site_page, """
-            document.querySelector('.is-completed-project input.mat-check[value="55"]')?.dataset.status === '已完成'
+            document.getElementById('refreshStatus').dataset.state === 'success' &&
+            document.getElementById('matMine').checked &&
+            document.getElementById('matCompletedToggle').getAttribute('aria-expanded') === 'false' &&
+            document.getElementById('matList').dataset.fixtureScrollCalls === '0' &&
+            [...document.querySelectorAll('#matList input.mat-check')].map(node => node.value).join(',') === '202'
         """))
         until(lambda: not desktop.personal_site.projects.pending(client.current_personal_snapshot().account))
         assert writes(history) == [('/api/start-material', {'ids': [55]}),

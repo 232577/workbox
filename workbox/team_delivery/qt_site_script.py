@@ -11,15 +11,10 @@ OBSERVE = r'''(() => {
         if (next !== previous) {
             previous = next;
             accountVersion++;
-            globalThis.workboxCompletedView = null;
         }
     }).observe(document, {subtree: true, childList: true, characterData: true});
-    for (const event of ['pointerdown', 'keydown', 'input', 'change', 'submit', 'wheel'])
+    for (const event of ['pointerdown', 'click', 'keydown', 'input', 'change', 'submit', 'wheel'])
         document.addEventListener(event, e => { if (e.isTrusted) interaction++; }, true);
-    document.addEventListener('click', e => {
-        if (e.isTrusted && e.target.closest?.('#matCompletedToggle,[data-action="collapse-completed"][data-stage="mat"]'))
-            globalThis.workboxCompletedView = null;
-    }, true);
     globalThis.workboxSiteObservation = () => ({label: label(), accountVersion, interaction});
 })();'''
 
@@ -121,13 +116,12 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
     };
     const materialList = () => document.getElementById('matList');
     const completedToggle = () => document.getElementById('matCompletedToggle');
-    const workboxExpanded = () => globalThis.workboxCompletedView === completedToggle();
-    const filtered = (includeWorkboxView = false) => ['matSearch','matRemark','matCodeOwner','matMaterialOwner',
+    const filtered = (allowExpandedCompleted = false) => ['matSearch','matRemark','matCodeOwner','matMaterialOwner',
         'matCreatedDate','matOperationDate'].some(id => document.getElementById(id)?.value?.trim()) ||
         Boolean(document.querySelector('#matFilter input:checked,#matType input:checked,' +
             '#matMine:not(:checked),#matBatchFocus:not(.hidden):not([hidden]),' +
             '#matReminders [data-stage-reminder="overdue"][aria-pressed="true"]')) ||
-        (completedToggle()?.getAttribute('aria-expanded') === 'true' && !(includeWorkboxView && workboxExpanded()));
+        (!allowExpandedCompleted && completedToggle()?.getAttribute('aria-expanded') === 'true');
     const openMaterials = () => {
         if (visible(materialList())) return true;
         const tabs = [...document.querySelectorAll('button[data-page="material"]')].filter(visible);
@@ -135,8 +129,8 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         tabs[0].click();
         return visible(materialList());
     };
-    const reveal = (before, includeWorkboxView = false) => {
-        if (!visible(materialList()) && (filtered(includeWorkboxView) || !openMaterials())) return false;
+    const reveal = before => {
+        if (!visible(materialList()) && (filtered() || !openMaterials())) return false;
         const visited = new Set();
         for (let attempt = 0; attempt < 40 && !pageBusy() && visible(materialList()); attempt++) {
             const boxes = [...materialList().querySelectorAll('input.mat-check[type="checkbox"]')]
@@ -149,7 +143,7 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
                 row.scrollIntoView({block: 'center'});
                 return true;
             }
-            if (filtered(includeWorkboxView)) return false;
+            if (filtered()) return false;
             const pager = document.getElementById('matPager');
             const states = [...(pager?.innerText || '').matchAll(/第\s*(\d+)\s*\/\s*(\d+)\s*页/g)];
             if (states.length !== 1) return false;
@@ -175,8 +169,8 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
             mine.dispatchEvent(new Event('change', {bubbles: true}));
         }
     };
-    const showCompletion = async before => {
-        if (before.status !== '已完成' || filtered(true) || !openMaterials()) return false;
+    const refreshPersonalWorklist = async before => {
+        if (before.status !== '已完成' || filtered() || !visible(materialList())) return false;
         const refresh = document.getElementById('refreshApp');
         const progress = document.getElementById('refreshStatus');
         const mine = document.getElementById('matMine');
@@ -195,13 +189,11 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         restoreMine();
         if (filtered(true)) return false;
         const toggle = completedToggle();
-        if (!visible(toggle) || toggle.matches(':disabled,[aria-disabled="true"]')) return false;
-        if (toggle.getAttribute('aria-expanded') !== 'true') {
+        if (toggle?.getAttribute('aria-expanded') === 'true') {
+            if (!visible(toggle) || toggle.matches(':disabled,[aria-disabled="true"]')) return false;
             toggle.click();
-            if (toggle.getAttribute('aria-expanded') !== 'true') return false;
-            globalThis.workboxCompletedView = toggle;
         }
-        return reveal(before, true);
+        return !filtered() && !pageBusy();
     };
     let sent = false;
     try {
@@ -218,12 +210,12 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         if (before.status !== expected.status || before.owner !== expected.owner || before.updated !== expected.updated)
             return {error: 'target'};
         if (pageBusy()) return {error: 'busy'};
-        if (operation === 'show-personal-completion')
-            return {account, target: {...before, visible: await showCompletion(before)}};
+        if (operation === 'refresh-personal-worklist')
+            return {account, target: {...before, refreshed: await refreshPersonalWorklist(before)}};
         if (operation === 'reveal') {
             return reveal(before) ? {account, target: before} : {error: 'not-visible'};
         }
-        if (filtered(personal)) return {error: 'busy'};
+        if (filtered()) return {error: 'busy'};
         const id = Number(expected.id);
         if (!Number.isSafeInteger(id) || id < 1 || String(id) !== expected.id) return {error: 'target'};
         const allowedStart = operation === 'start-material' && ['待制作', '预审退回'].includes(before.status);
