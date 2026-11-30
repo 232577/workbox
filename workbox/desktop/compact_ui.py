@@ -1032,6 +1032,7 @@ class CompactPanel(DropSurface, QWidget):
         # 普通禁用项保留 Windows 原生菜单里的分组标题；section 文字可能被样式隐藏。
         self.advanced_menu.addAction('工作与规则').setEnabled(False)
         add('settings', '工作设置…', lambda: self.edit_directories() if not self.business_page_busy() else None)
+        add('original_login', '这是家自动登录…', self.show_original_login_settings)
         add('delivery_linkage', '交付联动', self.show_delivery_linkage_settings)
         add('classification', '归档分类', lambda: self.classification_requested.emit() if not self.business_page_busy() else None)
         self.advanced_menu.addSeparator()
@@ -1073,7 +1074,7 @@ class CompactPanel(DropSurface, QWidget):
         self.scan_action.setEnabled(not busy)
         self.pending_export_button.setEnabled(not busy)
         self.sync_project_export_actions()
-        for key in ('settings', 'delivery_linkage', 'classification'):
+        for key in ('settings', 'original_login', 'delivery_linkage', 'classification'):
             if key in actions:
                 available = True
                 if key == 'classification':
@@ -1096,19 +1097,77 @@ class CompactPanel(DropSurface, QWidget):
 
     def restore_team_start_page(self):
         from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
+        from workbox.team_delivery.original_login_store import OriginalLoginStoreError
 
         directory = self.service.db.path.parent / '团队交件'
         try:
+            credential = self._original_login_store().read()
             saved_original = (directory / ORIGINAL_PROFILE_NAME).is_dir()
             configured = (directory / 'workbox-url.txt').is_file()
+        except OriginalLoginStoreError as error:
+            self.show_notice(str(error))
+            return
         except OSError:
             return
-        if saved_original:
+        if credential is not None:
+            if self._prepare_team_delivery():
+                controller = self.team_controller
+                QTimer.singleShot(0, controller, lambda: controller.start_saved_original_login(credential))
+        elif saved_original:
             if self._prepare_team_delivery():
                 controller = self.team_controller
                 QTimer.singleShot(0, controller, controller.resume_original_session)
         elif configured:
             self.open_team_delivery()
+
+    def _original_login_store(self):
+        from workbox.team_delivery.application import LIVE_SITE_URL
+        from workbox.team_delivery.original_login_store import OriginalLoginStore
+
+        return OriginalLoginStore(self.service.db.path.parent, LIVE_SITE_URL)
+
+    def show_original_login_settings(self):
+        from workbox.team_delivery.original_login_settings import OriginalLoginSettings
+        from workbox.team_delivery.original_login_store import OriginalLoginStoreError
+
+        if self.business_page_busy() or (self.team_controller is not None
+                                         and not self.team_controller.can_start_saved_original_login()):
+            self.show_notice('当前操作尚未结束，请稍后设置这是家登录。')
+            return
+        try:
+            store = self._original_login_store()
+            current = store.read()
+            username = current.username if current else None
+            del current
+            with transient_dialog(OriginalLoginSettings(username, self)) as dialog:
+                if dialog.exec() != QDialog.Accepted:
+                    return
+                credential = dialog.credential
+            if self.business_page_busy() or (self.team_controller is not None
+                                             and not self.team_controller.can_start_saved_original_login()):
+                self.show_notice('当前操作尚未结束，请稍后设置这是家登录。')
+                return
+            if credential is None:
+                store.remove()
+                if self.team_controller is not None:
+                    self.team_controller.forget_saved_original_login()
+                self.show_notice('已移除保存的账号和密码。')
+                return
+            if not self._prepare_team_delivery() or not self.team_controller.can_start_saved_original_login():
+                return
+            store.save(credential)
+            if self.team_controller.start_saved_original_login(credential):
+                self.show_notice('已保存登录信息，正在核对这是家。')
+        except OriginalLoginStoreError as error:
+            self.show_notice(str(error))
+
+    def _show_saved_original_login_result(self, result, username):
+        messages = {
+            'ready': f'已用账号 {username} 登录这是家。',
+            'unavailable': '暂时无法连接这是家，请稍后重试。',
+            'manual-required': '这是家自动登录未完成，请核对保存的账号和密码，或打开原站继续。',
+        }
+        self.show_notice(messages.get(result, messages['manual-required']))
 
     def _prepare_team_delivery(self):
         if self.team_page is None:
@@ -1138,6 +1197,7 @@ class CompactPanel(DropSurface, QWidget):
             self.team_page_container, self.team_page, self.team_controller = container, page, controller
             self.tabs.addTab(container, '团队交件')
             controller.personal_sync_requested.connect(self.personal_project_sync_requested)
+            controller.saved_original_login_result.connect(self._show_saved_original_login_result)
             controller.start()
         return True
 
