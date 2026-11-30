@@ -103,6 +103,36 @@ def test_development_card_shows_urgency_and_development_status_together(board_pa
     assert card.findChild(QLabel, 'projectBoardUrgency').isVisible()
 
 
+def test_inline_detail_limits_bulk_selection_to_its_column(board_panel):
+    panel, ids = board_panel
+    lane = panel.project_board.lanes['待开发']
+    project_id = ids['匿名批次待开发项目']
+    lane.rows[project_id].click()
+    panel.select_all_button.click()
+    assert set(panel.selected_project_ids()) == set(lane.rows)
+    assert not panel.bulk_select_all_button.isEnabled()
+    assert panel.selection_count.toolTip() == '已选 2 项 / 当前 2 项'
+
+    QTest.mouseClick(lane.rows[project_id], Qt.LeftButton, Qt.ControlModifier)
+    panel.project_back_button.click()
+    assert panel.selected_project_ids() == (ids['匿名开发中项目'],)
+
+
+def test_inline_detail_keeps_card_focus_when_project_moves_to_another_column(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名开发中项目']
+    lanes = panel.project_board.lanes
+    card = lanes['待开发'].rows[project_id]
+    card.click()
+    card.setFocus()
+    assert panel.focusWidget() is card
+    panel.service.set_status(project_id, '待交付')
+    panel.refresh()
+    moved = lanes['待交付'].rows[project_id]
+    assert moved.isVisible() and panel.focusWidget() is moved
+    assert panel.document_pane.project_id == project_id
+
+
 def test_all_projects_is_a_board_filter_and_project_navigation_returns_to_it(board_panel):
     panel, ids = board_panel
     project_id = ids['匿名待交付项目']

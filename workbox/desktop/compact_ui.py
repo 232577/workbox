@@ -1374,6 +1374,8 @@ class CompactPanel(DropSurface, QWidget):
     def refresh(self, *_, preserve_project_position=False, _project_only=False):
         board_mode = self._project_board_mode
         detail_open = self._project_detail_open
+        detail_id = self.document_pane.project_id if detail_open else None
+        restore_card_focus = board_mode and detail_open and self.project_board.project_has_focus(detail_id)
         views = (self.project_list, self.zip_list, self.receipt_list,
                  *(lane.scroll for lane in self.project_board.lanes.values()))
         if getattr(self, '_board_dragging', False) or any(view.verticalScrollBar().isSliderDown() for view in views):
@@ -1450,7 +1452,7 @@ class CompactPanel(DropSurface, QWidget):
             if board_mode:
                 self.project_board.update_projects(rows, single_selection=deleted_view)
                 if detail_open:
-                    detail_row = self._project_rows.get(self.document_pane.project_id)
+                    detail_row = self._project_rows.get(detail_id)
                     populate(self.project_list, [detail_row] if detail_row else [], self.project_caption)
             else:
                 populate(self.project_list, rows, self.project_caption,
@@ -1486,6 +1488,9 @@ class CompactPanel(DropSurface, QWidget):
             self.update_actions()
         else:
             self.select_project()
+            if restore_card_focus and not self.project_board.project_has_focus(detail_id):
+                if not self.project_board.focus_project(detail_id, select=False):
+                    self.search.setFocus(Qt.OtherFocusReason)
 
     def _refresh_other_views(self):
         self._zip_scope = None
@@ -1789,7 +1794,7 @@ class CompactPanel(DropSurface, QWidget):
             control.setEnabled(has_receipt and not self.busy)
         selected_ids = self.selected_project_ids()
         count = len(selected_ids)
-        total = len(self._project_rows) if self._project_board_mode else self.project_list.count()
+        total = self.project_board.visible_project_count if self._project_board_mode else self.project_list.count()
         self.selection_count.setText(f'已选 {count} 项')
         self.selection_count.setToolTip(f'已选 {count} 项 / 当前 {total} 项')
         self.bulk_tools_button.setToolTip(self.selection_count.toolTip())
@@ -2677,7 +2682,7 @@ class CompactPanel(DropSurface, QWidget):
         self._project_detail_open = False
         if self._project_board_mode:
             self._sync_project_layout()
-            if not self.project_board.focus_project(self.document_pane.project_id):
+            if not self.project_board.focus_project(self.document_pane.project_id, select=False):
                 self.search.setFocus(Qt.OtherFocusReason)
             return
         self._sync_project_layout()
@@ -2714,7 +2719,8 @@ class CompactPanel(DropSurface, QWidget):
         detail = self._project_detail_open and has_preview
         self.project_side.setVisible(not self._project_board_mode and (not narrow or not detail))
         if self._project_board_mode:
-            self.project_board.set_detail_project(self.document_pane.project_id if detail else None)
+            if self.project_board.set_detail_project(self.document_pane.project_id if detail else None):
+                self.update_actions()
         else:
             self.document_side.setVisible(detail or not narrow)
         self.project_detail_button.setVisible(not self._project_board_mode and narrow and not detail and has_preview)

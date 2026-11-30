@@ -374,7 +374,7 @@ class ProjectBoard(QWidget):
     def set_detail_project(self, project_id):
         lane = next((lane for lane in self.lanes.values() if project_id in lane.rows), None)
         if lane is self._detail_lane:
-            return
+            return False
         self._detail_lane = lane
         if lane is not None:
             # 已完成列保持在右侧，其余选中列放在详情左侧。
@@ -387,12 +387,24 @@ class ProjectBoard(QWidget):
         self.columns.activate()
         if lane is not None:
             self._set_selection(tuple(pid for pid in self.selected_ids if pid in lane.rows))
+        return True
 
     def _displayed_lanes(self):
         return (self._detail_lane,) if self._detail_lane is not None else self.lanes.values()
 
     def _visible_ids(self):
         return tuple(pid for lane in self._displayed_lanes() for pid in lane.rows)
+
+    @property
+    def visible_project_count(self):
+        return sum(len(lane.rows) for lane in self._displayed_lanes())
+
+    def project_has_focus(self, project_id):
+        focus = self.focusWidget()
+        return focus is not None and any(
+            focus in (lane.rows.get(project_id), lane.actions.get(project_id))
+            for lane in self._displayed_lanes()
+        )
 
     def _set_selection(self, project_ids):
         if self.selected_ids == project_ids:
@@ -432,11 +444,11 @@ class ProjectBoard(QWidget):
         self._selection_anchor = None
         self._set_selection(())
 
-    def focus_project(self, project_id):
+    def focus_project(self, project_id, *, select=True):
         for lane in self._displayed_lanes():
             title = lane.rows.get(project_id)
             if title is not None:
-                if project_id not in self.selected_ids:
+                if select and project_id not in self.selected_ids:
                     self._selection_anchor = project_id
                     self._set_selection((project_id,))
                 viewport = lane.scroll.viewport()
