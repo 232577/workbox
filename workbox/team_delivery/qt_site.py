@@ -167,6 +167,7 @@ class QtSiteSession(QObject):
         self._personal_sent = set()
         self._saved_login_key = None
         self._saved_login_running = False
+        self._saved_login_expiring = False
         self.requested.connect(self._run, Qt.ConnectionType.QueuedConnection)
         self.cancelled.connect(self._cancel_script, Qt.ConnectionType.QueuedConnection)
 
@@ -263,7 +264,7 @@ class QtSiteSession(QObject):
         self._mark_original_auth_change()
         self._cancel_obsolete_identity_jobs()
         if self._saved_login_running:
-            self._finish_saved_login(self._saved_login_key, 'unavailable')
+            self._expire_saved_login(self._saved_login_key)
 
     def _mark_original_auth_change(self):
         # The interceptor runs before login/logout is sent. Revoke old permits
@@ -423,7 +424,7 @@ class QtSiteSession(QObject):
                 self._run_saved_login(page, key, username.strip(), password, utc_deadline)
 
         QTimer.singleShot(0, self, launch)
-        QTimer.singleShot(_TIMEOUT * 1000, self, lambda: self._finish_saved_login(key, 'unavailable'))
+        QTimer.singleShot(_TIMEOUT * 1000, self, lambda: self._expire_saved_login(key))
         return True
 
     def _run_saved_login(self, page, key, username, password, utc_deadline):
@@ -433,42 +434,88 @@ class QtSiteSession(QObject):
         arguments = json.dumps(dict(origin=self.origin, username=username, password=password,
                                     deadline=utc_deadline, requestKey=key))
         quoted_key = json.dumps(key)
-        start = (f'Promise.resolve(({SAVED_LOGIN})({arguments})).then('
-                 f'r=>{{if (!globalThis.workboxSiteClosed) globalThis[{quoted_key}]=r;}}); true')
-        inspect = (f'(()=>{{const result=globalThis[{quoted_key}]; delete globalThis[{quoted_key}];'
-                   'return typeof result === "string" ? result : "";})()')
+        start = (f'(()=>{{const state=globalThis[{quoted_key}]={{started:false,result:null}};'
+                 f'({SAVED_LOGIN})({arguments},state).then(result=>{{state.result=result;}});return true;}})()')
+        inspect = (f'(()=>{{const state=globalThis[{quoted_key}];'
+                   'return state?.result ? JSON.stringify(state) : "";})()')
 
         def poll():
-            if self._saved_login_key != key:
+            if self._saved_login_key != key or self._saved_login_expiring:
                 return
             if self.page is not page or _origin_key(page.url()) != _origin_key(QUrl(self.origin)):
-                self._finish_saved_login(key, 'unavailable')
+                self._finish_saved_login(key, 'unavailable', discard=True)
                 return
             try:
                 page.runJavaScript(inspect, _WORLD, received)
             except RuntimeError:
-                self._finish_saved_login(key, 'unavailable')
+                self._finish_saved_login(key, 'unavailable', discard=True)
 
-        def received(result):
-            if self._saved_login_key != key:
+        def received(raw):
+            if self._saved_login_key != key or self._saved_login_expiring or self.page is not page:
                 return
-            if result in ('ready', 'unavailable', 'manual-required'):
-                self._finish_saved_login(key, result)
-            else:
+            if not raw:
                 QTimer.singleShot(40, self, poll)
+                return
+            try:
+                state = json.loads(raw)
+                result, started = state['result'], state['started']
+                if result not in ('ready', 'unavailable', 'manual-required') or type(started) is not bool:
+                    raise ValueError
+            except (TypeError, ValueError, KeyError):
+                result, started = 'unavailable', True
+            # Release the page outside the WebEngine script callback.
+            discard = started and result != 'ready'
+
+            def finish():
+                if not self._saved_login_expiring and self.page is page:
+                    self._finish_saved_login(key, result, discard=discard)
+
+            QTimer.singleShot(0, self, finish)
 
         try:
             page.runJavaScript(start, _WORLD, lambda _: poll())
         except RuntimeError:
             self._finish_saved_login(key, 'unavailable')
 
-    def _finish_saved_login(self, key, result):
+    def _expire_saved_login(self, key):
+        if self._saved_login_key != key or self._saved_login_expiring:
+            return
+        page = self.page
+        if not self._saved_login_running or page is None:
+            self._finish_saved_login(key, 'unavailable')
+            return
+        self._saved_login_expiring = True
+        quoted_key = json.dumps(key)
+        # Stop the probe and observe the native action marker in the same
+        # renderer turn. A responsive, untouched form can stay open.
+        probe = (f'(()=>{{globalThis.workboxSitePending?.get({quoted_key})?.abort();'
+                 f'return globalThis[{quoted_key}]?.started ?? null;}})()')
+
+        def finish(started):
+            QTimer.singleShot(0, self, lambda: self._finish_saved_login(
+                key, 'unavailable', discard=started is not False))
+
+        try:
+            page.runJavaScript(probe, _WORLD, finish)
+        except RuntimeError:
+            self._finish_saved_login(key, 'unavailable', discard=True)
+            return
+        QTimer.singleShot(500, self, lambda: self._finish_saved_login(key, 'unavailable', discard=True))
+
+    def _finish_saved_login(self, key, result, *, discard=False):
         with self._lock:
             if key is None or self._saved_login_key != key:
                 return
             self._saved_login_key = None
+            if discard:
+                self._opened = False
         was_running, self._saved_login_running = self._saved_login_running, False
-        if was_running and self.page is not None:
+        self._saved_login_expiring = False
+        if discard:
+            # The native submit/logout handler has its own async requests.
+            # Aborting the observation script cannot stop those requests.
+            self._dispose_original_window()
+        elif was_running and self.page is not None:
             quoted_key = json.dumps(key)
             try:
                 self.page.runJavaScript(f'globalThis.workboxSitePending?.get({quoted_key})?.abort(); '
@@ -566,12 +613,16 @@ class QtSiteSession(QObject):
             self._personal_permits.clear()
             pending = tuple(self._pending)
             saved_login_key = self._saved_login_key
-        self._finish_saved_login(saved_login_key, 'unavailable')
         self._invalidate_pair()
         for job in pending:
             self._finish(job, error='closed', interrupted=True)
+        self._dispose_original_window()
+        self._finish_saved_login(saved_login_key, 'unavailable')
+
+    def _dispose_original_window(self):
         page, window, profile = self.page, self.window, self._profile
         self.page = self.window = self._profile = self._requests = None
+        self._restore_failed = self._initial_load_pending = False
         if page is not None:
             page.runJavaScript('globalThis.workboxSiteClosed=true; '
                                'globalThis.workboxSitePending?.forEach(entry => entry.abort());', _WORLD)

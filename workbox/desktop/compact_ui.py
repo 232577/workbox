@@ -1100,13 +1100,14 @@ class CompactPanel(DropSurface, QWidget):
         from workbox.team_delivery.original_login_store import OriginalLoginStoreError
 
         directory = self.service.db.path.parent / '团队交件'
+        credential = None
         try:
             credential = self._original_login_store().read()
-            saved_original = (directory / ORIGINAL_PROFILE_NAME).is_dir()
-            configured = (directory / 'workbox-url.txt').is_file()
         except OriginalLoginStoreError as error:
             self.show_notice(str(error))
-            return
+        try:
+            saved_original = (directory / ORIGINAL_PROFILE_NAME).is_dir()
+            configured = (directory / 'workbox-url.txt').is_file()
         except OSError:
             return
         if credential is not None:
@@ -1136,7 +1137,11 @@ class CompactPanel(DropSurface, QWidget):
             return
         try:
             store = self._original_login_store()
-            current = store.read()
+            try:
+                current = store.read()
+            except OriginalLoginStoreError:
+                current = None
+                self.show_notice('无法读取已保存的登录信息，可以重新填写。')
             username = current.username if current else None
             del current
             with transient_dialog(OriginalLoginSettings(username, self)) as dialog:
@@ -1165,7 +1170,7 @@ class CompactPanel(DropSurface, QWidget):
         messages = {
             'ready': f'已用账号 {username} 登录这是家。',
             'unavailable': '暂时无法连接这是家，请稍后重试。',
-            'manual-required': '这是家自动登录未完成，请核对保存的账号和密码，或打开原站继续。',
+            'manual-required': '这是家自动登录未完成。请核对账号和密码，或从「团队交件」点「打开这是家/登录」继续。',
         }
         self.show_notice(messages.get(result, messages['manual-required']))
 

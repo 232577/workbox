@@ -1,7 +1,7 @@
 """Use the original site's own login and logout controls from the isolated world."""
 
 
-SAVED_LOGIN = r'''async ({origin, username, password, deadline, requestKey}) => {
+SAVED_LOGIN = r'''async ({origin, username, password, deadline, requestKey}, state) => {
     const observe = globalThis.workboxSiteObservation;
     if (location.origin !== origin || self !== top || !observe) return 'unavailable';
 
@@ -67,6 +67,7 @@ SAVED_LOGIN = r'''async ({origin, username, password, deadline, requestKey}) => 
         if (existing) {
             const logout = one(document, '#logout');
             if (!logout || !current() || !consistent(existing)) return 'manual-required';
+            state.started = true;
             logout.click();
             const loggedOut = await wait(async () => {
                 const user = await auth();
@@ -92,6 +93,7 @@ SAVED_LOGIN = r'''async ({origin, username, password, deadline, requestKey}) => 
         const preventNavigation = event => event.preventDefault();
         form.addEventListener('submit', preventNavigation, true);
         try {
+            state.started = true;
             submit.click();
         } finally {
             // Chromium may mark the synchronous native submit event as trusted.

@@ -99,6 +99,21 @@ def test_oversize_payload_is_rejected_before_writing(tmp_path, fake_backend, sto
     assert not fake_backend.entries
 
 
+def test_existing_credential_read_reports_missing_native_dependency(tmp_path, fake_backend, store_module, monkeypatch):
+    store = store_module.OriginalLoginStore(tmp_path, 'https://example.invalid')
+    store.save(store_module.OriginalLoginCredential('anonymous-user', 'anonymous-marker'))
+    assert fake_backend.entries
+
+    def read_with_missing_dependency(*args):
+        raise ModuleNotFoundError("No module named 'win32timezone'", name='win32timezone')
+
+    monkeypatch.setattr(fake_backend, 'CredRead', read_with_missing_dependency)
+    with pytest.raises(store_module.OriginalLoginStoreError) as error:
+        store.read()
+    assert str(error.value) == '无法访问 Windows 凭据管理器。'
+    assert error.value.__suppress_context__
+
+
 @pytest.mark.skipif(sys.platform != 'win32', reason='requires Windows Credential Manager')
 def test_windows_credential_manager_roundtrips_isolated_entry(tmp_path, store_module):
     store = store_module.OriginalLoginStore(tmp_path / uuid4().hex, 'https://example.invalid')

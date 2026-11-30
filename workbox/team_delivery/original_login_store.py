@@ -70,7 +70,7 @@ class OriginalLoginStore:
         backend = _backend()
         try:
             entry = backend.CredRead(self._target, backend.CRED_TYPE_GENERIC, 0)
-        except (OSError, TypeError, _WindowsError) as error:
+        except (ImportError, OSError, TypeError, _WindowsError) as error:
             if getattr(error, 'winerror', None) == _NOT_FOUND:
                 return None
             raise OriginalLoginStoreError(_UNAVAILABLE) from None
@@ -106,13 +106,13 @@ class OriginalLoginStore:
                 'CredentialBlob': blob,
                 'Persist': backend.CRED_PERSIST_LOCAL_MACHINE,
             }, 0)
-        except (OSError, TypeError, ValueError, _WindowsError):
+        except (ImportError, OSError, TypeError, ValueError, _WindowsError):
             raise OriginalLoginStoreError(_UNAVAILABLE) from None
 
     def remove(self) -> None:
         backend = _backend()
         try:
             backend.CredDelete(self._target, backend.CRED_TYPE_GENERIC, 0)
-        except (OSError, TypeError, _WindowsError) as error:
+        except (ImportError, OSError, TypeError, _WindowsError) as error:
             if getattr(error, 'winerror', None) != _NOT_FOUND:
                 raise OriginalLoginStoreError(_UNAVAILABLE) from None

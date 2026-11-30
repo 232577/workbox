@@ -8,6 +8,7 @@ from workbox.desktop.desktop_service import DesktopService
 from workbox.team_delivery.application import IntakeController
 from workbox.team_delivery.contracts import Account, Snapshot
 from workbox.team_delivery.desktop import DesktopWindow
+from workbox.team_delivery.original_login_store import OriginalLoginStoreError
 
 
 def test_startup_uses_configured_login_without_a_profile_or_delivery_activation(tmp_path, monkeypatch):
@@ -65,4 +66,31 @@ def test_saved_login_withholds_old_account_until_the_new_identity_is_verified(tm
     finally:
         window.close()
         window.deleteLater()
+        app.processEvents()
+
+
+def test_startup_can_restore_an_existing_session_when_credential_read_fails(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    service = DesktopService(tmp_path / 'anonymous.db')
+    (tmp_path / '团队交件' / '这是家登录会话').mkdir(parents=True)
+
+    def unavailable():
+        raise OriginalLoginStoreError('用户凭据暂不可读取。')
+
+    resumed = []
+    monkeypatch.setattr(CompactPanel, '_original_login_store', lambda _: SimpleNamespace(read=unavailable))
+    monkeypatch.setattr(IntakeController, 'resume_original_session', lambda controller: resumed.append(controller))
+    panel = CompactPanel(service, project_board_default=True)
+    activated = QSignalSpy(panel.team_workspace_opened)
+    try:
+        panel.restore_team_start_page()
+        app.processEvents()
+        assert panel.team_controller is not None and resumed == [panel.team_controller]
+        assert activated.count() == 0 and panel.tabs.currentIndex() == 0
+    finally:
+        if panel.team_controller is not None:
+            panel.team_controller.stop()
+        panel.document_pane.shutdown()
+        panel.close()
+        panel.deleteLater()
         app.processEvents()
