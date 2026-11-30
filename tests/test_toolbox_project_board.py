@@ -39,7 +39,7 @@ def board_panel(tmp_path):
     app.processEvents()
 
 
-def test_board_keeps_three_columns_in_narrow_window_and_opens_existing_details(board_panel):
+def test_single_click_selects_and_double_click_opens_inline_details(board_panel):
     panel, ids = board_panel
     board = panel.project_board
     lanes = list(board.lanes.values())
@@ -52,7 +52,16 @@ def test_board_keeps_three_columns_in_narrow_window_and_opens_existing_details(b
     assert set(lanes[2].rows) == {ids['匿名已交付项目']}
     assert not any(button.isVisible() and button.text() in ('看板', '全部项目')
                    for button in panel.findChildren(QPushButton))
-    lanes[1].rows[ids['匿名待交付项目']].click()
+    card = lanes[1].rows[ids['匿名待交付项目']]
+    opened = QSignalSpy(board.project_requested)
+    QTest.mouseClick(card, Qt.LeftButton)
+    assert card.isChecked()
+    assert opened.count() == 0
+    assert not panel.document_side.isVisible()
+    assert all(lane.isVisible() for lane in lanes)
+
+    QTest.mouseDClick(card, Qt.LeftButton)
+    assert opened.count() == 1
     assert panel.document_pane.project_id == ids['匿名待交付项目']
     assert panel.document_side.isVisible()
     assert not panel.project_side.isVisible()
@@ -67,22 +76,37 @@ def test_board_keeps_three_columns_in_narrow_window_and_opens_existing_details(b
     assert lanes[1].rows[ids['匿名待交付项目']].hasFocus()
 
 
-def test_board_keeps_selected_lane_and_replaces_details_on_the_next_click(board_panel):
+def test_return_opens_the_focused_card_and_space_selects_it(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名待交付项目']
+    card = panel.project_board.lanes['待交付'].rows[project_id]
+    card.setFocus()
+    QTest.keyClick(card, Qt.Key_Space)
+    assert card.isChecked() and not panel.document_side.isVisible()
+    QTest.keyClick(card, Qt.Key_Return)
+    assert panel.document_side.isVisible()
+    assert panel.document_pane.project_id == project_id
+
+
+def test_board_keeps_selected_lane_and_replaces_details_on_the_next_double_click(board_panel):
     panel, ids = board_panel
     lanes = panel.project_board.lanes
     pending, finished = lanes['待开发'], lanes['已完成']
     first = ids['匿名批次待开发项目']
     second = ids['匿名开发中项目']
-    pending.rows[first].click()
+    QTest.mouseDClick(pending.rows[first], Qt.LeftButton)
     assert pending.isVisible()
     assert pending.geometry().right() < panel.document_side.geometry().left()
     assert panel.document_pane.project_id == first
-    pending.rows[second].click()
+    QTest.mouseClick(pending.rows[second], Qt.LeftButton)
+    assert pending.rows[second].isChecked()
+    assert panel.document_pane.project_id == first
+    QTest.mouseDClick(pending.rows[second], Qt.LeftButton)
     assert panel.document_pane.project_id == second
     assert pending.rows[second].isChecked()
     QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
 
-    finished.rows[ids['匿名已交付项目']].click()
+    QTest.mouseDClick(finished.rows[ids['匿名已交付项目']], Qt.LeftButton)
     assert finished.isVisible() and not pending.isVisible()
     assert panel.document_side.geometry().right() < finished.geometry().left()
     QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
@@ -98,7 +122,7 @@ def test_development_card_shows_urgency_and_development_status_together(board_pa
     card = lane.rows[project_id]
     assert card.findChild(QLabel, 'projectBoardUrgency').text() == '加急'
     assert card.findChild(QLabel, 'projectBoardProgress').text() == '开发中'
-    card.click()
+    QTest.mouseDClick(card, Qt.LeftButton)
     assert card.isVisible()
     assert card.findChild(QLabel, 'projectBoardUrgency').isVisible()
 
@@ -107,7 +131,7 @@ def test_inline_detail_limits_bulk_selection_to_its_column(board_panel):
     panel, ids = board_panel
     lane = panel.project_board.lanes['待开发']
     project_id = ids['匿名批次待开发项目']
-    lane.rows[project_id].click()
+    QTest.mouseDClick(lane.rows[project_id], Qt.LeftButton)
     panel.select_all_button.click()
     assert set(panel.selected_project_ids()) == set(lane.rows)
     assert not panel.bulk_select_all_button.isEnabled()
@@ -123,7 +147,7 @@ def test_inline_detail_keeps_card_focus_when_project_moves_to_another_column(boa
     project_id = ids['匿名开发中项目']
     lanes = panel.project_board.lanes
     card = lanes['待开发'].rows[project_id]
-    card.click()
+    QTest.mouseDClick(card, Qt.LeftButton)
     card.setFocus()
     assert panel.focusWidget() is card
     panel.service.set_status(project_id, '待交付')
@@ -137,7 +161,7 @@ def test_inline_detail_refresh_keeps_focus_in_the_search_field(board_panel):
     panel, ids = board_panel
     project_id = ids['匿名开发中项目']
     card = panel.project_board.lanes['待开发'].rows[project_id]
-    card.click()
+    QTest.mouseDClick(card, Qt.LeftButton)
     card.setFocus()
     panel.search.setFocus()
     panel.service.set_status(project_id, '待交付')
@@ -154,7 +178,7 @@ def test_all_projects_is_a_board_filter_and_project_navigation_returns_to_it(boa
     assert project_id not in lane.rows
     panel.archive_filter.setCurrentIndex(panel.archive_filter.findText('全部项目'))
     assert panel.project_board.isVisible() and project_id in lane.rows
-    lane.rows[project_id].click()
+    QTest.mouseDClick(lane.rows[project_id], Qt.LeftButton)
     panel.nav_projects.click()
     assert panel.project_board.isVisible() and project_id in lane.rows
     assert panel.archive_filter.currentText() == '全部项目'
@@ -179,7 +203,7 @@ def test_can_reopen_detail_for_a_replacement_project_after_refresh(board_panel):
     source = ids['匿名批次待开发项目']
     target = ids['匿名开发中项目']
     lane = panel.project_board.lanes['待开发']
-    lane.rows[source].click()
+    QTest.mouseDClick(lane.rows[source], Qt.LeftButton)
     assert panel.document_pane.project_id == source
     assert panel.document_side.isVisible() and not panel.project_side.isVisible()
 
@@ -273,7 +297,7 @@ def test_board_urgent_filter_matches_badges_counts_and_export(board_panel):
     assert not service.get_project(remote_urgent)['urgent']
     assert service.get_project(remote_normal)['urgent']
 
-    lanes['待开发'].rows[remote_urgent].click()
+    QTest.mouseDClick(lanes['待开发'].rows[remote_urgent], Qt.LeftButton)
     assert panel.document_pane.project_id == remote_urgent
     QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
     assert set(panel.project_export_ids()) == {remote_urgent, local_urgent}

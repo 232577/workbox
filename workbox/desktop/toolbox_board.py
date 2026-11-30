@@ -49,7 +49,8 @@ def _project_batch(project, original_progress, *, include_local, batch_key):
 
 class ProjectTitle(QPushButton):
     drag_requested = Signal(int, object)
-    activation_requested = Signal(int, object)
+    selection_requested = Signal(int, object)
+    detail_requested = Signal(int)
     select_all_requested = Signal()
     copy_requested = Signal()
     context_requested = Signal(int, object)
@@ -62,12 +63,13 @@ class ProjectTitle(QPushButton):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.setMinimumHeight(34)
         self.setAccessibleName('，'.join(filter(None, (name, urgency, progress))))
-        self.setToolTip(name + ('\n拖动项目名可取出当前文件' if draggable else ''))
+        self.setAccessibleDescription('双击或按 Enter 查看详情。')
+        self.setToolTip(name + '\n双击查看详情' + ('\n拖动项目名可取出当前文件' if draggable else ''))
         self._project_id = project_id
         self._drag_enabled = draggable
         self._press = None
         self._modifiers = Qt.NoModifier
-        self.clicked.connect(lambda: self.activation_requested.emit(self._project_id, self._modifiers))
+        self.clicked.connect(lambda: self.selection_requested.emit(self._project_id, self._modifiers))
         row = QHBoxLayout(self)
         row.setContentsMargins(7, 5, 6, 5)
         row.setSpacing(4)
@@ -100,6 +102,15 @@ class ProjectTitle(QPushButton):
         finally:
             self._modifiers = Qt.NoModifier
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and event.modifiers() == Qt.NoModifier:
+            self._press = None
+            self.setDown(False)
+            self.detail_requested.emit(self._project_id)
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
     def nextCheckState(self):
         # 选中状态由看板统一更新，避免普通按钮点击先反转勾选状态。
         pass
@@ -112,6 +123,9 @@ class ProjectTitle(QPushButton):
             self.select_all_requested.emit()
         elif event.key() == Qt.Key_Menu or (event.key() == Qt.Key_F10 and modifiers == Qt.ShiftModifier):
             self.context_requested.emit(self._project_id, self.mapToGlobal(self.rect().center()))
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and modifiers in (Qt.NoModifier, Qt.KeypadModifier):
+            if not event.isAutoRepeat():
+                self.detail_requested.emit(self._project_id)
         else:
             super().keyPressEvent(event)
             return
@@ -268,7 +282,8 @@ class ProjectLane(QFrame):
                 title = ProjectTitle(pid, name, urgency, progress='开发中' if status == '开发中' else '',
                                      draggable=status != '待开发' and not archived)
                 title.setChecked(pid in selected_ids)
-                title.activation_requested.connect(board.select)
+                title.selection_requested.connect(board.select)
+                title.detail_requested.connect(board.open_project)
                 title.select_all_requested.connect(board.select_all)
                 title.copy_requested.connect(board.copy_requested)
                 title.context_requested.connect(board.open_context)
@@ -441,11 +456,10 @@ class ProjectBoard(QWidget):
     def select(self, project_id, modifiers=Qt.NoModifier):
         visible_ids = self._visible_ids()
         if project_id not in visible_ids:
-            return
+            return False
         if self._single_selection or not modifiers & _SELECTION_MODIFIERS:
             self._selection_anchor = project_id
             self._set_selection((project_id,))
-            self.project_requested.emit(project_id)
         elif modifiers & Qt.ShiftModifier:
             anchor = self._selection_anchor if self._selection_anchor in visible_ids else project_id
             start, end = sorted((visible_ids.index(anchor), visible_ids.index(project_id)))
@@ -457,6 +471,11 @@ class ProjectBoard(QWidget):
             self._selection_anchor = project_id
             selected = set(self.selected_ids) ^ {project_id}
             self._set_selection(tuple(pid for pid in visible_ids if pid in selected))
+        return True
+
+    def open_project(self, project_id):
+        if self.select(project_id):
+            self.project_requested.emit(project_id)
 
     def select_all(self):
         if not self._single_selection:

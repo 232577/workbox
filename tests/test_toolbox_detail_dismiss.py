@@ -27,7 +27,7 @@ def detail_panel(tmp_path):
     app.processEvents()
     lane = panel.project_board.lanes['待交付']
     try:
-        QTest.mouseClick(lane.rows[first], Qt.LeftButton)
+        QTest.mouseDClick(lane.rows[first], Qt.LeftButton)
         for _ in range(200):
             app.processEvents()
             if panel.document_pane.table.rowCount():
@@ -75,7 +75,7 @@ def test_detail_controls_and_file_rows_keep_their_normal_clicks(detail_panel):
     QTest.mouseClick(panel.open_workspace_button, Qt.LeftButton)
     assert opened.count() == 1 and opened.at(0) == [first]
     assert panel.document_side.isVisible()
-    QTest.mouseClick(lane.rows[second], Qt.LeftButton)
+    QTest.mouseDClick(lane.rows[second], Qt.LeftButton)
     assert panel.document_side.isVisible() and panel.document_pane.project_id == second
     assert lane.rows[second].isChecked() and not lane.rows[first].isChecked()
 
@@ -127,7 +127,7 @@ def test_return_keeps_the_active_lanes_reading_position(detail_panel):
     assert pos > 0
     card = next(card for card in lane.rows.values()
                 if viewport.rect().contains(QRect(card.mapTo(viewport, QPoint()), card.size())))
-    QTest.mouseClick(card, Qt.LeftButton)
+    QTest.mouseDClick(card, Qt.LeftButton)
     assert panel.document_side.isVisible()
     QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
     QApplication.processEvents()
