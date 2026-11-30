@@ -10,9 +10,9 @@ const previousR1 = Object.freeze({ version: '1.0.0', tag: 'v1.0.0.20261125.1', e
   sha256: 'ad935dd19d3e2717605492d5d1b9d1212aa3895a26a924eb02d534ff5bb5d295' });
 const previousSource = '5ececd9e3bef310bf08f9805aa2cd71b70d55e14';
 
-test('11月26日r3稳定清单提供校验完整包和当前构建说明', async () => {
-  const tag = 'v1.0.0.20261126.3';
-  const name = 'WorkBox-1.0.0-Setup-x64-20261126-r3.exe';
+test('11月27日r1稳定清单提供校验完整包和当前构建说明', async () => {
+  const tag = 'v1.0.0.20261127.1';
+  const name = 'WorkBox-1.0.0-Setup-x64-20261127-r1.exe';
   const response = await handleRequest(new Request('https://example.com/updates/stable.json'), {});
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
@@ -23,7 +23,9 @@ test('11月26日r3稳定清单提供校验完整包和当前构建说明', async
   assert.equal(metadata.prerelease, false);
   assert.equal(release.tag, tag);
   assert.equal(release.filename, name);
-  assert.match(metadata.body, /来源提交 711cb675da7423c6ccae77a26a191d744ef54e81。/);
+  assert.match(metadata.body, /来源提交 95d096a750b68337d0d78a280fb325ec3b2c5de5。/);
+  assert.match(metadata.body, /待开发[^。]*待交付[^。]*已完成[^。]*三栏/);
+  assert.match(metadata.body, /同一行[^。]*编号项目/);
   assert.match(metadata.body, /完整安装包/);
   assert.match(metadata.body, /旧运行库.*可恢复历史/);
   assert.match(metadata.body, /未知文件.*阻止/);
@@ -39,13 +41,13 @@ test('11月26日r3稳定清单提供校验完整包和当前构建说明', async
   });
 });
 
-test('11月25日r1保留原安装包和匹配增量，全部45项旧目录与下载路径保留', async () => {
+test('11月25日r1保留原安装包和匹配增量，全部46项旧目录与下载路径保留', async () => {
   const { deltas, ...full } = releases.find(item => item.tag === previousR1.tag);
   assert.deepEqual(full, previousR1);
   assert.equal(deltas.length, 2);
-  assert.equal(releases.length, 46);
+  assert.equal(releases.length, 47);
   assert.equal(createHash('sha256').update(JSON.stringify(releases.slice(1))).digest('hex'),
-    '2a872a5f28be1da1659a4154afc8342a426a74caa6d980bb16ceecec6f23b887');
+    '24231a40b4dd062aa3d0ebe3477be0524edb4159c61cef98060ade6de1c6b682');
   for (const old of releases.slice(1)) {
     const response = await handleRequest(new Request(`https://example.com/download/${old.filename}`, { method: 'HEAD' }), {},
       async (url, options) => {
@@ -75,7 +77,10 @@ test('下载页记录新版来源并保留11月23日r1说明及历史媒体归�
   const r2 = releases.find(item => item.tag === 'v1.0.0.20261126.2');
   assert.ok(history.indexOf(`/download/${r2.filename}`) >= 0);
   assert.ok(history.indexOf(`/download/${r2.filename}`) < history.indexOf(`/download/${lastRelease.filename}`));
-  assert.match(history, /查看 45 个历史安装包/);
+  const r3 = releases.find(item => item.tag === 'v1.0.0.20261126.3');
+  assert.ok(history.indexOf(`/download/${r3.filename}`) >= 0);
+  assert.ok(history.indexOf(`/download/${r3.filename}`) < history.indexOf(`/download/${r2.filename}`));
+  assert.match(history, /查看 46 个历史安装包/);
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const normalizedNotes = notes.replaceAll('\r\n', '\n');
   const r1Heading = '# WorkBox 工作箱 1.0.0 正式安装版 · 2026-11-25 r1';
