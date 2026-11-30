@@ -3,6 +3,7 @@ from pathlib import Path
 
 from workbox.desktop.desktop_service import DesktopService
 from workbox.projects.original_site import OriginalSiteProjects
+from workbox.projects.project_urgency import board_urgency
 from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
 
 
@@ -49,3 +50,27 @@ def test_original_batch_updates_existing_workspace_without_changing_local_identi
     assert projects.delivery_for_event(event_id).status == 'pending'
     assert Path(reopened.workspaces.get_workspace(project_id)['path']) == directory
     assert reopened.db.delivery_history()['event_count'] == 1
+
+
+def test_board_urgency_preserves_original_site_levels_and_local_fallback(tmp_path):
+    service = DesktopService(tmp_path / 'anonymous.db')
+    account = Account('session', '匿名材料员', 'material', 'anonymous-browser', 'fixture-material')
+    levels = ('非常紧急', '比较紧急', '紧急', '正常')
+    tasks = tuple(
+        Task(str(number), f'匿名源站项目{number}', account.id, Stage.READY, f'revision-{number}',
+             original_urgency=level)
+        for number, level in enumerate(levels, 1)
+    )
+    assert service.sync_personal_site_snapshot(Snapshot(account, tasks)) == len(tasks)
+    service.receive_text('1. 匿名本地加急项目')
+    projects = {project['name']: project for project in service.list_projects()}
+    service.set_urgent(projects['匿名源站项目4']['id'], True)
+    service.set_urgent(projects['匿名本地加急项目']['id'], True)
+
+    expected = {task.title: level for task, level in zip(tasks, ('非常紧急', '比较紧急', '紧急', ''))}
+    expected['匿名本地加急项目'] = '加急'
+    snapshot = service.project_workbench_snapshot(use_board_urgency=True)
+    assert {project['name']: board_urgency(project) for project in snapshot['projects']} == expected
+    filtered = service.project_workbench_snapshot(urgent_only=True, use_board_urgency=True)
+    assert {project['name'] for project in filtered['projects']} == {name for name, level in expected.items() if level}
+    assert filtered['status_counts']['待开发'] == 4

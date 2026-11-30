@@ -9,6 +9,7 @@ from time import monotonic, sleep
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWebEngineCore import QWebEngineScript
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -40,9 +41,9 @@ def execute(worker, function, *args, **kwargs):
     return pending.result()
 
 
-def page_script(page, source):
+def page_script(page, source, world=QWebEngineScript.ScriptWorldId.MainWorld.value):
     result = []
-    page.runJavaScript(source, result.append)
+    page.runJavaScript(source, world, result.append)
     until(lambda: result)
     return result[0]
 
@@ -61,7 +62,9 @@ def install_completion_view(page):
         const mine = document.getElementById('matMine');
         const toggle = document.getElementById('matCompletedToggle');
         const status = document.getElementById('refreshStatus');
-        const view = window.fixtureCompletionView = {ready: false, refreshes: 0, delay: 0, failRefresh: false};
+        const view = window.fixtureCompletionView = {
+            ready: false, refreshes: 0, delay: 0, failRefresh: false, expandOnRefresh: false
+        };
         let projects = [];
 
         const load = async () => {
@@ -107,7 +110,7 @@ def install_completion_view(page):
                 if (view.failRefresh) throw new Error('fixture refresh failed');
                 await load();
                 mine.checked = false;
-                toggle.setAttribute('aria-expanded', 'false');
+                toggle.setAttribute('aria-expanded', String(view.expandOnRefresh));
                 render();
                 status.dataset.state = 'success';
                 status.textContent = '已刷新系统数据';
@@ -123,6 +126,17 @@ def install_completion_view(page):
         return true;
     })()''')
     until(lambda: page_script(page, 'window.fixtureCompletionView?.ready'))
+    page_script(page, r'''(() => {
+        const list = document.getElementById('matList');
+        list.dataset.fixtureScrollCalls = '0';
+        const originalScrollIntoView = Element.prototype.scrollIntoView;
+        Element.prototype.scrollIntoView = function (...args) {
+            if (list.contains(this)) {
+                list.dataset.fixtureScrollCalls = String(Number(list.dataset.fixtureScrollCalls) + 1);
+            }
+            return originalScrollIntoView.apply(this, args);
+        };
+    })()''', QWebEngineScript.ScriptWorldId.ApplicationWorld.value)
 
 
 @pytest.fixture
@@ -261,40 +275,36 @@ def test_personal_write_uses_original_login_alone_and_verified_same_task(site):
                                ('/api/complete-material', {'ids': [202]})]
 
 
-def test_personal_completion_refreshes_the_original_view_and_scrolls_to_the_exact_number(site):
+@pytest.mark.parametrize('native_expands', [False, True])
+def test_personal_completion_refreshes_only_mine_without_showing_completed_rows(site, native_expands):
     session, gateway, worker = open_site(site)
     rows, history = site[4:6]
     rows[0]['matStatus'] = '已完成'
     rows[1]['matStatus'] = '进行中'
+    rows.append(dict(rows[1], id=204, name='剩余匿名任务', matStatus='待制作'))
     install_completion_view(session.page)
-    page_script(session.page, r'''(() => {
-        const style = document.createElement('style');
-        style.textContent = '#matList tr {height: 320px} body::after {content: ""; display: block; height: 100vh}';
-        document.head.append(style);
-    })()''')
+    if native_expands:
+        page_script(session.page, 'window.fixtureCompletionView.expandOnRefresh = true')
     snapshot = execute(worker, gateway.snapshot)
     actor, task = snapshot.account, snapshot.tasks[1]
     session.set_personal_writes_enabled(True)
     completed = execute(worker, gateway.complete_verified, actor, task, personal=True)
     assert page_script(session.page, """document.querySelector('input[value="202"]').dataset.status""") == '进行中'
 
-    shown = execute(worker, gateway.show_personal_completion, actor, completed)
+    refreshed = execute(worker, gateway.refresh_personal_worklist, actor, completed)
     visible = page_script(session.page, r'''JSON.stringify([
         window.fixtureCompletionView.refreshes,
+        Number(document.getElementById('matList').dataset.fixtureScrollCalls),
         document.getElementById('matMine').checked,
         document.getElementById('matCompletedToggle').getAttribute('aria-expanded'),
-        [...document.querySelectorAll('.is-completed-project input')].map(node => [node.value, node.dataset.status])
+        [...document.querySelectorAll('#matList input.mat-check')].map(node => [node.value, node.dataset.status])
     ])''')
-    assert shown, visible
-    assert json.loads(visible) == [1, True, 'true', [['201', '已完成'], ['202', '已完成']]]
-    until(lambda: page_script(session.page, r'''(() => {
-        const row = document.querySelector('input[value="202"]').closest('tr').getBoundingClientRect();
-        return Math.abs((row.top + row.bottom - innerHeight) / 2) < 40;
-    })()'''))
+    assert refreshed, visible
+    assert json.loads(visible) == [1, 0, True, 'false', [['204', '待制作']]]
     assert writes(history) == [('/api/complete-material', {'ids': [202]})]
 
 
-@pytest.mark.parametrize('change', ['editing', 'filter', 'identity', 'revision'])
+@pytest.mark.parametrize('change', ['editing', 'filter', 'identity', 'revision', 'other-tab'])
 def test_personal_completion_leaves_an_unavailable_original_view_untouched(site, change):
     session, gateway, worker = open_site(site)
     rows, history = site[4:6]
@@ -308,19 +318,31 @@ def test_personal_completion_leaves_an_unavailable_original_view_untouched(site,
             'beforebegin', '<input id="matSearch" value="正在核对的匿名项目">')''')
     elif change == 'identity':
         session._identity_changed()
-    else:
+    elif change == 'revision':
         rows[0]['lastOperatedAt'] = '2026-11-26T06:00:00Z'
+    else:
+        page_script(session.page, r'''(() => {
+            const list = document.getElementById('matList');
+            const tab = document.createElement('button');
+            tab.dataset.page = 'material';
+            tab.textContent = '材料';
+            tab.addEventListener('click', () => { list.hidden = false; });
+            list.before(tab);
+            list.hidden = true;
+        })()''')
 
-    assert not execute(worker, gateway.show_personal_completion, snapshot.account, snapshot.tasks[0])
+    assert not execute(worker, gateway.refresh_personal_worklist, snapshot.account, snapshot.tasks[0])
     visible = page_script(session.page, r'''JSON.stringify([
         window.fixtureCompletionView.refreshes,
         document.getElementById('matCompletedToggle').getAttribute('aria-expanded')
     ])''')
     assert json.loads(visible) == [0, 'false']
+    if change == 'other-tab':
+        assert page_script(session.page, "document.getElementById('matList').hidden")
     assert not writes(history)
 
 
-def test_personal_write_allows_completion_view_expanded_only_by_workbox(site):
+def test_manually_expanded_completed_view_blocks_auto_refresh_and_writes(site):
     session, gateway, worker = open_site(site)
     rows, history = site[4:6]
     rows[0]['matStatus'] = '已完成'
@@ -328,18 +350,19 @@ def test_personal_write_allows_completion_view_expanded_only_by_workbox(site):
     snapshot = execute(worker, gateway.snapshot)
     actor, completed, task = snapshot.account, *snapshot.tasks
     session.set_personal_writes_enabled(True)
-    assert execute(worker, gateway.show_personal_completion, actor, completed)
     started = execute(worker, gateway.start_verified, actor, task, personal=True)
     assert started.stage is Stage.WORKING
 
     view = session.window.findChild(QWebEngineView)
     view.setFocus()
     page_script(session.page, "document.getElementById('matCompletedToggle').focus()")
-    for expanded in ('false', 'true'):
-        QTest.keyClick(view.focusProxy(), Qt.Key.Key_Space)
-        until(lambda: page_script(session.page,
-                                  "document.getElementById('matCompletedToggle').getAttribute('aria-expanded')")
-              == expanded)
+    QTest.keyClick(view.focusProxy(), Qt.Key.Key_Space)
+    until(lambda: page_script(session.page,
+                              "document.getElementById('matCompletedToggle').getAttribute('aria-expanded')")
+          == 'true')
+    assert not execute(worker, gateway.refresh_personal_worklist, actor, completed)
+    assert page_script(session.page, 'window.fixtureCompletionView.refreshes') == 0
+    assert page_script(session.page, "document.getElementById('matCompletedToggle').getAttribute('aria-expanded')") == 'true'
     with pytest.raises(GatewayError, match='原站正在'):
         execute(worker, gateway.complete_verified, actor, started, personal=True)
     assert writes(history) == [('/api/start-material', {'ids': [202]})]
@@ -356,8 +379,10 @@ def test_personal_completion_refresh_failure_keeps_verified_delivery_without_rep
     session.set_personal_writes_enabled(True)
     completed = execute(worker, gateway.complete_verified, actor, task, personal=True)
 
-    assert not execute(worker, gateway.show_personal_completion, actor, completed)
+    assert not execute(worker, gateway.refresh_personal_worklist, actor, completed)
     assert page_script(session.page, "document.getElementById('refreshStatus').dataset.state") == 'error'
+    assert page_script(session.page, "document.getElementById('matMine').checked")
+    assert page_script(session.page, "document.getElementById('matCompletedToggle').getAttribute('aria-expanded')") == 'false'
     assert execute(worker, gateway.read_submission, actor, completed)
     assert writes(history) == [('/api/complete-material', {'ids': [201]})]
 

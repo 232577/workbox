@@ -376,6 +376,7 @@ class FloatingController(QObject):
     def request_site_delivery_sync(self, project_id, task_id):
         if self.foreground_busy or self.closed or self.quitting:
             return
+        self.panel.activate_personal_site_workspace()
         if self.personal_site is not None and self.personal_site.site.current_personal_snapshot() is not None:
             self.personal_site.request_delivery_sync(project_id, task_id)
             return
@@ -501,6 +502,11 @@ class FloatingController(QObject):
 
         self.enqueue('本机已交付，正在复制交付文件', copy, on_complete=done, on_cancel=cancelled)
 
+    def _wake_confirmed_site_delivery(self):
+        self.panel.activate_personal_site_workspace()
+        if self.personal_site is not None:
+            self.personal_site.wake()
+
     def _complete_project_delivery(self, worker):
         self.refresh()
         if worker.cancelled:
@@ -510,8 +516,7 @@ class FloatingController(QObject):
             self.notify('确认交付失败：' + worker.error, kind='delivery-error')
             return
         result = worker.result
-        if self.personal_site is not None:
-            self.personal_site.wake()
+        self._wake_confirmed_site_delivery()
         if 'archive' not in result:
             self.notify('已确认交付。')
             self._start_delivery_linkage(worker)
@@ -544,8 +549,7 @@ class FloatingController(QObject):
         else:
             ids = worker.result['project_ids']
             self.notify(f'已归档并确认交付 {len(ids)} 个项目。', kind='page-success')
-            if self.personal_site is not None:
-                self.personal_site.wake()
+            self._wake_confirmed_site_delivery()
             self._start_delivery_linkage(worker)
 
     def set_project_deleted(self, project_id, deleted):
@@ -1129,7 +1133,7 @@ class FloatingController(QObject):
             message = '已移入历史文稿，以后交付仅包含当前文件。可在文件操作中查看历史文稿。'
         elif isinstance(worker.result, dict) and worker.result.get('operation') in ('rename', 'merge'):
             message = worker.result.get('message') or '项目变更已完成。'
-            if len(self.panel.project_list.selectedItems()) <= 1:
+            if len(self.panel.selected_project_ids()) <= 1:
                 changed_project_id = worker.result.get('project_id')
                 keep_project_detail = self.panel._project_detail_open
         elif isinstance(worker.result, dict) and 'deleted_project_ids' in worker.result:
@@ -1187,9 +1191,7 @@ class FloatingController(QObject):
         else:
             self.refresh()
         if changed_project_id and self.panel.tabs.currentIndex() == 0:
-            focused = self.panel.focus_visible_project(changed_project_id)
-            if focused and keep_project_detail:
-                self.panel.show_project_detail()
+            self.panel.focus_visible_project(changed_project_id, open_detail=keep_project_detail)
         if not self.queue and self.errors:
             if len(self.errors) == 1:
                 message = f'处理失败：{worker.error or self.errors[0]}'

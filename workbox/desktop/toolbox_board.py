@@ -2,12 +2,14 @@
 
 from collections import Counter
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from workbox.desktop.fluent_views import batch_progress_details, batch_progress_summary
 from workbox.desktop.theme import apply_scrollbar, theme_signal, tokens
 from workbox.projects.project_urgency import board_urgency
 
@@ -17,6 +19,7 @@ _LANES = (
     ('待交付', ('待交付',)),
     ('已完成', ('已交付',)),
 )
+_SELECTION_MODIFIERS = Qt.ControlModifier | Qt.ShiftModifier
 
 
 def _label(text, name):
@@ -26,27 +29,47 @@ def _label(text, name):
     return label
 
 
-def _original_batch(project):
-    batch_id = project.get('original_batch_id')
-    name = str(project.get('original_batch_name') or '').strip()
-    return (batch_id, name) if batch_id else (None, '未分批')
+def _project_batch(project, original_progress, *, include_local, batch_key):
+    local = (project.get('batch_markers') or ()) if include_local else ()
+    selected = next((marker for marker in local if marker['key'] == batch_key), None) if batch_key else None
+    original_id = project.get('original_batch_id')
+    if selected is None and original_id:
+        identity = str(original_id)
+        progress = original_progress.get(identity, {})
+        name = progress.get('label') or str(project.get('original_batch_name') or '').strip()
+        details = batch_progress_details(progress)
+        return (('original', identity), name, batch_progress_summary(progress, include_total=False),
+                '按本机已同步项目统计。' + details if details else '')
+    marker = selected or next(iter(local), None)
+    if marker:
+        return (('local', marker['key']), marker['label'], batch_progress_summary(marker, include_total=False),
+                batch_progress_details(marker))
+    return (None, '未分批', '', '')
 
 
 class ProjectTitle(QPushButton):
     drag_requested = Signal(int, object)
+    selection_requested = Signal(int, object)
+    detail_requested = Signal(int)
+    select_all_requested = Signal()
+    copy_requested = Signal()
+    context_requested = Signal(int, object)
 
-    def __init__(self, project_id, name, urgency, *, draggable):
+    def __init__(self, project_id, name, urgency, *, progress='', draggable):
         super().__init__()
         self.setObjectName('projectBoardTitle')
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.setMinimumHeight(34)
-        self.setAccessibleName(name + ('，' + urgency if urgency else ''))
-        self.setToolTip(name + ('\n拖动项目名可取出当前文件' if draggable else ''))
+        self.setAccessibleName('，'.join(filter(None, (name, urgency, progress))))
+        self.setAccessibleDescription('双击或按 Enter 查看详情。')
+        self.setToolTip(name + '\n双击查看详情' + ('\n拖动项目名可取出当前文件' if draggable else ''))
         self._project_id = project_id
         self._drag_enabled = draggable
         self._press = None
+        self._modifiers = Qt.NoModifier
+        self.clicked.connect(lambda: self.selection_requested.emit(self._project_id, self._modifiers))
         row = QHBoxLayout(self)
         row.setContentsMargins(7, 5, 6, 5)
         row.setSpacing(4)
@@ -55,19 +78,69 @@ class ProjectTitle(QPushButton):
         title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         title.setAttribute(Qt.WA_TransparentForMouseEvents)
         row.addWidget(title, 1)
-        if urgency:
-            badge = _label(urgency, 'projectBoardUrgency')
-            badge.setAttribute(Qt.WA_TransparentForMouseEvents)
-            row.addWidget(badge, 0, Qt.AlignVCenter)
+        if urgency or progress:
+            badges = QVBoxLayout()
+            badges.setSpacing(2)
+            for caption, style in ((urgency, 'projectBoardUrgency'), (progress, 'projectBoardProgress')):
+                if caption:
+                    badge = _label(caption, style)
+                    badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+                    badges.addWidget(badge, 0, Qt.AlignRight)
+            row.addLayout(badges)
 
     def mousePressEvent(self, event):
-        if self._drag_enabled and event.button() == Qt.LeftButton:
+        if (self._drag_enabled and event.button() == Qt.LeftButton
+                and not event.modifiers() & _SELECTION_MODIFIERS):
             self._press = event.position().toPoint()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._press = None
-        super().mouseReleaseEvent(event)
+        self._modifiers = event.modifiers()
+        try:
+            super().mouseReleaseEvent(event)
+        finally:
+            self._modifiers = Qt.NoModifier
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and event.modifiers() == Qt.NoModifier:
+            self._press = None
+            self.setDown(False)
+            self.detail_requested.emit(self._project_id)
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def nextCheckState(self):
+        # 选中状态由看板统一更新，避免普通按钮点击先反转勾选状态。
+        pass
+
+    def keyPressEvent(self, event):
+        modifiers = event.modifiers()
+        if event.matches(QKeySequence.Copy):
+            self.copy_requested.emit()
+        elif event.key() == Qt.Key_A and modifiers == Qt.ControlModifier:
+            self.select_all_requested.emit()
+        elif event.key() == Qt.Key_Menu or (event.key() == Qt.Key_F10 and modifiers == Qt.ShiftModifier):
+            self.context_requested.emit(self._project_id, self.mapToGlobal(self.rect().center()))
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and modifiers in (Qt.NoModifier, Qt.KeypadModifier):
+            if not event.isAutoRepeat():
+                self.detail_requested.emit(self._project_id)
+        else:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+
+    def keyReleaseEvent(self, event):
+        self._modifiers = event.modifiers()
+        try:
+            super().keyReleaseEvent(event)
+        finally:
+            self._modifiers = Qt.NoModifier
+
+    def contextMenuEvent(self, event):
+        self.context_requested.emit(self._project_id, event.globalPos())
+        event.accept()
 
     def mouseMoveEvent(self, event):
         if (self._press is not None and event.buttons() & Qt.LeftButton
@@ -145,7 +218,7 @@ class ProjectLane(QFrame):
         self._restore_scroll(self._resize_anchor, self.scroll.verticalScrollBar().value())
         self._resize_anchor = None
 
-    def update_projects(self, projects, duplicates, board, *, group_batches=False):
+    def update_projects(self, projects, duplicates, board, *, batch_info=None):
         entries = []
         for project in projects:
             archived = bool(project.get('archived_at') or project.get('deleted_at'))
@@ -155,12 +228,13 @@ class ProjectLane(QFrame):
                 label = f"原站 #{project['original_task_id']}" if project.get('original_task_id') else f'工作箱 #{pid}'
                 name = f'{name} · {label}'
             entries.append((pid, name, board_urgency(project), project['status'], archived,
-                            _original_batch(project) if group_batches else None))
+                            batch_info[pid] if batch_info is not None else None))
         signature = tuple(entries)
         if signature == self._signature:
             return
         self._signature = signature
         bar = self.scroll.verticalScrollBar()
+        selected_ids = set(board.selected_ids)
         scroll_position = bar.value()
         anchor = self._scroll_anchor()
         focus = QApplication.focusWidget()
@@ -176,34 +250,43 @@ class ProjectLane(QFrame):
         self.count.setText(str(len(projects)))
         self.setAccessibleDescription(f'{len(projects)} 个项目')
         groups = {}
-        batch_names = {}
+        batch_headers = {}
         for entry in entries:
-            if group_batches:
-                batch_id, batch_name = entry[-1]
-                if not batch_names.get(batch_id):
-                    batch_names[batch_id] = batch_name
+            if batch_info is not None:
+                batch_id, batch_name, progress, details = entry[-1]
+                if batch_id not in batch_headers or not batch_headers[batch_id][0]:
+                    batch_headers[batch_id] = batch_name, progress, details
             else:
                 batch_id = None
             groups.setdefault(batch_id, []).append(entry)
         for batch_id, group in groups.items():
             target = layout
-            if group_batches:
-                batch_name = batch_names[batch_id] or f'原站批次 {batch_id}'
+            if batch_info is not None:
+                batch_name, progress, details = batch_headers[batch_id]
+                batch_name = batch_name or f'原站批次 {batch_id[1]}'
                 batch_frame = QFrame()
                 batch_frame.setObjectName('projectBoardBatch')
                 batch_frame.setAccessibleName(batch_name)
                 target = QVBoxLayout(batch_frame)
                 target.setContentsMargins(5, 4, 5, 5)
                 target.setSpacing(4)
-                group_title = _label(f'{batch_name}  {len(group)} 项', 'projectBoardBatchTitle')
+                title = f'{batch_name}  {len(group)} 项'
+                group_title = _label(f'{title} · {progress}' if progress else title, 'projectBoardBatchTitle')
+                group_title.setToolTip(details)
+                group_title.setAccessibleDescription(details)
                 group_title.setWordWrap(True)
                 group_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
                 target.addWidget(group_title)
                 layout.addWidget(batch_frame)
             for pid, name, urgency, status, archived, _ in group:
-                title = ProjectTitle(pid, name, urgency, draggable=status != '待开发' and not archived)
-                title.setChecked(pid == board.selected_id)
-                title.clicked.connect(lambda _checked=False, value=pid: board.select(value))
+                title = ProjectTitle(pid, name, urgency, progress='开发中' if status == '开发中' else '',
+                                     draggable=status != '待开发' and not archived)
+                title.setChecked(pid in selected_ids)
+                title.selection_requested.connect(board.select)
+                title.detail_requested.connect(board.open_project)
+                title.select_all_requested.connect(board.select_all)
+                title.copy_requested.connect(board.copy_requested)
+                title.context_requested.connect(board.open_context)
                 title.drag_requested.connect(board.file_drag_requested)
                 self.rows[pid] = title
                 if status == '待交付' and not archived:
@@ -238,21 +321,28 @@ class ProjectBoard(QWidget):
     project_requested = Signal(int)
     delivery_requested = Signal(int)
     file_drag_requested = Signal(int, object)
+    selection_changed = Signal()
+    copy_requested = Signal()
+    context_requested = Signal(int, object)
 
     def __init__(self):
         super().__init__()
         self.setAccessibleName('项目看板')
-        self.selected_id = None
+        self.selected_ids = ()
+        self._selection_anchor = None
+        self._single_selection = False
+        self._detail_widget = None
+        self._detail_lane = None
         self.busy = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(5)
-        columns = QHBoxLayout()
-        columns.setSpacing(8)
-        outer.addLayout(columns, 1)
+        self.columns = QHBoxLayout()
+        self.columns.setSpacing(8)
+        outer.addLayout(self.columns, 1)
         self.lanes = {name: ProjectLane(name) for name, _ in _LANES}
         for lane in self.lanes.values():
-            columns.addWidget(lane, 1)
+            self.columns.addWidget(lane, 1)
         self._apply_theme()
         theme_signal().connect(self._apply_theme)
 
@@ -275,6 +365,10 @@ class ProjectBoard(QWidget):
                 background: %(warning_bg)s; color: %(state_pending)s; font-size: 11px;
                 border-radius: 3px; padding: 1px 3px;
             }
+            QLabel#projectBoardProgress {
+                background: %(notice_bg)s; color: %(ink)s; font-size: 11px;
+                border-radius: 3px; padding: 1px 3px;
+            }
             QPushButton#projectBoardTitle {
                 background: %(surface)s; border: 1px solid %(border)s; border-radius: 4px; padding: 0;
             }
@@ -291,18 +385,124 @@ class ProjectBoard(QWidget):
             QPushButton#projectBoardDeliver:disabled { color: %(disabled)s; background: %(disabled_bg)s; }
         ''' % tokens())
 
-    def update_projects(self, projects):
+    def update_projects(self, projects, *, single_selection=False, original_batch_progress=None, batch_key=None):
+        self._single_selection = single_selection
         duplicates = Counter(project['name'] for project in projects)
+        original_progress = original_batch_progress or {}
         for name, states in _LANES:
             rows = [project for project in projects if project['status'] in states]
-            self.lanes[name].update_projects(rows, duplicates, self, group_batches=name == '待开发')
+            batch_info = None if name == '已完成' else {
+                row['id']: _project_batch(row, original_progress, include_local=name == '待交付', batch_key=batch_key)
+                for row in rows
+            }
+            self.lanes[name].update_projects(rows, duplicates, self, batch_info=batch_info)
+        visible_ids = tuple(pid for lane in self.lanes.values() for pid in lane.rows)
+        previous_selection = set(self.selected_ids)
+        selected_ids = tuple(pid for pid in visible_ids if pid in previous_selection)
+        self._set_selection(selected_ids[:1] if single_selection else selected_ids)
+        if self._selection_anchor not in visible_ids:
+            self._selection_anchor = next(iter(self.selected_ids), None)
 
-    def select(self, project_id):
-        self.selected_id = project_id
+    def attach_detail(self, widget):
+        self._detail_widget = widget
+        self.columns.addWidget(widget, 2)
+        widget.hide()
+
+    def set_detail_project(self, project_id):
+        lane = next((lane for lane in self.lanes.values() if project_id in lane.rows), None)
+        if lane is self._detail_lane:
+            return False
+        self._detail_lane = lane
+        if lane is not None:
+            # 已完成列保持在右侧，其余选中列放在详情左侧。
+            self.columns.removeWidget(self._detail_widget)
+            position = 0 if lane is self.lanes['已完成'] else self.columns.count()
+            self.columns.insertWidget(position, self._detail_widget, 2)
+        for column in self.lanes.values():
+            column.setVisible(lane is None or column is lane)
+        self._detail_widget.setVisible(lane is not None)
+        self.columns.activate()
+        if lane is not None:
+            self._set_selection(tuple(pid for pid in self.selected_ids if pid in lane.rows))
+        return True
+
+    def _displayed_lanes(self):
+        return (self._detail_lane,) if self._detail_lane is not None else self.lanes.values()
+
+    def _visible_ids(self):
+        return tuple(pid for lane in self._displayed_lanes() for pid in lane.rows)
+
+    @property
+    def visible_project_count(self):
+        return sum(len(lane.rows) for lane in self._displayed_lanes())
+
+    def project_has_focus(self, project_id):
+        focus = self.window().focusWidget()
+        return focus is not None and any(
+            focus in (lane.rows.get(project_id), lane.actions.get(project_id))
+            for lane in self._displayed_lanes()
+        )
+
+    def _set_selection(self, project_ids):
+        if self.selected_ids == project_ids:
+            return
+        self.selected_ids = project_ids
+        selected = set(project_ids)
         for lane in self.lanes.values():
             for row_id, title in lane.rows.items():
-                title.setChecked(row_id == project_id)
-        self.project_requested.emit(project_id)
+                title.setChecked(row_id in selected)
+        self.selection_changed.emit()
+
+    def select(self, project_id, modifiers=Qt.NoModifier):
+        visible_ids = self._visible_ids()
+        if project_id not in visible_ids:
+            return False
+        if self._single_selection or not modifiers & _SELECTION_MODIFIERS:
+            self._selection_anchor = project_id
+            self._set_selection((project_id,))
+        elif modifiers & Qt.ShiftModifier:
+            anchor = self._selection_anchor if self._selection_anchor in visible_ids else project_id
+            start, end = sorted((visible_ids.index(anchor), visible_ids.index(project_id)))
+            selected = set(visible_ids[start:end + 1])
+            if modifiers & Qt.ControlModifier:
+                selected.update(self.selected_ids)
+            self._set_selection(tuple(pid for pid in visible_ids if pid in selected))
+        else:
+            self._selection_anchor = project_id
+            selected = set(self.selected_ids) ^ {project_id}
+            self._set_selection(tuple(pid for pid in visible_ids if pid in selected))
+        return True
+
+    def open_project(self, project_id):
+        if self.select(project_id):
+            self.project_requested.emit(project_id)
+
+    def select_all(self):
+        if not self._single_selection:
+            self._set_selection(self._visible_ids())
+
+    def clear_selection(self):
+        self._selection_anchor = None
+        self._set_selection(())
+
+    def focus_project(self, project_id, *, select=True):
+        for lane in self._displayed_lanes():
+            title = lane.rows.get(project_id)
+            if title is not None:
+                if select and project_id not in self.selected_ids:
+                    self._selection_anchor = project_id
+                    self._set_selection((project_id,))
+                viewport = lane.scroll.viewport()
+                bounds = QRect(title.mapTo(viewport, QPoint()), title.size())
+                if not viewport.rect().intersects(bounds):
+                    lane.scroll.ensureWidgetVisible(title, 0, 0)
+                title.setFocus(Qt.OtherFocusReason)
+                return True
+        return False
+
+    def open_context(self, project_id, position):
+        if self.focus_project(project_id):
+            self.context_requested.emit(project_id, position)
 
     def set_busy(self, busy):
         self.busy = busy

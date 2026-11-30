@@ -187,13 +187,13 @@ class _Worker(QObject):
             status = result(Outcome.PENDING, message)
         self.personal_delivery_finished.emit(status)
         if status.outcome is Outcome.SUBMITTED:
-            show_completion = getattr(self._gateway, 'show_personal_completion', None)
+            refresh_worklist = getattr(self._gateway, 'refresh_personal_worklist', None)
             try:
-                if show_completion is not None and _no_office_login(self._workbox):
-                    show_completion(actor, verified)
+                if refresh_worklist is not None and _no_office_login(self._workbox):
+                    refresh_worklist(actor, verified)
             except Exception:
                 # Updating the browser view is independent of the verified delivery receipt.
-                logging.debug('刷新原站完成记录失败', exc_info=True)
+                logging.debug('刷新原站待办失败', exc_info=True)
 
     def _check_delivery_accounts(self):
         self._guard_pair()
@@ -464,9 +464,10 @@ class IntakeController(QObject):
     personal_file_requested = Signal(str, object, object)
     personal_delivery_finished = Signal(object)
     personal_sync_requested = Signal(object)
+    saved_original_login_result = Signal(str, str)
 
     def __init__(self, window, url: str, material_root: Path | None, journal_path: Path, *, settings: Path,
-                 gateway=None, personal_sync_enabled: bool = False):
+                 gateway=None, personal_sync_enabled: bool = False, original_site_profile: Path | None = None):
         super().__init__(window)
         self._window = window
         self._snapshot = Snapshot(None)
@@ -488,14 +489,19 @@ class IntakeController(QObject):
         self._personal_workspace = False
         self._personal_snapshot = None
         self._personal_request_actor = None
+        self._saved_login_expected = None
+        self._saved_login_ready = False
         self._directory = material_root
         self._site_session = None
         self._pair_guard = None
         if gateway is None:
             from workbox.team_delivery.qt_site import QtSiteSession, QtSiteGateway
             self._pair_guard = PairGuard()
-            self._site_session = QtSiteSession(url, window, pair_guard=self._pair_guard)
+            self._site_session = QtSiteSession(url, window, pair_guard=self._pair_guard,
+                                               profile_directory=original_site_profile)
             self._site_session.identity_invalidated.connect(self._original_identity_invalidated)
+            self._site_session.restored.connect(self._original_session_loaded)
+            self._site_session.saved_login_finished.connect(self._saved_original_login_finished)
             gateway = QtSiteGateway(self._site_session)
         self._worker = _Worker(url, material_root, journal_path, gateway=gateway, pair_guard=self._pair_guard,
                                personal_journal=settings.parent / '交件记录' / '个人交付.sqlite')
@@ -538,6 +544,50 @@ class IntakeController(QObject):
         self._thread.start()
         self._timer.start()
         if self._window.isVisible():
+            self._poll(immediate=True)
+
+    @Slot()
+    def resume_original_session(self) -> None:
+        if self._site_session is not None and self._thread.is_alive():
+            self._site_session.resume_from_profile()
+
+    def can_start_saved_original_login(self) -> bool:
+        return self._site_session is not None and not self._busy and self._thread.is_alive()
+
+    def start_saved_original_login(self, credential) -> bool:
+        if not self.can_start_saved_original_login() or not self._admit():
+            return False
+        self._saved_login_expected = site_account(credential.username)
+        self._saved_login_ready = False
+        self._show_read_deferred(None, '正在核对这是家登录。')
+        if not self._site_session.start_saved_login(credential.username, credential.password):
+            self._saved_original_login_finished('unavailable')
+            return False
+        return True
+
+    @Slot(str)
+    def _saved_original_login_finished(self, result: str) -> None:
+        username = self._saved_login_expected
+        if username is None:
+            return
+        if result == 'ready':
+            self._saved_login_ready = True
+            self._last_refresh_started = monotonic()
+            self._commands.put((self._worker.refresh, ()))
+        else:
+            self._idle()
+        self.saved_original_login_result.emit(result, username)
+
+    def forget_saved_original_login(self) -> None:
+        self._saved_login_expected = None
+        self._saved_login_ready = False
+        self._last_refresh_started = float('-inf')
+        self._poll(immediate=True)
+
+    @Slot(bool)
+    def _original_session_loaded(self, ok: bool) -> None:
+        if ok:
+            self._last_refresh_started = float('-inf')
             self._poll(immediate=True)
 
     def stop(self) -> None:
@@ -584,7 +634,8 @@ class IntakeController(QObject):
         office_signed_out = (self._office.login_state == 'signed-out'
                              if self._office is not None and self._office_connection is not None
                              else _no_office_login(self._office_connection))
-        if (self._personal_workspace and self._current_readable and actor is not None and actor.role == 'material'
+        if (self._saved_login_expected is None and self._personal_workspace and self._current_readable
+                and actor is not None and actor.role == 'material'
                 and site_account(actor.username) and office_signed_out):
             return self._snapshot
         return None
@@ -732,6 +783,8 @@ class IntakeController(QObject):
     @Slot()
     def open_login(self) -> None:
         if self._admit():
+            self._saved_login_expected = None
+            self._saved_login_ready = False
             if self._snapshot.account is None:
                 self._login_check_until = monotonic() + 120
                 self._timer.setInterval(_LOGIN_CHECK_MS)
@@ -893,6 +946,12 @@ class IntakeController(QObject):
 
     @Slot(object)
     def _show_snapshot(self, snapshot: Snapshot) -> None:
+        if self._saved_login_expected is not None:
+            if (not self._saved_login_ready or snapshot.account is None
+                    or site_account(snapshot.account.username) != self._saved_login_expected):
+                return
+            self._saved_login_expected = None
+            self._saved_login_ready = False
         self._snapshot = snapshot
         self._current_readable = True
         if snapshot.account is not None and not self._waiting_workbox:
@@ -910,6 +969,8 @@ class IntakeController(QObject):
 
     @Slot(object, str)
     def _show_read_deferred(self, account: Account | None, message: str) -> None:
+        if self._saved_login_expected is not None and account is not None:
+            return
         if self._snapshot.account != account:
             self._snapshot = Snapshot(account)
             self._current_readable = False

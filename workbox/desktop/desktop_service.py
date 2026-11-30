@@ -110,6 +110,31 @@ def _project_added_on(value):
         return None
 
 
+def _read_original_batch_progress(connection):
+    # 沿用看板的原站绑定口径。统计本机已同步的项目，归档仍计入，删除不计入。
+    rows = connection.execute('''
+        SELECT o.source_batch_id AS batch_id, MAX(NULLIF(TRIM(o.source_batch_name), '')) AS label,
+            SUM(d.deleted_at IS NULL) AS total_count,
+            SUM(d.deleted_at IS NULL AND p.status='已交付') AS delivered_count,
+            SUM(d.deleted_at IS NULL AND p.status='待交付') AS pending_delivery_count
+        FROM original_site_active_projects o
+        JOIN projects p ON p.id=o.active_project_id
+        LEFT JOIN project_deletions d ON d.project_id=p.id
+        WHERE o.source_batch_id!=''
+        GROUP BY o.source_batch_id
+    ''')
+    return {
+        row['batch_id']: dict(
+            label=row['label'] or f"原站批次 {row['batch_id']}",
+            total_count=row['total_count'],
+            delivered_count=row['delivered_count'],
+            pending_delivery_count=row['pending_delivery_count'],
+            remaining_count=row['total_count'] - row['delivered_count'],
+        )
+        for row in rows
+    }
+
+
 def _read_project_added_dates(connection, *, archived, deleted):
     # 日期选择只随可见域变化，不受搜索、状态或当前日期选择缩小。
     clauses = ['NOT EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id=p.id)']
@@ -230,6 +255,7 @@ class DesktopService(WorkBox):
             connection.execute('BEGIN')
             projects = self.db.list_projects(connection=connection, **filters)
             index = read_project_batch_index(connection)
+            original_batch_progress = _read_original_batch_progress(connection)
             added_dates, date_choices = _read_project_added_dates(connection, archived=archived, deleted=deleted)
             aliases, merged_ids = {}, {}
             for row in connection.execute('''SELECT DISTINCT c.canonical_id AS project_id,a.name AS alias_name
@@ -273,7 +299,7 @@ class DesktopService(WorkBox):
                 result.append(project)
         return dict(projects=result, batch_options=index['options'], added_date_choices=date_choices,
                     warnings=index['warnings'], status_counts=dict(status_counts),
-                    total_count=sum(status_counts.values()))
+                    total_count=sum(status_counts.values()), original_batch_progress=original_batch_progress)
 
     @staticmethod
     def _receipt(row, *, duplicate=False):

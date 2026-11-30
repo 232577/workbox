@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from workbox.desktop.desktop_service import DesktopService
+from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
 
 
 @pytest.fixture
@@ -66,6 +67,48 @@ def test_pending_delivery_is_separate_from_remaining_work_without_writes(service
         assert marker['remaining_count'] - marker['pending_delivery_count'] == 2
     with service.db.connect() as connection:
         assert list(connection.iterdump()) == before
+
+
+def test_original_batch_progress_uses_canonical_projects_outside_current_filters(service):
+    account = Account('fixture', '匿名材料员', 'material', 'fixture-session', 'fixture-material')
+    tasks = (
+        Task('61', '匿名原站待开发', account.id, Stage.READY, '61-1',
+             original_batch_id='batch-61', original_batch_name='匿名同名批次'),
+        Task('62', '匿名原站待交付', account.id, Stage.READY, '62-1', original_batch_id='batch-61'),
+        Task('63', '匿名原站已交付', account.id, Stage.READY, '63-1', original_batch_id='batch-61'),
+        Task('64', '匿名另一原站批次', account.id, Stage.READY, '64-1',
+             original_batch_id='batch-64', original_batch_name='匿名同名批次'),
+        Task('65', '匿名没有批次编号', account.id, Stage.READY, '65-1',
+             original_batch_name='匿名同名批次'),
+    )
+    assert service.sync_personal_site_snapshot(Snapshot(account, tasks)) == 5
+    ids = {row['original_task_id']: row['id'] for row in service.list_projects()}
+    target, = service.receive_text('1. 匿名合并保留平台')['project_ids']
+    service.set_status(ids['62'], '待交付')
+    deliver(service, ids['63'])
+    service.bulk_update_projects([ids['63']], archived=True)
+    service.set_status(target, '开发中')
+    with service.db.connect() as connection:
+        connection.execute('''INSERT INTO project_merges(source_id,target_id,operation_id,snapshot_json)
+                              VALUES (?,?,'anonymous-site-merge','{}')''', (ids['61'], target))
+
+    counts = {'label': '匿名同名批次', 'total_count': 3, 'delivered_count': 1,
+              'pending_delivery_count': 1, 'remaining_count': 2}
+    snapshot = service.project_workbench_snapshot()
+    assert {row['id'] for row in snapshot['projects'] if row['original_batch_id'] == 'batch-61'} == {
+        target, ids['62']}
+    assert set(snapshot['original_batch_progress']) == {'batch-61', 'batch-64'}
+    assert snapshot['original_batch_progress']['batch-61'] == counts
+    assert snapshot['original_batch_progress']['batch-64']['total_count'] == 1
+    assert {item['source_kind'] for item in snapshot['batch_options']} <= {'receipt', 'creation_batch'}
+    for filters in ({'query': '匿名原站待交付'}, {'archived': True}, {'status': '待开发'}):
+        assert service.project_workbench_snapshot(**filters)['original_batch_progress']['batch-61'] == counts
+
+    service.delete_project(ids['62'], confirmed=True)
+    assert service.project_workbench_snapshot(deleted=True)['original_batch_progress']['batch-61'] == {
+        **counts, 'total_count': 2, 'pending_delivery_count': 0, 'remaining_count': 1}
+    service.restore_deleted_project(ids['62'])
+    assert service.project_workbench_snapshot()['original_batch_progress']['batch-61'] == counts
 
 
 def test_pending_delivery_counts_follow_current_state_and_deleted_members(service):

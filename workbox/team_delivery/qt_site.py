@@ -4,20 +4,23 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
+from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, time
 from unicodedata import normalize
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtWebEngineCore import (
     QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QVBoxLayout, QWidget
+from shiboken6 import delete
 
 from workbox.team_delivery.contracts import Account, ActionUncertain, GatewayError, Snapshot, Stage, Task
+from workbox.team_delivery.qt_site_login_script import SAVED_LOGIN
 from workbox.team_delivery.qt_site_script import OBSERVE, OPERATE
 
 
@@ -144,10 +147,15 @@ class QtSiteSession(QObject):
     requested = Signal(object)
     cancelled = Signal(object)
     identity_invalidated = Signal()
+    restored = Signal(bool)
+    saved_login_finished = Signal(str)
 
-    def __init__(self, origin=_ORIGINAL, parent=None, *, pair_guard=None):
+    def __init__(self, origin=_ORIGINAL, parent=None, *, pair_guard=None, profile_directory: Path | None = None):
         super().__init__(parent)
         self.origin = _approved_origin(origin)
+        self._profile_directory = profile_directory
+        self._restore_failed = False
+        self._initial_load_pending = False
         self.page = self.window = self._profile = self._requests = None
         self._pair_guard = pair_guard
         self._lock = Lock()
@@ -157,12 +165,15 @@ class QtSiteSession(QObject):
         self._personal_enabled = False
         self._personal_permits = {}
         self._personal_sent = set()
+        self._saved_login_key = None
+        self._saved_login_running = False
+        self._saved_login_expiring = False
         self.requested.connect(self._run, Qt.ConnectionType.QueuedConnection)
         self.cancelled.connect(self._cancel_script, Qt.ConnectionType.QueuedConnection)
 
     def set_personal_writes_enabled(self, enabled):
         with self._lock:
-            self._personal_enabled = bool(enabled) and not self._closed
+            self._personal_enabled = bool(enabled) and not self._closed and self._saved_login_key is None
             if not self._personal_enabled:
                 self._personal_permits.clear()
 
@@ -205,6 +216,8 @@ class QtSiteSession(QObject):
         with self._lock:
             if self._closed:
                 raise GatewayError(_MESSAGES['closed'])
+            if self._saved_login_key is not None and operation != 'open':
+                raise GatewayError(_MESSAGES['account'])
             if not self._opened and operation != 'open':
                 return self._epoch, {'account': None, 'rows': []}
         guard = self._pair_guard
@@ -216,6 +229,8 @@ class QtSiteSession(QObject):
             with self._lock:
                 if self._closed:
                     raise GatewayError(_MESSAGES['closed'])
+                if self._saved_login_key is not None and operation != 'open':
+                    raise GatewayError(_MESSAGES['account'])
                 self._pending.add(job)
             self.requested.emit(job)
             if not job.ready.wait(_TIMEOUT + 1):
@@ -248,6 +263,8 @@ class QtSiteSession(QObject):
         self._invalidate_pair()
         self._mark_original_auth_change()
         self._cancel_obsolete_identity_jobs()
+        if self._saved_login_running:
+            self._expire_saved_login(self._saved_login_key)
 
     def _mark_original_auth_change(self):
         # The interceptor runs before login/logout is sent. Revoke old permits
@@ -277,7 +294,52 @@ class QtSiteSession(QObject):
             self.page.runJavaScript(f'globalThis.workboxSitePending?.get({key})?.abort(); '
                                     f'delete globalThis[{key}];', _WORLD)
 
-    def _new_window(self):
+    def _new_profile(self):
+        directory = self._profile_directory
+        cookies = QWebEngineProfile.PersistentCookiesPolicy
+        if directory is None:
+            profile = QWebEngineProfile(self)
+            profile.setPersistentCookiesPolicy(cookies.NoPersistentCookies)
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            path = str(directory.resolve())
+            scope = sha256(f'{self.origin}\n{path}'.encode('utf-8')).hexdigest()
+            profile = QWebEngineProfile('workbox-original-' + scope, self)
+            profile.setPersistentStoragePath(path)
+            profile.setCachePath(str(Path(path) / 'cache'))
+            profile.setPersistentCookiesPolicy(cookies.ForcePersistentCookies)
+        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+        profile.setPersistentPermissionsPolicy(QWebEngineProfile.PersistentPermissionsPolicy.AskEveryTime)
+        return profile
+
+    def resume_from_profile(self) -> bool:
+        """Load the existing profile in the GUI thread without showing the window."""
+        directory = self._profile_directory
+        if self._closed or self.window is not None or directory is None:
+            return False
+        try:
+            if not directory.is_dir():
+                return False
+            self._new_window(restoring=True)
+        except (OSError, RuntimeError):
+            return False
+        return True
+
+    @Slot(bool)
+    def _restore_finished(self, loaded):
+        self._remember_initial_load(loaded)
+        if not self._closed and self.page is not None:
+            self.restored.emit(not self._restore_failed)
+
+    @Slot(bool)
+    def _remember_initial_load(self, loaded):
+        self._initial_load_pending = False
+        page = self.page
+        if page is not None and not self._closed:
+            self._restore_failed = not loaded or _origin_key(page.url()) != _origin_key(QUrl(self.origin))
+
+    def _new_window(self, *, restoring=False):
+        profile = self._new_profile()
         window = QWidget(None, Qt.WindowType.Window | Qt.WindowType.WindowMinMaxButtonsHint
                          | Qt.WindowType.WindowCloseButtonHint)
         window.setWindowTitle('这是家 · 原站')
@@ -289,10 +351,6 @@ class QtSiteSession(QObject):
         view.setAccessibleName('这是家原站')
         layout.addWidget(view)
 
-        profile = QWebEngineProfile(self)
-        profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
-        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
-        profile.setPersistentPermissionsPolicy(QWebEngineProfile.PersistentPermissionsPolicy.AskEveryTime)
         interceptor = _OriginRequests(self.origin, profile, self._pair_guard, self)
         interceptor.auth_changed.connect(self._cancel_obsolete_identity_jobs, Qt.ConnectionType.QueuedConnection)
         profile.setUrlRequestInterceptor(interceptor)
@@ -306,11 +364,14 @@ class QtSiteSession(QObject):
         observer.setSourceCode(OBSERVE)
         page.scripts().insert(observer)
         page.loadStarted.connect(self._identity_changed)
+        finish_load = self._restore_finished if restoring else self._remember_initial_load
+        page.loadFinished.connect(finish_load, Qt.ConnectionType.SingleShotConnection)
         page.renderProcessTerminated.connect(lambda *_args: self._identity_changed())
         view.setPage(page)
         self.page, self.window, self._profile, self._requests = page, window, profile, interceptor
         with self._lock:
             self._opened = True
+        self._initial_load_pending = True
         page.load(QUrl(self.origin + '/'))
 
     def _show_window(self):
@@ -320,13 +381,157 @@ class QtSiteSession(QObject):
         self.window.raise_()
         self.window.activateWindow()
 
+    def start_saved_login(self, username: str, password: str) -> bool:
+        """Start one same-origin login attempt on the GUI thread."""
+        if (QThread.currentThread() != self.thread() or not isinstance(username, str) or not username.strip()
+                or not isinstance(password, str) or not password):
+            return False
+        with self._lock:
+            if self._closed or self._saved_login_key is not None:
+                return False
+            key = 'workboxSavedLogin' + uuid4().hex
+            self._saved_login_key = key
+            self._personal_enabled = False
+        self._identity_changed()
+        deadline = monotonic() + _TIMEOUT
+        utc_deadline = int((time() + _TIMEOUT) * 1000)
+
+        def launch():
+            if self._saved_login_key != key:
+                return
+            try:
+                if self.page is None:
+                    self._new_window()
+                elif self._restore_failed:
+                    self._restore_failed = False
+                    self._initial_load_pending = True
+                    self.page.loadFinished.connect(self._remember_initial_load, Qt.ConnectionType.SingleShotConnection)
+                    self.page.load(QUrl(self.origin + '/'))
+                wait_for_page(self.page)
+            except (OSError, RuntimeError):
+                self._finish_saved_login(key, 'unavailable')
+
+        def wait_for_page(page):
+            if self._saved_login_key != key:
+                return
+            if self.page is not page or monotonic() >= deadline:
+                self._finish_saved_login(key, 'unavailable')
+            elif self._initial_load_pending or page.isLoading():
+                QTimer.singleShot(40, self, lambda: wait_for_page(page))
+            elif self._restore_failed or _origin_key(page.url()) != _origin_key(QUrl(self.origin)):
+                self._finish_saved_login(key, 'unavailable')
+            else:
+                self._run_saved_login(page, key, username.strip(), password, utc_deadline)
+
+        QTimer.singleShot(0, self, launch)
+        QTimer.singleShot(_TIMEOUT * 1000, self, lambda: self._expire_saved_login(key))
+        return True
+
+    def _run_saved_login(self, page, key, username, password, utc_deadline):
+        # Authentication requests revoke the normal identity epoch. This isolated
+        # job belongs to the same page, rather than carrying the pre-login epoch.
+        self._saved_login_running = True
+        arguments = json.dumps(dict(origin=self.origin, username=username, password=password,
+                                    deadline=utc_deadline, requestKey=key))
+        quoted_key = json.dumps(key)
+        start = (f'(()=>{{const state=globalThis[{quoted_key}]={{started:false,result:null}};'
+                 f'({SAVED_LOGIN})({arguments},state).then(result=>{{state.result=result;}});return true;}})()')
+        inspect = (f'(()=>{{const state=globalThis[{quoted_key}];'
+                   'return state?.result ? JSON.stringify(state) : "";})()')
+
+        def poll():
+            if self._saved_login_key != key or self._saved_login_expiring:
+                return
+            if self.page is not page or _origin_key(page.url()) != _origin_key(QUrl(self.origin)):
+                self._finish_saved_login(key, 'unavailable', discard=True)
+                return
+            try:
+                page.runJavaScript(inspect, _WORLD, received)
+            except RuntimeError:
+                self._finish_saved_login(key, 'unavailable', discard=True)
+
+        def received(raw):
+            if self._saved_login_key != key or self._saved_login_expiring or self.page is not page:
+                return
+            if not raw:
+                QTimer.singleShot(40, self, poll)
+                return
+            try:
+                state = json.loads(raw)
+                result, started = state['result'], state['started']
+                if result not in ('ready', 'unavailable', 'manual-required') or type(started) is not bool:
+                    raise ValueError
+            except (TypeError, ValueError, KeyError):
+                result, started = 'unavailable', True
+            # Release the page outside the WebEngine script callback.
+            discard = started and result != 'ready'
+
+            def finish():
+                if not self._saved_login_expiring and self.page is page:
+                    self._finish_saved_login(key, result, discard=discard)
+
+            QTimer.singleShot(0, self, finish)
+
+        try:
+            page.runJavaScript(start, _WORLD, lambda _: poll())
+        except RuntimeError:
+            self._finish_saved_login(key, 'unavailable')
+
+    def _expire_saved_login(self, key):
+        if self._saved_login_key != key or self._saved_login_expiring:
+            return
+        page = self.page
+        if not self._saved_login_running or page is None:
+            self._finish_saved_login(key, 'unavailable')
+            return
+        self._saved_login_expiring = True
+        quoted_key = json.dumps(key)
+        # Stop the probe and observe the native action marker in the same
+        # renderer turn. A responsive, untouched form can stay open.
+        probe = (f'(()=>{{globalThis.workboxSitePending?.get({quoted_key})?.abort();'
+                 f'return globalThis[{quoted_key}]?.started ?? null;}})()')
+
+        def finish(started):
+            QTimer.singleShot(0, self, lambda: self._finish_saved_login(
+                key, 'unavailable', discard=started is not False))
+
+        try:
+            page.runJavaScript(probe, _WORLD, finish)
+        except RuntimeError:
+            self._finish_saved_login(key, 'unavailable', discard=True)
+            return
+        QTimer.singleShot(500, self, lambda: self._finish_saved_login(key, 'unavailable', discard=True))
+
+    def _finish_saved_login(self, key, result, *, discard=False):
+        with self._lock:
+            if key is None or self._saved_login_key != key:
+                return
+            self._saved_login_key = None
+            if discard:
+                self._opened = False
+        was_running, self._saved_login_running = self._saved_login_running, False
+        self._saved_login_expiring = False
+        if discard:
+            # The native submit/logout handler has its own async requests.
+            # Aborting the observation script cannot stop those requests.
+            self._dispose_original_window()
+        elif was_running and self.page is not None:
+            quoted_key = json.dumps(key)
+            try:
+                self.page.runJavaScript(f'globalThis.workboxSitePending?.get({quoted_key})?.abort(); '
+                                        f'delete globalThis[{quoted_key}];', _WORLD)
+            except RuntimeError:
+                pass
+        self.saved_login_finished.emit(result)
+
     @Slot(object)
     def _run(self, job):
         with self._lock:
             if self._closed or job not in self._pending:
                 return
             active = monotonic() < job.deadline
-            authorized = job.expected_epoch is None or job.expected_epoch == self._epoch
+            authorized = ((job.expected_epoch is None or job.expected_epoch == self._epoch)
+                          and (self._saved_login_key is None or job.operation == 'open'))
             if active and authorized:
                 job.started, job.epoch = True, self._epoch
         if not active:
@@ -336,8 +541,17 @@ class QtSiteSession(QObject):
             self._finish(job, error='account')
             return
         if job.operation == 'open':
-            if self.window is None:
-                self._new_window()
+            try:
+                if self.window is None:
+                    self._new_window()
+                elif self._restore_failed:
+                    self._restore_failed = False
+                    self._initial_load_pending = True
+                    self.page.loadFinished.connect(self._remember_initial_load, Qt.ConnectionType.SingleShotConnection)
+                    self.page.load(QUrl(self.origin + '/'))
+            except (OSError, RuntimeError):
+                self._finish(job, error='origin')
+                return
             self._show_window()
             self._finish(job, result={})
             return
@@ -398,22 +612,29 @@ class QtSiteSession(QObject):
             self._closed, self._opened = True, False
             self._personal_permits.clear()
             pending = tuple(self._pending)
+            saved_login_key = self._saved_login_key
         self._invalidate_pair()
         for job in pending:
             self._finish(job, error='closed', interrupted=True)
+        self._dispose_original_window()
+        self._finish_saved_login(saved_login_key, 'unavailable')
+
+    def _dispose_original_window(self):
         page, window, profile = self.page, self.window, self._profile
         self.page = self.window = self._profile = self._requests = None
+        self._restore_failed = self._initial_load_pending = False
         if page is not None:
             page.runJavaScript('globalThis.workboxSiteClosed=true; '
                                'globalThis.workboxSitePending?.forEach(entry => entry.abort());', _WORLD)
             page.triggerAction(QWebEnginePage.WebAction.Stop)
-            page.deleteLater()
+            delete(page)
         if window is not None:
             window.close()
             window.deleteLater()
         if profile is not None:
             profile.setUrlRequestInterceptor(None)
-            profile.deleteLater()
+            # 退出时 Qt 事件循环可能已停止。先销毁页，再关闭配置以写回登录状态。
+            delete(profile)
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,6 +646,8 @@ class SiteSubmissionReceipt:
 
 class QtSiteGateway:
     """Present verified material facts to the worker without exposing the browser session."""
+
+    provides_fresh_completion_readback = True
 
     def __init__(self, session):
         self._session = session
@@ -507,18 +730,18 @@ class QtSiteGateway:
             raise GatewayError(_MESSAGES['target'])
         self._request_target(account, task, 'reveal', known=row)
 
-    def show_personal_completion(self, account, task) -> bool:
-        """Refresh the existing page and locate a previously verified completed row."""
+    def refresh_personal_worklist(self, account, task) -> bool:
+        """Refresh the current materials view after verifying a completion."""
         if task.stage is not Stage.COMPLETED:
             return False
         try:
             row = self._request_target(account, task, 'target')
             if self._task(account, row) != task:
                 return False
-            shown = self._request_target(account, task, 'show-personal-completion', known=row)
+            refreshed = self._request_target(account, task, 'refresh-personal-worklist', known=row)
         except GatewayError:
             return False
-        return shown.get('visible') is True
+        return refreshed.get('refreshed') is True
 
     def read_material_task(self, account, task):
         return self._task(account, self._request_target(account, task, 'target'))

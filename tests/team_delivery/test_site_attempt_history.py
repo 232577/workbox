@@ -125,6 +125,68 @@ def test_personal_event_only_reports_exact_completed_task_after_ambiguous_reques
     assert site.posts == ['complete']
 
 
+@pytest.mark.parametrize(('fresh_readback', 'lost_response', 'verified_phase', 'expected_reads'), (
+    (True, False, True, 2),
+    (False, False, True, 3),
+    (True, True, True, 4),
+    (True, False, False, 3),
+))
+def test_personal_uses_fresh_readback_only_on_confirmed_gateway_path(
+        fixture, fresh_readback, lost_response, verified_phase, expected_reads):
+    from workbox.team_delivery.site_attempt import submit_personal_site
+
+    _, actor, db = fixture
+    site = Site(Stage.WORKING, lose='complete' if lost_response else None)
+    site.provides_fresh_completion_readback = fresh_readback
+    reads = []
+    read = site.read_material_task
+    complete = site.complete_verified
+
+    def record_read(*args):
+        reads.append(site.row.stage)
+        return read(*args)
+
+    def complete_with_phase(*args, phase_observer, **options):
+        def observe(phase, event):
+            if verified_phase or event != 'verified':
+                phase_observer(phase, event)
+        return complete(*args, phase_observer=observe, **options)
+
+    site.read_material_task = record_read
+    site.complete_verified = complete_with_phase
+    assert submit_personal_site(site, actor, site.row, '19', HandoffLog(db), lambda: None) == site.row
+    assert site.posts == ['complete']
+    assert len(reads) == expected_reads
+
+
+def test_personal_fast_completion_keeps_fallback_on_changed_ledger_revision(fixture, monkeypatch):
+    from workbox.team_delivery.site_attempt import _Ledger, submit_personal_site
+
+    _, actor, db = fixture
+    site = Site(Stage.WORKING)
+    site.provides_fresh_completion_readback = True
+    reads = []
+    read = site.read_material_task
+    change = _Ledger.change
+
+    def record_read(*args):
+        reads.append(site.row.stage)
+        return read(*args)
+
+    def change_with_concurrent_revision(ledger, expected, to):
+        changed = change(ledger, expected, to)
+        if changed and to is not None and to.phase == 'completed':
+            with closing(sqlite3.connect(db)) as connection, connection:
+                connection.execute("UPDATE toolbox_site_operations SET revision='different-completion'")
+        return changed
+
+    site.read_material_task = record_read
+    monkeypatch.setattr(_Ledger, 'change', change_with_concurrent_revision)
+    assert submit_personal_site(site, actor, site.row, '19', HandoffLog(db), lambda: None) is None
+    assert site.posts == ['complete']
+    assert reads == [Stage.WORKING, Stage.WORKING, Stage.COMPLETED]
+
+
 def test_local_revocation_after_start_preserves_readback_and_disables_complete(fixture):
     from workbox.team_delivery.site_attempt import submit_personal_site
 

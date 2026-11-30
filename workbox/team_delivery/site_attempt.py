@@ -7,7 +7,7 @@ from hashlib import sha256
 from unicodedata import normalize
 from uuid import uuid4
 
-from workbox.team_delivery.contracts import ActionUncertain, GatewayError, Stage
+from workbox.team_delivery.contracts import ActionUncertain, GatewayError, Stage, Task
 
 
 _CONFLICT = '原站项目的账号、原件或办理轮次已变化，请在原站核对旧记录。'
@@ -31,6 +31,12 @@ class _Attempt:
     phase: str
     revision: str
     claim: str = ''
+
+
+@dataclass(frozen=True)
+class _PhaseReadback:
+    task: Task
+    verified_by_writer: bool = False
 
 
 class PersonalWriteNotSent(GatewayError):
@@ -119,9 +125,10 @@ def _mark_finished(ledger, prior, current):
 def _write(ledger, prior, current, phase, writer, actor, check_accounts, read, require_local=None):
     claim = _Attempt(phase + '_pending', current.revision, uuid4().hex)
     reserved = False
+    verified = False
 
     def observe(actual_phase, event):
-        nonlocal reserved
+        nonlocal reserved, verified
         if actual_phase != phase:
             raise GatewayError(_NOT_READY)
         if event == 'before_dispatch':
@@ -133,6 +140,8 @@ def _write(ledger, prior, current, phase, writer, actor, check_accounts, read, r
         elif event == 'not_sent' and reserved:
             ledger.change(claim, prior)
             reserved = False
+        elif event == 'verified':
+            verified = reserved
 
     try:
         observed = writer(actor, current, check_accounts=check_accounts, phase_observer=observe)
@@ -147,7 +156,7 @@ def _write(ledger, prior, current, phase, writer, actor, check_accounts, read, r
                 ledger.change(claim, _Attempt('working', observed.revision))
             return None
         _mark_finished(ledger, claim, observed)
-        return observed
+        return _PhaseReadback(observed)
     if not reserved:
         raise GatewayError(_NOT_READY)
     _require_same_task(current, observed, actor)
@@ -157,39 +166,40 @@ def _write(ledger, prior, current, phase, writer, actor, check_accounts, read, r
         working = _Attempt('working', observed.revision)
         if not ledger.change(claim, working):
             raise GatewayError(_NOT_READY)
-        return observed
+        return _PhaseReadback(observed, verified)
     if observed.stage is not Stage.COMPLETED:
         raise GatewayError(_NOT_READY)
     _mark_finished(ledger, claim, observed)
-    return observed
+    return _PhaseReadback(observed, verified)
 
 
 def _submit_stages(gateway, actor, task, ledger, current, read, check_accounts, *, personal=False,
                    check_local=None, require_local=None):
     prior = ledger.current()
     if prior and prior.phase in ('legacy', 'complete_pending', 'completed'):
-        return _mark_finished(ledger, prior, current)
+        return _PhaseReadback(current) if _mark_finished(ledger, prior, current) else None
     if prior and prior.phase == 'start_pending':
         if not _round(current) or current.stage is not Stage.WORKING or current.revision == prior.revision:
-            return False
+            return None
         working = _Attempt('working', current.revision)
         if not ledger.change(prior, working):
-            return False
+            return None
         prior = working
     if prior:
         if current.stage is not Stage.WORKING or current.revision != prior.revision:
-            return False
+            return None
     else:
         if current != task:
             raise GatewayError(_CONFLICT)
         if current.stage in _START:
             start = partial(gateway.start_verified, personal=True, check_local=check_local) if personal else gateway.start_verified
-            current = _write(ledger, None, current, 'start', start, actor, check_accounts, read, require_local)
-            if current is None:
-                return False
+            started = _write(ledger, None, current, 'start', start, actor, check_accounts, read, require_local)
+            if started is None:
+                return None
+            current = started.task
             prior = _Attempt('working', current.revision)
         elif current.stage is not Stage.WORKING:
-            return False
+            return None
     return _complete(gateway, actor, ledger, prior, current, read, check_accounts,
                      personal=personal, check_local=check_local, require_local=require_local)
 
@@ -197,7 +207,7 @@ def _submit_stages(gateway, actor, task, ledger, current, read, check_accounts, 
 def _complete(gateway, actor, ledger, prior, current, read, check_accounts, *, personal, check_local, require_local):
     complete = partial(gateway.complete_verified, personal=True, check_local=check_local) if personal else gateway.complete_verified
     completed = _write(ledger, prior, current, 'complete', complete, actor, check_accounts, read, require_local)
-    return completed.stage is Stage.COMPLETED
+    return completed if completed.task.stage is Stage.COMPLETED else None
 
 
 def submit_personal_site(gateway, actor, task, delivery_id, journal, check_account, *, verify_only=False,
@@ -244,11 +254,11 @@ def submit_personal_site(gateway, actor, task, delivery_id, journal, check_accou
     try:
         if verify_only:
             # Only a recorded, identical working revision may claim the unsent complete phase.
-            verified = _complete(gateway, actor, ledger, prior, current, read, check_account, personal=True,
-                                 check_local=check_local, require_local=require_local)
+            completed = _complete(gateway, actor, ledger, prior, current, read, check_account, personal=True,
+                                  check_local=check_local, require_local=require_local)
         else:
-            verified = _submit_stages(gateway, actor, task, ledger, current, read, check_account, personal=True,
-                                      check_local=check_local, require_local=require_local)
+            completed = _submit_stages(gateway, actor, task, ledger, current, read, check_account, personal=True,
+                                       check_local=check_local, require_local=require_local)
     except ActionUncertain:
         raise
     except GatewayError as error:
@@ -257,7 +267,13 @@ def submit_personal_site(gateway, actor, task, delivery_id, journal, check_accou
         if saved is None or saved.phase == 'working' and current.stage in (Stage.WORKING, *_START):
             raise PersonalWriteNotSent(str(error)) from error
         raise
-    if verified:
+    if completed is not None:
+        # 仅复用明确支持独立写后回读的网关结果；旧网关和核对恢复沿用末次读取。
+        if (not verify_only and completed.verified_by_writer
+                and getattr(gateway, 'provides_fresh_completion_readback', False) is True):
+            _require_same_task(task, completed.task, actor)
+            if ledger.current() == _Attempt('completed', completed.task.revision):
+                return completed.task
         final = read()
         saved = ledger.current()
         if saved is not None and _mark_finished(ledger, saved, final):
@@ -277,7 +293,7 @@ def submit_original_site(gateway, prepared, journal, check_accounts):
 
         current = read()
         ledger = _Ledger(journal, origin, actor, current, prepared.material.sha256, str(prepared.material.path))
-        return _submit_stages(gateway, actor, task, ledger, current, read, check_accounts)
+        return _submit_stages(gateway, actor, task, ledger, current, read, check_accounts) is not None
 
     # Older injected gateways expose a single opaque operation. Treat an
     # interrupted call as potentially having sent the completion.
