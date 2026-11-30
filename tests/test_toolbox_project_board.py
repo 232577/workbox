@@ -56,11 +56,51 @@ def test_board_keeps_three_columns_in_narrow_window_and_opens_existing_details(b
     assert panel.document_pane.project_id == ids['匿名待交付项目']
     assert panel.document_side.isVisible()
     assert not panel.project_side.isVisible()
-    assert panel.project_back_button.text() == '返回看板'
+    assert board.isVisible() and lanes[1].isVisible()
+    assert not lanes[0].isVisible() and not lanes[2].isVisible()
+    assert panel.document_side.width() > lanes[1].width()
+    assert panel.search.isVisible() and panel.project_export_button.isVisible()
+    assert panel.project_back_button.text() == '关闭详情'
     panel.project_back_button.click()
     assert board.isVisible() and all(lane.isVisible() for lane in lanes)
     assert lanes[1].rows[ids['匿名待交付项目']].isChecked()
     assert lanes[1].rows[ids['匿名待交付项目']].hasFocus()
+
+
+def test_board_keeps_selected_lane_and_replaces_details_on_the_next_click(board_panel):
+    panel, ids = board_panel
+    lanes = panel.project_board.lanes
+    pending, finished = lanes['待开发'], lanes['已完成']
+    first = ids['匿名批次待开发项目']
+    second = ids['匿名开发中项目']
+    pending.rows[first].click()
+    assert pending.isVisible()
+    assert pending.geometry().right() < panel.document_side.geometry().left()
+    assert panel.document_pane.project_id == first
+    pending.rows[second].click()
+    assert panel.document_pane.project_id == second
+    assert pending.rows[second].isChecked()
+    panel.project_back_button.click()
+
+    finished.rows[ids['匿名已交付项目']].click()
+    assert finished.isVisible() and not pending.isVisible()
+    assert panel.document_side.geometry().right() < finished.geometry().left()
+    panel.project_back_button.click()
+    assert all(lane.isVisible() for lane in lanes.values())
+
+
+def test_development_card_shows_urgency_and_development_status_together(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名开发中项目']
+    panel.service.set_urgent(project_id, True)
+    panel.refresh()
+    lane = panel.project_board.lanes['待开发']
+    card = lane.rows[project_id]
+    assert card.findChild(QLabel, 'projectBoardUrgency').text() == '加急'
+    assert card.findChild(QLabel, 'projectBoardProgress').text() == '开发中'
+    card.click()
+    assert card.isVisible()
+    assert card.findChild(QLabel, 'projectBoardUrgency').isVisible()
 
 
 def test_all_projects_is_a_board_filter_and_project_navigation_returns_to_it(board_panel):

@@ -41,14 +41,14 @@ class ProjectTitle(QPushButton):
     copy_requested = Signal()
     context_requested = Signal(int, object)
 
-    def __init__(self, project_id, name, urgency, *, draggable):
+    def __init__(self, project_id, name, urgency, *, progress='', draggable):
         super().__init__()
         self.setObjectName('projectBoardTitle')
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.setMinimumHeight(34)
-        self.setAccessibleName(name + ('，' + urgency if urgency else ''))
+        self.setAccessibleName('，'.join(filter(None, (name, urgency, progress))))
         self.setToolTip(name + ('\n拖动项目名可取出当前文件' if draggable else ''))
         self._project_id = project_id
         self._drag_enabled = draggable
@@ -63,10 +63,15 @@ class ProjectTitle(QPushButton):
         title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         title.setAttribute(Qt.WA_TransparentForMouseEvents)
         row.addWidget(title, 1)
-        if urgency:
-            badge = _label(urgency, 'projectBoardUrgency')
-            badge.setAttribute(Qt.WA_TransparentForMouseEvents)
-            row.addWidget(badge, 0, Qt.AlignVCenter)
+        if urgency or progress:
+            badges = QVBoxLayout()
+            badges.setSpacing(2)
+            for caption, style in ((urgency, 'projectBoardUrgency'), (progress, 'projectBoardProgress')):
+                if caption:
+                    badge = _label(caption, style)
+                    badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+                    badges.addWidget(badge, 0, Qt.AlignRight)
+            row.addLayout(badges)
 
     def mousePressEvent(self, event):
         if (self._drag_enabled and event.button() == Qt.LeftButton
@@ -243,7 +248,8 @@ class ProjectLane(QFrame):
                 target.addWidget(group_title)
                 layout.addWidget(batch_frame)
             for pid, name, urgency, status, archived, _ in group:
-                title = ProjectTitle(pid, name, urgency, draggable=status != '待开发' and not archived)
+                title = ProjectTitle(pid, name, urgency, progress='开发中' if status == '开发中' else '',
+                                     draggable=status != '待开发' and not archived)
                 title.setChecked(pid in selected_ids)
                 title.activation_requested.connect(board.select)
                 title.select_all_requested.connect(board.select_all)
@@ -293,16 +299,18 @@ class ProjectBoard(QWidget):
         self.selected_ids = ()
         self._selection_anchor = None
         self._single_selection = False
+        self._detail_widget = None
+        self._detail_lane = None
         self.busy = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(5)
-        columns = QHBoxLayout()
-        columns.setSpacing(8)
-        outer.addLayout(columns, 1)
+        self.columns = QHBoxLayout()
+        self.columns.setSpacing(8)
+        outer.addLayout(self.columns, 1)
         self.lanes = {name: ProjectLane(name) for name, _ in _LANES}
         for lane in self.lanes.values():
-            columns.addWidget(lane, 1)
+            self.columns.addWidget(lane, 1)
         self._apply_theme()
         theme_signal().connect(self._apply_theme)
 
@@ -323,6 +331,10 @@ class ProjectBoard(QWidget):
             QLabel#projectBoardName { font-size: 13px; }
             QLabel#projectBoardUrgency {
                 background: %(warning_bg)s; color: %(state_pending)s; font-size: 11px;
+                border-radius: 3px; padding: 1px 3px;
+            }
+            QLabel#projectBoardProgress {
+                background: %(notice_bg)s; color: %(ink)s; font-size: 11px;
                 border-radius: 3px; padding: 1px 3px;
             }
             QPushButton#projectBoardTitle {
@@ -347,15 +359,40 @@ class ProjectBoard(QWidget):
         for name, states in _LANES:
             rows = [project for project in projects if project['status'] in states]
             self.lanes[name].update_projects(rows, duplicates, self, group_batches=name == '待开发')
-        visible_ids = self._visible_ids()
+        visible_ids = tuple(pid for lane in self.lanes.values() for pid in lane.rows)
         previous_selection = set(self.selected_ids)
         selected_ids = tuple(pid for pid in visible_ids if pid in previous_selection)
         self._set_selection(selected_ids[:1] if single_selection else selected_ids)
         if self._selection_anchor not in visible_ids:
             self._selection_anchor = next(iter(self.selected_ids), None)
 
+    def attach_detail(self, widget):
+        self._detail_widget = widget
+        self.columns.addWidget(widget, 2)
+        widget.hide()
+
+    def set_detail_project(self, project_id):
+        lane = next((lane for lane in self.lanes.values() if project_id in lane.rows), None)
+        if lane is self._detail_lane:
+            return
+        self._detail_lane = lane
+        if lane is not None:
+            # 已完成列保持在右侧，其余选中列放在详情左侧。
+            self.columns.removeWidget(self._detail_widget)
+            position = 0 if lane is self.lanes['已完成'] else self.columns.count()
+            self.columns.insertWidget(position, self._detail_widget, 2)
+        for column in self.lanes.values():
+            column.setVisible(lane is None or column is lane)
+        self._detail_widget.setVisible(lane is not None)
+        self.columns.activate()
+        if lane is not None:
+            self._set_selection(tuple(pid for pid in self.selected_ids if pid in lane.rows))
+
+    def _displayed_lanes(self):
+        return (self._detail_lane,) if self._detail_lane is not None else self.lanes.values()
+
     def _visible_ids(self):
-        return tuple(pid for lane in self.lanes.values() for pid in lane.rows)
+        return tuple(pid for lane in self._displayed_lanes() for pid in lane.rows)
 
     def _set_selection(self, project_ids):
         if self.selected_ids == project_ids:
@@ -396,7 +433,7 @@ class ProjectBoard(QWidget):
         self._set_selection(())
 
     def focus_project(self, project_id):
-        for lane in self.lanes.values():
+        for lane in self._displayed_lanes():
             title = lane.rows.get(project_id)
             if title is not None:
                 if project_id not in self.selected_ids:

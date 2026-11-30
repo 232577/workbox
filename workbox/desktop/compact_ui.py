@@ -1675,11 +1675,10 @@ class CompactPanel(DropSurface, QWidget):
         """在当前筛选结果中定位项目，沿用所在页面与批次。"""
         if self._refresh_after_drag or self._project_read_error:
             return False
-        if self._project_board_mode and self.project_view_stack.currentWidget() is self.project_board:
-            focused = self.project_board.focus_project(project_id)
-            if focused and open_detail:
-                self.open_board_project(project_id)
-            return focused
+        if self._project_board_mode:
+            if open_detail and not self.open_board_project(project_id):
+                return False
+            return self.project_board.focus_project(project_id)
         item = next((row for i in range(self.project_list.count())
                      if (row := self.project_list.item(i)).data(Qt.UserRole) == project_id and not row.isHidden()), None)
         if item is None:
@@ -1740,8 +1739,6 @@ class CompactPanel(DropSurface, QWidget):
                     self.project_metadata.setToolTip(details)
             else:
                 self._project_detail_open = False
-                if self._project_board_mode:
-                    self.project_view_stack.setCurrentWidget(self.project_board)
             if p and batch_preview:
                 self.project_title.setToolTip(p['name'])
             else:
@@ -2609,6 +2606,10 @@ class CompactPanel(DropSurface, QWidget):
     def _enable_project_board(self):
         self._project_board_mode = True
         self._project_detail_open = False
+        self.project_board.attach_detail(self.document_side)
+        self.document_side.setAccessibleName('项目详情')
+        self.project_back_button.setText('关闭详情')
+        self.document_heading.layout().addWidget(self.project_back_button, 0, Qt.AlignTop)
         self.project_view_tools.addWidget(self.project_selection_tools)
         self.project_view_tools.addStretch()
         self.project_view_tools.addWidget(self.project_export_button)
@@ -2617,8 +2618,7 @@ class CompactPanel(DropSurface, QWidget):
         self.project_board.layout().insertWidget(1, self.empty)
         self.project_board.layout().insertWidget(2, self.empty_clear_filters_button, 0, Qt.AlignLeft)
         self.project_board.layout().insertWidget(3, self.deleted_note)
-        self.project_back_button.setText('返回看板')
-        self.select_all_button.setToolTip('全选当前结果（Ctrl+A）。Ctrl 点选增减，Shift 连选。')
+        self.select_all_button.setToolTip('全选可见看板项目（Ctrl+A）。Ctrl 点选增减，Shift 连选。')
         self.project_selection_tools.show()
         self.project_export_button.show()
         self.added_date_filter.show()
@@ -2640,12 +2640,13 @@ class CompactPanel(DropSurface, QWidget):
     def open_board_project(self, project_id):
         row = self._project_rows.get(project_id)
         if row is None or self._project_read_error or self._refresh_after_drag:
-            return
+            return False
         populate(self.project_list, [row], self.project_caption)
         with QSignalBlocker(self.project_list):
             self.project_list.setCurrentRow(0)
         self.select_project()
         self.show_project_detail()
+        return self.document_pane.project_id == project_id
 
     def _drag_from_board(self, project_id, source):
         if self.busy:
@@ -2662,9 +2663,7 @@ class CompactPanel(DropSurface, QWidget):
             return
         if self._project_board_mode:
             self._project_detail_open = True
-            self.project_view_stack.setCurrentWidget(self.project_splitter)
             self._sync_project_layout()
-            self.project_back_button.setFocus(Qt.OtherFocusReason)
             return
         if not self._project_detail_open:
             item = self.project_list.itemAt(QPoint(2, 0))
@@ -2677,7 +2676,6 @@ class CompactPanel(DropSurface, QWidget):
     def show_project_queue(self):
         self._project_detail_open = False
         if self._project_board_mode:
-            self.project_view_stack.setCurrentWidget(self.project_board)
             self._sync_project_layout()
             if not self.project_board.focus_project(self.document_pane.project_id):
                 self.search.setFocus(Qt.OtherFocusReason)
@@ -2715,14 +2713,17 @@ class CompactPanel(DropSurface, QWidget):
         has_preview = self.document_pane.project_id is not None
         detail = self._project_detail_open and has_preview
         self.project_side.setVisible(not self._project_board_mode and (not narrow or not detail))
-        self.document_side.setVisible(detail or (not self._project_board_mode and not narrow))
+        if self._project_board_mode:
+            self.project_board.set_detail_project(self.document_pane.project_id if detail else None)
+        else:
+            self.document_side.setVisible(detail or not narrow)
         self.project_detail_button.setVisible(not self._project_board_mode and narrow and not detail and has_preview)
-        self.project_view_header.setVisible(self._project_board_mode and not detail)
-        detail_command = self.tabs.currentIndex() == 0 and detail and (self._project_board_mode or narrow)
+        self.project_view_header.setVisible(self._project_board_mode)
+        detail_command = self.tabs.currentIndex() == 0 and detail and narrow and not self._project_board_mode
         if detail_command:
             self.project_filter_panel.hide()
             self.bulk_bar.hide()
-        self.project_back_button.setVisible(detail_command)
+        self.project_back_button.setVisible(detail if self._project_board_mode else detail_command)
         if self.tabs.currentIndex() in (0, 1):
             self.search.setVisible(not detail_command)
         self.project_filter_button.setVisible(self.tabs.currentIndex() == 0 and not detail_command)
