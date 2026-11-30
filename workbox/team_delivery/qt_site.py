@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
+from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, time
 from unicodedata import normalize
@@ -16,6 +17,7 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QVBoxLayout, QWidget
+from shiboken6 import delete
 
 from workbox.team_delivery.contracts import Account, ActionUncertain, GatewayError, Snapshot, Stage, Task
 from workbox.team_delivery.qt_site_script import OBSERVE, OPERATE
@@ -144,10 +146,13 @@ class QtSiteSession(QObject):
     requested = Signal(object)
     cancelled = Signal(object)
     identity_invalidated = Signal()
+    restored = Signal(bool)
 
-    def __init__(self, origin=_ORIGINAL, parent=None, *, pair_guard=None):
+    def __init__(self, origin=_ORIGINAL, parent=None, *, pair_guard=None, profile_directory: Path | None = None):
         super().__init__(parent)
         self.origin = _approved_origin(origin)
+        self._profile_directory = profile_directory
+        self._restore_failed = False
         self.page = self.window = self._profile = self._requests = None
         self._pair_guard = pair_guard
         self._lock = Lock()
@@ -277,7 +282,51 @@ class QtSiteSession(QObject):
             self.page.runJavaScript(f'globalThis.workboxSitePending?.get({key})?.abort(); '
                                     f'delete globalThis[{key}];', _WORLD)
 
-    def _new_window(self):
+    def _new_profile(self):
+        directory = self._profile_directory
+        cookies = QWebEngineProfile.PersistentCookiesPolicy
+        if directory is None:
+            profile = QWebEngineProfile(self)
+            profile.setPersistentCookiesPolicy(cookies.NoPersistentCookies)
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            path = str(directory.resolve())
+            scope = sha256(f'{self.origin}\n{path}'.encode('utf-8')).hexdigest()
+            profile = QWebEngineProfile('workbox-original-' + scope, self)
+            profile.setPersistentStoragePath(path)
+            profile.setCachePath(str(Path(path) / 'cache'))
+            profile.setPersistentCookiesPolicy(cookies.ForcePersistentCookies)
+        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+        profile.setPersistentPermissionsPolicy(QWebEngineProfile.PersistentPermissionsPolicy.AskEveryTime)
+        return profile
+
+    def resume_from_profile(self) -> bool:
+        """Load the existing profile in the GUI thread without showing the window."""
+        directory = self._profile_directory
+        if self._closed or self.window is not None or directory is None:
+            return False
+        try:
+            if not directory.is_dir():
+                return False
+            self._new_window(restoring=True)
+        except (OSError, RuntimeError):
+            return False
+        return True
+
+    @Slot(bool)
+    def _restore_finished(self, loaded):
+        self._remember_initial_load(loaded)
+        if not self._closed and self.page is not None:
+            self.restored.emit(not self._restore_failed)
+
+    @Slot(bool)
+    def _remember_initial_load(self, loaded):
+        page = self.page
+        if page is not None and not self._closed:
+            self._restore_failed = not loaded or _origin_key(page.url()) != _origin_key(QUrl(self.origin))
+
+    def _new_window(self, *, restoring=False):
+        profile = self._new_profile()
         window = QWidget(None, Qt.WindowType.Window | Qt.WindowType.WindowMinMaxButtonsHint
                          | Qt.WindowType.WindowCloseButtonHint)
         window.setWindowTitle('这是家 · 原站')
@@ -289,10 +338,6 @@ class QtSiteSession(QObject):
         view.setAccessibleName('这是家原站')
         layout.addWidget(view)
 
-        profile = QWebEngineProfile(self)
-        profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
-        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
-        profile.setPersistentPermissionsPolicy(QWebEngineProfile.PersistentPermissionsPolicy.AskEveryTime)
         interceptor = _OriginRequests(self.origin, profile, self._pair_guard, self)
         interceptor.auth_changed.connect(self._cancel_obsolete_identity_jobs, Qt.ConnectionType.QueuedConnection)
         profile.setUrlRequestInterceptor(interceptor)
@@ -306,6 +351,8 @@ class QtSiteSession(QObject):
         observer.setSourceCode(OBSERVE)
         page.scripts().insert(observer)
         page.loadStarted.connect(self._identity_changed)
+        if restoring:
+            page.loadFinished.connect(self._restore_finished, Qt.ConnectionType.SingleShotConnection)
         page.renderProcessTerminated.connect(lambda *_args: self._identity_changed())
         view.setPage(page)
         self.page, self.window, self._profile, self._requests = page, window, profile, interceptor
@@ -336,8 +383,16 @@ class QtSiteSession(QObject):
             self._finish(job, error='account')
             return
         if job.operation == 'open':
-            if self.window is None:
-                self._new_window()
+            try:
+                if self.window is None:
+                    self._new_window()
+                elif self._restore_failed:
+                    self._restore_failed = False
+                    self.page.loadFinished.connect(self._remember_initial_load, Qt.ConnectionType.SingleShotConnection)
+                    self.page.load(QUrl(self.origin + '/'))
+            except (OSError, RuntimeError):
+                self._finish(job, error='origin')
+                return
             self._show_window()
             self._finish(job, result={})
             return
@@ -407,13 +462,14 @@ class QtSiteSession(QObject):
             page.runJavaScript('globalThis.workboxSiteClosed=true; '
                                'globalThis.workboxSitePending?.forEach(entry => entry.abort());', _WORLD)
             page.triggerAction(QWebEnginePage.WebAction.Stop)
-            page.deleteLater()
+            delete(page)
         if window is not None:
             window.close()
             window.deleteLater()
         if profile is not None:
             profile.setUrlRequestInterceptor(None)
-            profile.deleteLater()
+            # 退出时 Qt 事件循环可能已停止。先销毁页，再关闭配置以写回登录状态。
+            delete(profile)
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,6 +481,8 @@ class SiteSubmissionReceipt:
 
 class QtSiteGateway:
     """Present verified material facts to the worker without exposing the browser session."""
+
+    provides_fresh_completion_readback = True
 
     def __init__(self, session):
         self._session = session

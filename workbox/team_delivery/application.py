@@ -466,7 +466,7 @@ class IntakeController(QObject):
     personal_sync_requested = Signal(object)
 
     def __init__(self, window, url: str, material_root: Path | None, journal_path: Path, *, settings: Path,
-                 gateway=None, personal_sync_enabled: bool = False):
+                 gateway=None, personal_sync_enabled: bool = False, original_site_profile: Path | None = None):
         super().__init__(window)
         self._window = window
         self._snapshot = Snapshot(None)
@@ -494,8 +494,10 @@ class IntakeController(QObject):
         if gateway is None:
             from workbox.team_delivery.qt_site import QtSiteSession, QtSiteGateway
             self._pair_guard = PairGuard()
-            self._site_session = QtSiteSession(url, window, pair_guard=self._pair_guard)
+            self._site_session = QtSiteSession(url, window, pair_guard=self._pair_guard,
+                                               profile_directory=original_site_profile)
             self._site_session.identity_invalidated.connect(self._original_identity_invalidated)
+            self._site_session.restored.connect(self._original_session_loaded)
             gateway = QtSiteGateway(self._site_session)
         self._worker = _Worker(url, material_root, journal_path, gateway=gateway, pair_guard=self._pair_guard,
                                personal_journal=settings.parent / '交件记录' / '个人交付.sqlite')
@@ -538,6 +540,17 @@ class IntakeController(QObject):
         self._thread.start()
         self._timer.start()
         if self._window.isVisible():
+            self._poll(immediate=True)
+
+    @Slot()
+    def resume_original_session(self) -> None:
+        if self._site_session is not None and self._thread.is_alive():
+            self._site_session.resume_from_profile()
+
+    @Slot(bool)
+    def _original_session_loaded(self, ok: bool) -> None:
+        if ok:
+            self._last_refresh_started = float('-inf')
             self._poll(immediate=True)
 
     def stop(self) -> None:

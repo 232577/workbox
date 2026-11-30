@@ -376,6 +376,7 @@ class FloatingController(QObject):
     def request_site_delivery_sync(self, project_id, task_id):
         if self.foreground_busy or self.closed or self.quitting:
             return
+        self.panel.activate_personal_site_workspace()
         if self.personal_site is not None and self.personal_site.site.current_personal_snapshot() is not None:
             self.personal_site.request_delivery_sync(project_id, task_id)
             return
@@ -501,6 +502,11 @@ class FloatingController(QObject):
 
         self.enqueue('本机已交付，正在复制交付文件', copy, on_complete=done, on_cancel=cancelled)
 
+    def _wake_confirmed_site_delivery(self):
+        self.panel.activate_personal_site_workspace()
+        if self.personal_site is not None:
+            self.personal_site.wake()
+
     def _complete_project_delivery(self, worker):
         self.refresh()
         if worker.cancelled:
@@ -510,8 +516,7 @@ class FloatingController(QObject):
             self.notify('确认交付失败：' + worker.error, kind='delivery-error')
             return
         result = worker.result
-        if self.personal_site is not None:
-            self.personal_site.wake()
+        self._wake_confirmed_site_delivery()
         if 'archive' not in result:
             self.notify('已确认交付。')
             self._start_delivery_linkage(worker)
@@ -544,8 +549,7 @@ class FloatingController(QObject):
         else:
             ids = worker.result['project_ids']
             self.notify(f'已归档并确认交付 {len(ids)} 个项目。', kind='page-success')
-            if self.personal_site is not None:
-                self.personal_site.wake()
+            self._wake_confirmed_site_delivery()
             self._start_delivery_linkage(worker)
 
     def set_project_deleted(self, project_id, deleted):

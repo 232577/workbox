@@ -7,6 +7,9 @@ from pathlib import Path
 import tempfile
 
 
+ORIGINAL_PROFILE_NAME = '这是家登录会话'
+
+
 def shared_root(path: Path) -> Path:
     try:
         directory = path.expanduser().resolve(strict=True)

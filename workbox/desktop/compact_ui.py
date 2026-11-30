@@ -379,6 +379,7 @@ class CompactPanel(DropSurface, QWidget):
         self.team_page = None
         self.team_page_container = None
         self.team_controller = None
+        self._personal_site_workspace_active = False
         self.delivery_linkage_page = None
         self._project_rows = {}
         self._project_board_mode = False
@@ -1094,18 +1095,25 @@ class CompactPanel(DropSurface, QWidget):
             self.scan_requested.emit()
 
     def restore_team_start_page(self):
-        address = self.service.db.path.parent / '团队交件' / 'workbox-url.txt'
+        from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
+
+        directory = self.service.db.path.parent / '团队交件'
         try:
-            configured = address.is_file()
+            saved_original = (directory / ORIGINAL_PROFILE_NAME).is_dir()
+            configured = (directory / 'workbox-url.txt').is_file()
         except OSError:
             return
-        if configured:
+        if saved_original:
+            if self._prepare_team_delivery():
+                controller = self.team_controller
+                QTimer.singleShot(0, controller, controller.resume_original_session)
+        elif configured:
             self.open_team_delivery()
 
-    def open_team_delivery(self, filename=None):
+    def _prepare_team_delivery(self):
         if self.team_page is None:
             from workbox.team_delivery.application import IntakeController, LIVE_SITE_URL
-            from workbox.team_delivery.configuration import load_shared_root, staging_journal
+            from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME, load_shared_root, staging_journal
             from workbox.team_delivery.desktop import DesktopWindow
             directory = self.service.db.path.parent / '团队交件'
             try:
@@ -1118,19 +1126,30 @@ class CompactPanel(DropSurface, QWidget):
                 journal = staging_journal(directory, material_root)
                 page = DesktopWindow()
                 controller = IntakeController(page, LIVE_SITE_URL, material_root, journal, settings=settings,
-                                              personal_sync_enabled=True)
+                                              personal_sync_enabled=True,
+                                              original_site_profile=directory / ORIGINAL_PROFILE_NAME)
             except (ValueError, OSError) as error:
                 self.show_notice(f'团队交件未打开，请检查工作箱数据目录。{error}')
-                return
+                return False
             container = QScrollArea()
             container.setFrameShape(QFrame.NoFrame)
             container.setWidgetResizable(True)
             container.setWidget(page)
             self.team_page_container, self.team_page, self.team_controller = container, page, controller
             self.tabs.addTab(container, '团队交件')
-            self.team_workspace_opened.emit(controller)
             controller.personal_sync_requested.connect(self.personal_project_sync_requested)
             controller.start()
+        return True
+
+    def activate_personal_site_workspace(self):
+        if self.team_controller is not None and not self._personal_site_workspace_active:
+            self._personal_site_workspace_active = True
+            self.team_workspace_opened.emit(self.team_controller)
+
+    def open_team_delivery(self, filename=None):
+        if not self._prepare_team_delivery():
+            return
+        self.activate_personal_site_workspace()
         self.tabs.setCurrentWidget(self.team_page_container)
         if filename:
             self.team_page.offer_personal_document(filename)
