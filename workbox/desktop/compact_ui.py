@@ -5,14 +5,14 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QSize, QDate, QLocale, QPoint, QRect, QSignalBlocker, QTimer
+from PySide6.QtCore import QEvent, Qt, Signal, QSize, QDate, QLocale, QPoint, QRect, QSignalBlocker, QTimer
 from PySide6.QtGui import QContextMenuEvent, QActionGroup, QFontMetrics, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QListView, QListWidget, QListWidgetItem,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit as QtLineEdit, QListView, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPlainTextEdit, QProxyStyle, QScrollArea, QScrollBar,
     QSizePolicy, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleFactory,
-    QStyleOptionViewItem, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QStyleOptionViewItem, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import FluentIcon, setCustomStyleSheet
@@ -1450,7 +1450,9 @@ class CompactPanel(DropSurface, QWidget):
             self.clear_project_filters.setVisible(active_filters > 0)
             self._sync_filter_chips(scope)
             if board_mode:
-                self.project_board.update_projects(rows, single_selection=deleted_view)
+                self.project_board.update_projects(
+                    rows, single_selection=deleted_view, original_batch_progress=snapshot.get('original_batch_progress'),
+                    batch_key=batch)
                 if detail_open:
                     detail_row = self._project_rows.get(detail_id)
                     populate(self.project_list, [detail_row] if detail_row else [], self.project_caption)
@@ -2611,10 +2613,13 @@ class CompactPanel(DropSurface, QWidget):
     def _enable_project_board(self):
         self._project_board_mode = True
         self._project_detail_open = False
+        self._board_blank_press = None
         self.project_board.attach_detail(self.document_side)
         self.document_side.setAccessibleName('项目详情')
-        self.project_back_button.setText('关闭详情')
-        self.document_heading.layout().addWidget(self.project_back_button, 0, Qt.AlignTop)
+        self.document_side.setAccessibleDescription('按 Esc 返回项目看板。')
+        for widget in self._board_blank_surfaces():
+            widget.installEventFilter(self)
+        self.document_pane.table.viewport().installEventFilter(self)
         self.project_view_tools.addWidget(self.project_selection_tools)
         self.project_view_tools.addStretch()
         self.project_view_tools.addWidget(self.project_export_button)
@@ -2681,6 +2686,7 @@ class CompactPanel(DropSurface, QWidget):
     def show_project_queue(self):
         self._project_detail_open = False
         if self._project_board_mode:
+            self._board_blank_press = None
             self._sync_project_layout()
             if not self.project_board.focus_project(self.document_pane.project_id, select=False):
                 self.search.setFocus(Qt.OtherFocusReason)
@@ -2688,6 +2694,58 @@ class CompactPanel(DropSurface, QWidget):
         self._sync_project_layout()
         self.project_list.setFocus(Qt.OtherFocusReason)
         QTimer.singleShot(0, self, self._restore_queue_anchor)
+
+    def _can_dismiss_board_detail(self):
+        return (self._project_board_mode and self._project_detail_open and self.document_side.isVisible()
+                and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None)
+
+    def keyPressEvent(self, event):
+        if (event.key() == Qt.Key_Escape and event.modifiers() == Qt.NoModifier
+                and self._can_dismiss_board_detail()
+                and not isinstance(self.focusWidget(), (QtLineEdit, QPlainTextEdit, QTextEdit))):
+            self.show_project_queue()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if (kind not in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseMove)
+                or not self._can_dismiss_board_detail()):
+            return super().eventFilter(watched, event)
+        point = event.globalPosition().toPoint()
+        if kind == QEvent.MouseButtonPress:
+            self._board_blank_press = point if event.button() == Qt.LeftButton and self._is_board_blank(point) else None
+        elif self._board_blank_press is not None:
+            if (point - self._board_blank_press).manhattanLength() >= QApplication.startDragDistance():
+                self._board_blank_press = None
+            elif kind == QEvent.MouseButtonRelease:
+                self._board_blank_press = None
+                if event.button() == Qt.LeftButton and self._is_board_blank(point):
+                    self.show_project_queue()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _board_blank_surfaces(self):
+        yield from (self, self.navigation, self.workbench, self.header_surface, self.project_view_header,
+                    self.project_board, self.document_side, self.document_heading, self.project_actions_row,
+                    self.document_pane)
+        for lane in self.project_board.lanes.values():
+            yield lane
+            yield lane.scroll.viewport()
+            if lane.scroll.widget() is not None:
+                yield lane.scroll.widget()
+
+    def _is_board_blank(self, global_point):
+        local_point = self.mapFromGlobal(global_point)
+        if not self.rect().contains(local_point):
+            return False
+        # 使用落点最上层的控件，避免鼠标事件冒泡后将文件行或按钮认作容器空白。
+        widget = self.childAt(local_point) or self
+        table = self.document_pane.table
+        if widget is table.viewport():
+            return not table.indexAt(widget.mapFromGlobal(global_point)).isValid()
+        return widget in self._board_blank_surfaces()
 
     def _restore_queue_anchor(self):
         if not self._project_queue_anchor or self._project_detail_open:
@@ -2721,6 +2779,11 @@ class CompactPanel(DropSurface, QWidget):
         if self._project_board_mode:
             if self.project_board.set_detail_project(self.document_pane.project_id if detail else None):
                 self.update_actions()
+            if detail:
+                # 刷新看板时滚动区的内容控件会重建，重新监听当前内容的空白。
+                for lane in self.project_board.lanes.values():
+                    if (content := lane.scroll.widget()) is not None and lane.isVisible():
+                        content.installEventFilter(self)
         else:
             self.document_side.setVisible(detail or not narrow)
         self.project_detail_button.setVisible(not self._project_board_mode and narrow and not detail and has_preview)
@@ -2729,7 +2792,7 @@ class CompactPanel(DropSurface, QWidget):
         if detail_command:
             self.project_filter_panel.hide()
             self.bulk_bar.hide()
-        self.project_back_button.setVisible(detail if self._project_board_mode else detail_command)
+        self.project_back_button.setVisible(detail_command)
         if self.tabs.currentIndex() in (0, 1):
             self.search.setVisible(not detail_command)
         self.project_filter_button.setVisible(self.tabs.currentIndex() == 0 and not detail_command)

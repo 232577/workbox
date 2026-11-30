@@ -60,8 +60,8 @@ def test_board_keeps_three_columns_in_narrow_window_and_opens_existing_details(b
     assert not lanes[0].isVisible() and not lanes[2].isVisible()
     assert panel.document_side.width() > lanes[1].width()
     assert panel.search.isVisible() and panel.project_export_button.isVisible()
-    assert panel.project_back_button.text() == '关闭详情'
-    panel.project_back_button.click()
+    assert not panel.project_back_button.isVisible()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
     assert board.isVisible() and all(lane.isVisible() for lane in lanes)
     assert lanes[1].rows[ids['匿名待交付项目']].isChecked()
     assert lanes[1].rows[ids['匿名待交付项目']].hasFocus()
@@ -80,12 +80,12 @@ def test_board_keeps_selected_lane_and_replaces_details_on_the_next_click(board_
     pending.rows[second].click()
     assert panel.document_pane.project_id == second
     assert pending.rows[second].isChecked()
-    panel.project_back_button.click()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
 
     finished.rows[ids['匿名已交付项目']].click()
     assert finished.isVisible() and not pending.isVisible()
     assert panel.document_side.geometry().right() < finished.geometry().left()
-    panel.project_back_button.click()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
     assert all(lane.isVisible() for lane in lanes.values())
 
 
@@ -114,7 +114,7 @@ def test_inline_detail_limits_bulk_selection_to_its_column(board_panel):
     assert panel.selection_count.toolTip() == '已选 2 项 / 当前 2 项'
 
     QTest.mouseClick(lane.rows[project_id], Qt.LeftButton, Qt.ControlModifier)
-    panel.project_back_button.click()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
     assert panel.selected_project_ids() == (ids['匿名开发中项目'],)
 
 
@@ -275,7 +275,7 @@ def test_board_urgent_filter_matches_badges_counts_and_export(board_panel):
 
     lanes['待开发'].rows[remote_urgent].click()
     assert panel.document_pane.project_id == remote_urgent
-    panel.project_back_button.click()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
     assert set(panel.project_export_ids()) == {remote_urgent, local_urgent}
 
 
