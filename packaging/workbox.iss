@@ -142,7 +142,7 @@ Name: "{group}\WorkBox 工作箱"; Filename: "{app}\WorkBox.exe"; WorkingDir: "{
 Name: "{group}\安装与使用说明"; Filename: "{app}\安装说明.txt"; Check: CanCreateShortcuts
 Name: "{group}\卸载 WorkBox 工作箱"; Filename: "{uninstallexe}"; Check: CanCreateShortcuts
 Name: "{autodesktop}\WorkBox 工作箱"; Filename: "{app}\WorkBox.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: CanCreateShortcuts
-Name: "{userstartup}\WorkBox 工作箱"; Filename: "{app}\WorkBox.exe"; WorkingDir: "{app}"; Tasks: loginstartup; Check: CanConfigureLoginStartup
+Name: "{userstartup}\WorkBox 工作箱"; Filename: "{app}\WorkBox.exe"; WorkingDir: "{app}"; Tasks: loginstartup; Flags: uninsneveruninstall; Check: ShouldWriteLoginShortcut
 #ifdef TeamServerPayloadDir
 Name: "{group}\办公室服务器本机管理"; Filename: "{#TeamServerFolder}\python312\python.exe"; Parameters: "-I -S -B ""{#TeamServerFolder}\scripts\kanboard_local_manager.py"" --selection-file ""{localappdata}\WorkBoxTeamServer\manager-selection.json"""; WorkingDir: "{#TeamServerFolder}"; Components: teamserver; Check: ShouldCreateTeamServerShortcuts
 Name: "{group}\办公室服务器配置与启停说明"; Filename: "{#TeamServerFolder}\INSTALL-README.txt"; Components: teamserver; Check: ShouldCreateTeamServerShortcuts
@@ -201,6 +201,44 @@ end;
 function CanConfigureLoginStartup: Boolean;
 begin
   Result := not IsLocalTrial and not IsOnlineUpdate;
+end;
+
+function LoginShortcutPointsHere(const Shortcut: String): Boolean;
+var
+  Shell, Link: Variant;
+begin
+  Result := False;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(Shortcut);
+    Result := (CompareText(Link.TargetPath, ExpandConstant('{app}\WorkBox.exe')) = 0) and
+      (Link.Arguments = '');
+  except
+    Log('Cannot verify the existing WorkBox startup shortcut; leaving it unchanged.');
+  end;
+end;
+
+function ShouldWriteLoginShortcut: Boolean;
+var
+  Shortcut: String;
+begin
+  Result := False;
+  if not CanConfigureLoginStartup then Exit;
+  Shortcut := ExpandConstant('{userstartup}\WorkBox 工作箱.lnk');
+  Result := not (FileExists(Shortcut) or DirExists(Shortcut));
+  if not Result then
+    Log('An existing startup shortcut was left unchanged.');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Shortcut: String;
+begin
+  if CurUninstallStep = usUninstall then begin
+    Shortcut := ExpandConstant('{userstartup}\WorkBox 工作箱.lnk');
+    if FileExists(Shortcut) and LoginShortcutPointsHere(Shortcut) then
+      if not DeleteFile(Shortcut) then Log('Could not remove the WorkBox startup shortcut.');
+  end;
 end;
 
 #ifdef IsolatedTrialSupport
@@ -675,5 +713,5 @@ begin
     Result := 20;
 end;
 
-// 不登记 data，也不使用 InstallDelete / UninstallDelete / 卸载删除脚本。
+// 不登记 data，也不使用 InstallDelete / UninstallDelete 处理程序数据。
 // 程序运行后创建的 data 在卸载或重装时保留。

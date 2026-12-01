@@ -17,9 +17,10 @@ def test_login_startup_uses_an_opt_in_current_user_shortcut():
     shortcut = next(line for line in source.splitlines() if line.startswith(r'Name: "{userstartup}'))
     assert 'unchecked' in task and 'Check: CanConfigureLoginStartup' in task
     assert r'Filename: "{app}\WorkBox.exe"; WorkingDir: "{app}"' in shortcut
-    assert 'Tasks: loginstartup; Check: CanConfigureLoginStartup' in shortcut
+    assert 'Tasks: loginstartup; Flags: uninsneveruninstall; Check: ShouldWriteLoginShortcut' in shortcut
     assert '--panel' not in shortcut
     assert 'Result := not IsLocalTrial and not IsOnlineUpdate;' in source
+    assert 'if FileExists(Shortcut) and LoginShortcutPointsHere(Shortcut) then' in source
 
 
 @pytest.fixture
