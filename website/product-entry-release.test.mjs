@@ -4,11 +4,11 @@ import { readFile } from 'node:fs/promises';
 import { documents } from './public-documents.test-helper.mjs';
 import { handleRequest, release, releaseAssets, releases } from './worker.mjs';
 
-const source = 'b7bcf8d241f86196d1f181269825763be84d4c77';
-const tag = 'v1.0.0.20261130.9009';
-const filename = 'WorkBox-1.0.0-Setup-x64-20261130-r9009.exe';
-const size = 135448388;
-const sha256 = 'c6a0ce73bfb5359da4826829071da023a32da438e1a5d438790a947df3f5aca7';
+const source = '9038fd341ceba42cf1b08042465652c4e1509443';
+const tag = 'v1.0.0.20261130.9010';
+const filename = 'WorkBox-1.0.0-Setup-x64-20261130-r9010.exe';
+const size = 135451612;
+const sha256 = '47714111bfc18e4a10caa98094d725e4b41ce7aea131e5556c14a55b56228ab7';
 
 const expectedDeltas = [
   {
@@ -91,7 +91,7 @@ test('首页、指南及发布说明的下载入口和校验值绑定同一个�
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const currentNotes = notes.replaceAll('\r\n', '\n').split('\n---\n')[0];
-  assert.ok(currentNotes.includes('67fcb8b7d4fab02728cbe6a08bc24e440d2df8eca9395de60d4d7a242164ea9d'));
+  assert.ok(currentNotes.includes('49629513217f33d9a167e8fbd7fdc45ae8591d7aa17add0c359a7c7803efbed7'));
   for (const text of [readme, currentNotes]) {
     for (const value of [source, tag, filename, release.sha256, release.size.toLocaleString('en-US')]) assert.ok(text.includes(value), value);
   }
@@ -121,7 +121,7 @@ test('11月27日 r1 历史增量保持原发布身份', async () => {
 });
 
 test('当前稳定清单只公开本轮验收的资产', async () => {
-  const currentDeltas = [{"from_tag": "v1.0.0.20261127.1", "to_tag": "v1.0.0.20261130.9009", "name": "WorkBox-1.0.0-Delta-x64-20261127-r1-to-20261130-r9009.wbdelta", "size": 16337941, "sha256": "e7282b086f225d23e9510476f3560c782a2ffb0797ef56b52cce3219379f8e67", "url": "https://github.com/232577/workbox/releases/download/v1.0.0.20261130.9009/WorkBox-1.0.0-Delta-x64-20261127-r1-to-20261130-r9009.wbdelta", "state": "uploaded"}];
+  const currentDeltas = [{"from_tag": "v1.0.0.20261130.9009", "to_tag": "v1.0.0.20261130.9010", "name": "WorkBox-1.0.0-Delta-x64-20261130-r9009-to-20261130-r9010.wbdelta", "size": 16314850, "sha256": "63a963d14f7928f1dc832bfe152fdb205c675604a59842dab6037c1fe1ab40b1", "url": "https://github.com/232577/workbox/releases/download/v1.0.0.20261130.9010/WorkBox-1.0.0-Delta-x64-20261130-r9009-to-20261130-r9010.wbdelta", "state": "uploaded"}];
   assert.deepEqual(release.deltas ?? [], currentDeltas);
   const metadata = await (await handleRequest(new Request('https://example.com/updates/stable.json'), {})).json();
   assert.equal(metadata.assets[0].name, filename);
@@ -130,7 +130,7 @@ test('当前稳定清单只公开本轮验收的资产', async () => {
     assert.match(text, /双击或按 Enter 打开详情/);
     assert.match(text, /这是家自动登录[^。]*账号和密码[^。]*。[\s\S]*Windows 凭据管理器/);
     assert.match(text, /「只看我的」[^。<]*收起「已完成」/);
-    assert.ok(text.includes("从 11 月 27 日 r1 更新时，程序文件校验通过可使用增量包。首次安装、来源版本不匹配或增量不可用时，可使用完整安装包。"));
+    assert.ok(text.includes("从 11 月 30 日 r9009 更新时，程序文件校验通过可使用增量包。首次安装、来源版本不匹配或增量不可用时，可使用完整安装包。"));
   }
 });
 
@@ -160,7 +160,7 @@ test('当前摘要、指南和更新源说明键盘确认、批量交付及工�
   assert.match(page, /改名后仍归原批次/);
   assert.match(page, /合并.*沿用保留项目的工作目录/);
   assert.match(page, /完整安装包.*原安装目录/);
-  assert.match(page, /查看 47 个历史安装包/);
+  assert.match(page, /查看 48 个历史安装包/);
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261123-r1.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r2.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r1.exe'));
