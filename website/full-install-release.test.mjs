@@ -10,6 +10,17 @@ const previousR1 = Object.freeze({ version: '1.0.0', tag: 'v1.0.0.20261125.1', e
   sha256: 'ad935dd19d3e2717605492d5d1b9d1212aa3895a26a924eb02d534ff5bb5d295' });
 const previousSource = '5ececd9e3bef310bf08f9805aa2cd71b70d55e14';
 
+test('公开版本与更新说明不显示原站品牌，保留升级与切换说明', async () => {
+  const response = await handleRequest(new Request('https://example.com/updates/stable.json'), {});
+  const {body, tag_name} = await response.json();
+  assert.equal(tag_name, 'v1.0.0.20261130.9010');
+  for (const copy of [body, documents['/releases.html'], documents['/guide.html']]) {
+    assert.doesNotMatch(copy, /这是家/);
+  }
+  assert.match(body, /详情打开后，单击另一个项目即可切换/);
+  assert.match(body, /完整安装包/);
+});
+
 test('9010 is offered to 9009 by the stable update feed, and the old full download remains registered', async () => {
   const response = await handleRequest(new Request('https://example.com/updates/stable.json'), {});
   const offer = await response.json();

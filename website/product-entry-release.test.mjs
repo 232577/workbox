@@ -31,7 +31,7 @@ const expectedDeltas = [
   }
 ];
 
-test('这是家个人交付说明区分本机收件、提交状态和办公室交接', async () => {
+test('原站个人交付说明区分本机收件、提交状态和办公室交接', async () => {
   const guide = documents['/guide.html'];
   const personal = guide.match(/<h3 id="personal-site-delivery">([\s\S]*?)<h3/)?.[1];
   assert.ok(personal);
@@ -128,7 +128,7 @@ test('当前稳定清单只公开本轮验收的资产', async () => {
   assert.deepEqual(metadata.assets.slice(1), currentDeltas.map(({name,size,sha256,url}) => ({name,size,state:'uploaded',digest:`sha256:${sha256}`,browser_download_url:url})));
   for (const text of [metadata.body, documents['/guide.html'], documents['/releases.html']]) {
     assert.match(text, /双击或按 Enter 打开详情/);
-    assert.match(text, /这是家自动登录[^。]*账号和密码[^。]*。[\s\S]*Windows 凭据管理器/);
+    assert.match(text, /自动登录[^。]*账号和密码[^。]*。[\s\S]*Windows 凭据管理器/);
     assert.match(text, /「只看我的」[^。<]*收起「已完成」/);
     assert.ok(text.includes("从 11 月 30 日 r9009 更新时，程序文件校验通过可使用增量包。首次安装、来源版本不匹配或增量不可用时，可使用完整安装包。"));
   }
