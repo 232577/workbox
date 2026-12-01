@@ -136,7 +136,7 @@ test('online byte checks wait only for known release propagation', async () => {
   const corrupt = mockVersions([[release, { ...currentManifest, assets: [] }]]);
   await assert.rejects(waitForLiveRelease(release, currentManifest, releases.slice(1), corrupt.fetcher, opts), /stable manifest/);
   assert.equal(corrupt.calls(), 2);
-  const unknown = mockVersions([[{ ...previous, tag: 'v1.0.0.20261201.1' }, olderManifest]]);
+  const unknown = mockVersions([[{ ...previous, tag: 'v1.0.0.20991231.1' }, olderManifest]]);
   await assert.rejects(waitForLiveRelease(release, currentManifest, releases.slice(1), unknown.fetcher, opts), /unexpected.*health/i);
   assert.equal(unknown.calls(), 2);
   const stale = mockVersions([[previous, olderManifest]]);
