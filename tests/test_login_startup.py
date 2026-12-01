@@ -49,15 +49,16 @@ def test_foreign_startup_entry_is_not_changed(tmp_path):
 
 
 def test_recognizes_and_removes_existing_standard_windows_shortcut(tmp_path):
-    from win32com.client import Dispatch
+    import pythoncom
+    from win32com.shell import shell
 
     exe, folder, startup = make_startup(tmp_path)
     path = folder / STARTUP_LINK
-    shell = Dispatch('WScript.Shell')
-    shortcut = shell.CreateShortcut(str(path))
-    shortcut.TargetPath = str(exe)
-    shortcut.WorkingDirectory = str(exe.parent)
-    shortcut.Save()
+    shortcut = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None,
+                                         pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+    shortcut.SetPath(str(exe))
+    shortcut.SetWorkingDirectory(str(exe.parent))
+    shortcut.QueryInterface(pythoncom.IID_IPersistFile).Save(str(path), 0)
     assert startup.is_enabled()
     startup.set_enabled(False)
     assert not path.exists()

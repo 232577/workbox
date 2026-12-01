@@ -130,7 +130,7 @@ class FloatingController(QObject):
         self.update_backup = None
         self._page_wait_scheduled = False
         self._panel_placed = False
-        self._team_start_page_restored = False
+        self._deferred_team_login = False
         self.shortcut = GlobalShortcut(self)
         self.shortcut.activated.connect(self.toggle_panel)
         self.environment = DesktopEnvironmentWatcher(self)
@@ -279,6 +279,7 @@ class FloatingController(QObject):
         saved = self.service.get_setting('orb_position', [available.right()-100, available.center().y()])
         self.orb.move(clamp_position(saved, self.orb.size()))
         self._restore_panel_geometry()
+        self._deferred_team_login = self.panel.restore_team_start_page(defer_original_login=True)
         self.orb.show()
         self.refresh()
         # 即使外壳暂未就绪也注册图标；Qt 会在托盘恢复可用时自动添加。
@@ -674,8 +675,8 @@ class FloatingController(QObject):
             self._panel_placed = True
         self._raise_window(self.panel)
         self._constrain_panel()
-        if not self._team_start_page_restored:
-            self._team_start_page_restored = True
+        if self._deferred_team_login:
+            self._deferred_team_login = False
             self.panel.restore_team_start_page()
         return True
 

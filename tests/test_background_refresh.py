@@ -94,19 +94,23 @@ def test_idle_scan_backs_off_but_detected_zip_restores_fast_checks(controller, t
 
 
 def test_hidden_launch_does_not_restore_team_page_until_panel_is_opened(qapp, tmp_path, monkeypatch):
-    from workbox.desktop.compact_ui import CompactPanel
+    from workbox.team_delivery.application import IntakeController
+    from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
 
     restored = []
-    monkeypatch.setattr(CompactPanel, 'restore_team_start_page', lambda panel: restored.append(panel))
+    monkeypatch.setattr(IntakeController, 'resume_original_session', lambda controller: restored.append(controller))
+    (tmp_path / 'data' / '团队交件' / ORIGINAL_PROFILE_NAME).mkdir(parents=True)
     controller = FloatingController(DesktopService(tmp_path / 'data' / 'workbox.db'), tray_enabled=False)
     try:
         assert controller.start()
         assert controller.orb.isVisible() and not controller.panel.isVisible()
+        qapp.processEvents()
         assert restored == []
         assert controller.monitor_timer.isActive()
         assert controller.show_panel()
         assert controller.show_panel()
-        assert restored == [controller.panel]
+        qapp.processEvents()
+        assert restored == [controller.panel.team_controller]
     finally:
         controller.shutdown()
         controller.dispose_ui()
