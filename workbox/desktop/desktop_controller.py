@@ -26,6 +26,8 @@ from workbox.desktop.global_shortcut import GlobalShortcut
 STORAGE_RECOVERY_NOTICE = ('项目目录或文档版本需要恢复，收录与修改已暂停。\n'
                            '未开始的任务已取消；请保留现场并检查恢复记录。')
 BULK_DELIVERY_CANCELLED = '已取消批量交付，所选项目的交付状态未变更。'
+ARCHIVE_ACTIVE_INTERVAL_MS = 2000
+ARCHIVE_IDLE_INTERVAL_MS = 8000
 
 
 def screen_for_rect(rect):
@@ -128,13 +130,14 @@ class FloatingController(QObject):
         self.update_backup = None
         self._page_wait_scheduled = False
         self._panel_placed = False
+        self._team_start_page_restored = False
         self.shortcut = GlobalShortcut(self)
         self.shortcut.activated.connect(self.toggle_panel)
         self.environment = DesktopEnvironmentWatcher(self)
         self.environment.display_changed.connect(self._recover_desktop)
         self.environment.tray_lost.connect(self._recover_tray_entry)
         self.monitor_timer = QTimer(self)
-        self.monitor_timer.setInterval(2000)
+        self.monitor_timer.setInterval(ARCHIVE_ACTIVE_INTERVAL_MS)
         self.monitor_timer.timeout.connect(lambda: self.check_archives(silent=True))
         self.lock = QLockFile(str(service.db.path) + '.session.lock')
         self.lock.setStaleLockTime(0)
@@ -276,7 +279,6 @@ class FloatingController(QObject):
         saved = self.service.get_setting('orb_position', [available.right()-100, available.center().y()])
         self.orb.move(clamp_position(saved, self.orb.size()))
         self._restore_panel_geometry()
-        self.panel.restore_team_start_page()
         self.orb.show()
         self.refresh()
         # 即使外壳暂未就绪也注册图标；Qt 会在托盘恢复可用时自动添加。
@@ -672,6 +674,9 @@ class FloatingController(QObject):
             self._panel_placed = True
         self._raise_window(self.panel)
         self._constrain_panel()
+        if not self._team_start_page_restored:
+            self._team_start_page_restored = True
+            self.panel.restore_team_start_page()
         return True
 
     def toggle_panel(self):
@@ -1190,6 +1195,13 @@ class FloatingController(QObject):
             self.panel.refresh_archive_status()
         else:
             self.refresh()
+        if isinstance(worker.result, dict) and 'archived' in worker.result and 'pending' in worker.result:
+            # Discover new files less often when idle. Once a ZIP is seen,
+            # resume the original cadence while waiting for the file to stabilize.
+            active = worker.result['pending'] or worker.result['archived'] or worker.result['errors']
+            interval = ARCHIVE_ACTIVE_INTERVAL_MS if active else ARCHIVE_IDLE_INTERVAL_MS
+            if self.monitor_timer.interval() != interval:
+                self.monitor_timer.setInterval(interval)
         if changed_project_id and self.panel.tabs.currentIndex() == 0:
             self.panel.focus_visible_project(changed_project_id, open_detail=keep_project_detail)
         if not self.queue and self.errors:

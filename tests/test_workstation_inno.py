@@ -11,6 +11,17 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_login_startup_uses_an_opt_in_current_user_shortcut():
+    source = (ROOT / 'packaging/workbox.iss').read_text(encoding='utf-8-sig')
+    task = next(line for line in source.splitlines() if line.startswith('Name: "loginstartup";'))
+    shortcut = next(line for line in source.splitlines() if line.startswith(r'Name: "{userstartup}'))
+    assert 'unchecked' in task and 'Check: CanConfigureLoginStartup' in task
+    assert r'Filename: "{app}\WorkBox.exe"; WorkingDir: "{app}"' in shortcut
+    assert 'Tasks: loginstartup; Check: CanConfigureLoginStartup' in shortcut
+    assert '--panel' not in shortcut
+    assert 'Result := not IsLocalTrial and not IsOnlineUpdate;' in source
+
+
 @pytest.fixture
 def compiler(tmp_path):
     compiler = shutil.which('ISCC.exe') or str(

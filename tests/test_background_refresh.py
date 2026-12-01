@@ -79,6 +79,39 @@ def test_repeated_real_timer_polls_do_not_toggle_controls_or_refresh(controller,
     assert controller.monitor_timer.isActive()
 
 
+def test_idle_scan_backs_off_but_detected_zip_restores_fast_checks(controller, tmp_path):
+    controller.monitor_timer.timeout.emit()
+    wait_until(lambda: not controller.busy)
+    assert controller.monitor_timer.interval() == 8000
+
+    package = tmp_path / '客户档案系统.zip'
+    with ZipFile(package, 'w') as stream:
+        stream.writestr('说明.txt', '隔离来源')
+    controller.service.receive_file(package)
+    controller.monitor_timer.timeout.emit()
+    wait_until(lambda: not controller.busy)
+    assert controller.monitor_timer.interval() == 2000
+
+
+def test_hidden_launch_does_not_restore_team_page_until_panel_is_opened(qapp, tmp_path, monkeypatch):
+    from workbox.desktop.compact_ui import CompactPanel
+
+    restored = []
+    monkeypatch.setattr(CompactPanel, 'restore_team_start_page', lambda panel: restored.append(panel))
+    controller = FloatingController(DesktopService(tmp_path / 'data' / 'workbox.db'), tray_enabled=False)
+    try:
+        assert controller.start()
+        assert controller.orb.isVisible() and not controller.panel.isVisible()
+        assert restored == []
+        assert controller.monitor_timer.isActive()
+        assert controller.show_panel()
+        assert controller.show_panel()
+        assert restored == [controller.panel]
+    finally:
+        controller.shutdown()
+        controller.dispose_ui()
+
+
 def test_user_action_during_silent_scan_is_queued_and_applied(controller, monkeypatch):
     entered, finish = Event(), Event()
     original = controller.service.scan_archives
