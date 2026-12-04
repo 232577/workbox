@@ -400,3 +400,91 @@ def test_board_keeps_selection_and_reading_position_when_lane_changes_above_it()
     app.processEvents()
     assert lane.rows[11].mapTo(lane.scroll.viewport(), QPoint()).y() == -4
     board.close()
+
+
+def test_real_delivery_worker_preserves_scrolled_board_in_compact_mode(tmp_path, monkeypatch):
+    from workbox.desktop.desktop_controller import FloatingController
+    from workbox.desktop.theme import current_font_scale, set_font_scale
+
+    app = QApplication.instance() or QApplication([])
+    app.setQuitOnLastWindowClosed(False)
+    service = DesktopService(tmp_path / 'scrolled-board' / 'workbox.db')
+    names = [f'匿名设备工单核对项目{i:02}' for i in range(1, 25)]
+    long_batch = '匿名设备项目施工过程现场资料联动规划及阶段交付复核批次'
+    account = Account('fixture', '匿名材料员', 'material', 'fixture-session', 'fixture-material')
+    tasks = [Task(str(i), name, account.id, Stage.READY, str(i),
+                  original_batch_id='test-tall', original_batch_name=long_batch)
+             for i, name in enumerate(names, 1)]
+    assert service.sync_personal_site_snapshot(Snapshot(account, tuple(tasks))) == len(names)
+    second_id, = service.receive_text('匿名第二批交付项目')['project_ids']
+    ids = [row['id'] for row in service.list_projects() if row['original_batch_id'] == 'test-tall']
+    for pid in (*ids, second_id):
+        service.db.set_status(pid, '待交付')
+    for pid in (ids[9], ids[8], second_id):
+        root = Path(service.workspaces.get_workspace(pid)['path'])
+        (root / '匿名材料.txt').write_text('隔离交付验收材料', encoding='utf-8')
+
+    previous_scale = current_font_scale()
+    controller = FloatingController(service, tray_enabled=False, project_board_default=True)
+    # Use the actual local queue, archive, status transaction and completion refresh.
+    # This test never starts the connected site or changes a real project.
+    monkeypatch.setattr(controller, '_wake_confirmed_site_delivery', lambda: None)
+    try:
+        set_font_scale(85, persist=False)
+        assert controller.start()
+        controller.monitor_timer.stop()
+        panel = controller.panel
+        panel.resize(690, 465)
+        panel.show()
+        app.processEvents()
+        lanes = panel.project_board.lanes
+        lane = lanes['待交付']
+        assert lane.scroll.verticalScrollBar().maximum() > 200
+        assert list(lane.rows) == [second_id, *ids]
+        heading = next(label for label in lane.findChildren(QLabel, 'projectBoardBatchTitle')
+                       if long_batch in label.text())
+        assert '共24 项' in heading.text()
+        bar = lane.scroll.verticalScrollBar()
+
+        def viewport_y(pid):
+            return lane.rows[pid].mapTo(lane.scroll.viewport(), QPoint()).y()
+
+        def scroll_to(pid, clip):
+            row = lane.rows[pid]
+            bar.setValue(row.mapTo(lane.scroll.widget(), QPoint()).y() + clip)
+            assert viewport_y(pid) == -clip
+
+        def click_and_finish(pid):
+            QTest.mouseClick(lane.actions[pid], Qt.LeftButton)
+            for _ in range(300):
+                if controller.worker is None and not controller.queue:
+                    break
+                QTest.qWait(20)
+            app.processEvents()
+            assert controller.worker is None
+            assert not controller.errors and not controller._delivery_failures
+            assert pid not in lane.rows and pid in lanes['已完成'].rows
+            assert service.db.get_project(pid)['status'] == '已交付'
+
+        cards = lane.rows.copy()
+        above, middle, following = (ids[i] for i in (8, 9, 10))
+        scroll_to(above, 3)
+        middle_y = viewport_y(middle)
+        assert 0 < middle_y < lane.scroll.viewport().height()
+        click_and_finish(middle)
+        assert lane.rows[above] is cards[above] and viewport_y(above) == -3
+        assert lane.rows[following] is cards[following] and viewport_y(following) == middle_y
+        click_and_finish(above)
+        assert lane._scroll_anchor() == (following, -3)
+        assert '共24 项' in heading.text()
+
+        scroll_to(second_id, 0)
+        click_and_finish(second_id)
+        assert next(iter(lane.rows)) == ids[0]
+        assert lane._scroll_anchor()[0] == ids[0]
+        assert lane.rows[ids[0]] is cards[ids[0]]
+    finally:
+        controller.shutdown()
+        controller.dispose_ui()
+        set_font_scale(previous_scale, persist=False)
+        app.processEvents()
