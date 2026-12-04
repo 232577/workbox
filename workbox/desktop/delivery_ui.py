@@ -169,9 +169,6 @@ class TodayDeliveryDialog(QDialog):
         self.type_total = label('', wrap=not embedded)
         if embedded:
             self.type_total.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
-        font = self.type_total.font()
-        font.setBold(True)
-        self.type_total.setFont(font)
         # 原生 QLabel 用实际文字作为辅助名称，让合计及错误状态同步可读。
         self.type_total.setObjectName('deliveryTypeTotal')
         type_summary_layout.addWidget(self.type_total)
@@ -232,10 +229,6 @@ class TodayDeliveryDialog(QDialog):
         detail_heading_policy = self.detail_heading.sizePolicy()
         detail_heading_policy.setHorizontalPolicy(QSizePolicy.Ignored)
         self.detail_heading.setSizePolicy(detail_heading_policy)
-        for heading in (self.project_heading, self.detail_heading):
-            font = heading.font()
-            font.setBold(True)
-            heading.setFont(font)
         project_layout.addWidget(self.project_heading)
         detail_layout.addWidget(self.detail_heading)
         self.table = self._table('交付项目列表',['项目','批次','首次有效交付','我的工作量','项目类型'],wrapped=True)
