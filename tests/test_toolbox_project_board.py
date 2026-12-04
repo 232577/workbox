@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -439,6 +440,7 @@ def test_real_delivery_worker_preserves_scrolled_board_in_compact_mode(tmp_path,
         panel = controller.panel
         panel.resize(690, 465)
         panel.show()
+        QTest.qWait(200)
         app.processEvents()
         lanes = panel.project_board.lanes
         lane = lanes['待交付']
@@ -459,12 +461,13 @@ def test_real_delivery_worker_preserves_scrolled_board_in_compact_mode(tmp_path,
 
         def click_and_finish(pid):
             QTest.mouseClick(lane.actions[pid], Qt.LeftButton)
-            for _ in range(300):
-                if controller.worker is None and not controller.queue:
-                    break
-                QTest.qWait(20)
+            deadline = time.monotonic() + 30
+            while (controller.worker is not None or controller.queue) and time.monotonic() < deadline:
+                app.processEvents()
+                # Give the Python archive worker time to run as well as Qt event delivery.
+                time.sleep(0.01)
             app.processEvents()
-            assert controller.worker is None
+            assert controller.worker is None and not controller.queue
             assert not controller.errors and not controller._delivery_failures
             assert pid not in lane.rows and pid in lanes['已完成'].rows
             assert service.db.get_project(pid)['status'] == '已交付'
@@ -473,10 +476,17 @@ def test_real_delivery_worker_preserves_scrolled_board_in_compact_mode(tmp_path,
         above, middle, following = (ids[i] for i in (8, 9, 10))
         scroll_to(above, 3)
         middle_y = viewport_y(middle)
+        def row_geometry():
+            return {i: (viewport_y(i),lane.rows[i].height(),
+                        lane._group_rows[i].mapTo(lane.scroll.viewport(),QPoint()).y(),
+                        lane._group_rows[i].height(),lane.actions[i].height())
+                    for i in (above,middle,following) if i in lane.rows}
+        before_geometry=row_geometry()
         assert 0 < middle_y < lane.scroll.viewport().height()
         click_and_finish(middle)
         assert lane.rows[above] is cards[above] and viewport_y(above) == -3
-        assert lane.rows[following] is cards[following] and viewport_y(following) == middle_y
+        assert lane.rows[following] is cards[following] and viewport_y(following) == middle_y, (
+            before_geometry,row_geometry())
         click_and_finish(above)
         assert lane._scroll_anchor() == (following, -3)
         assert '共24 项' in heading.text()
