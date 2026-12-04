@@ -147,6 +147,25 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     expectUnreadable(future);
     check(store.canEdit(), "The current-format prototype remains editable.");
 
+    ProjectStore archiveTrial(source);
+    archiveTrial.setProjectArchived(std::array<Id, 3>{2, 4, 5}, true);
+    check(projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8},
+          "Archive hides both an active and a delivered project.");
+    for (auto invalid : std::array<Id, 4>{6, 7, 8, 99}) {
+        bool refused = false;
+        try {
+            archiveTrial.setProjectArchived(std::array<Id, 2>{2, invalid}, false);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        check(refused && projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8},
+              "Archive restore must roll back when any member is ineligible.");
+    }
+    archiveTrial.setProjectArchived(std::array<Id, 1>{4}, false);
+    check(projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8, 4},
+          "Restore returns the delivered row without changing its delivery status.");
+    archiveTrial.saveTrialCopy(source.parent_path() / "native-trial-archive");
+
     const ProjectStore reopened(source);
     check(projectIds(reopened.listProjects({}, Status::delivered)) == std::vector<Id>{4},
           "Changes must never be written back to the source.");

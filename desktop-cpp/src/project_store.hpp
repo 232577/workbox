@@ -49,6 +49,7 @@ public:
 
     ProjectListing listProjects(std::string_view search = {},
                                 std::optional<Status> status = std::nullopt) const;
+    void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});
 

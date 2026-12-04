@@ -155,6 +155,18 @@ std::string_view trimSearch(std::string_view query) {
     return query.substr(first, query.find_last_not_of(whitespace) - first + 1);
 }
 
+void validateProjectIds(std::span<const std::int64_t> ids) {
+    if (ids.empty() || ids.size() > 500) {
+        throw std::invalid_argument("请选择 1 至 500 个不同的项目。");
+    }
+    std::unordered_set<std::int64_t> unique;
+    for (const auto id : ids) {
+        if (id <= 0 || !unique.insert(id).second) {
+            throw std::invalid_argument("批量操作包含无效或重复的项目编号。");
+        }
+    }
+}
+
 std::string placeholders(std::size_t count) {
     std::string result = "?";
     for (std::size_t i = 1; i < count; ++i) {
@@ -299,15 +311,7 @@ void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status ta
     if (!canEdit()) {
         throw std::invalid_argument("未标记版本的数据库仅可浏览，不可修改状态。");
     }
-    if (ids.empty() || ids.size() > 500) {
-        throw std::invalid_argument("请选择 1 至 500 个不同的项目。");
-    }
-    std::unordered_set<std::int64_t> unique;
-    for (const auto id : ids) {
-        if (id <= 0 || !unique.insert(id).second) {
-            throw std::invalid_argument("批量操作包含无效或重复的项目编号。");
-        }
-    }
+    validateProjectIds(ids);
     const auto targetName = editableStatusName(target);
     const std::unordered_set<std::int64_t> permitted(confirmedDelivered.begin(), confirmedDelivered.end());
     const auto inClause = placeholders(ids.size());
@@ -347,6 +351,46 @@ void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status ta
     update.next();
     if (sqlite3_changes(connection) != static_cast<int>(ids.size())) {
         throw std::runtime_error("批量状态写入不完整，已撤销本次操作。");
+    }
+    transaction.commit();
+}
+
+void ProjectStore::setProjectArchived(std::span<const std::int64_t> ids, bool archived) {
+    if (!canEdit()) {
+        throw std::invalid_argument("未标记版本的数据库仅可浏览，不可归档或恢复。");
+    }
+    validateProjectIds(ids);
+    const auto inClause = placeholders(ids.size());
+    auto* connection = connection_.get();
+    WriteTransaction transaction(connection);
+    {
+        Statement check(connection, R"sql(
+            SELECT COUNT(*)
+            FROM projects p
+            WHERE NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id = p.id)
+              AND NOT EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id = p.id)
+              AND NOT EXISTS(SELECT 1 FROM project_change_blocks b WHERE b.project_id = p.id)
+              AND p.id IN (
+        )sql" + inClause + ")");
+        bindIds(check, ids, 1);
+        if (!check.next() || check.integer(0) != static_cast<std::int64_t>(ids.size())) {
+            throw std::runtime_error("项目不存在、已删除、已合并或等待恢复，未更新本批归档状态。");
+        }
+    }
+    {
+        Statement ensure(connection, "INSERT OR IGNORE INTO project_details(project_id) "
+                                     "SELECT id FROM projects WHERE id IN (" + inClause + ")");
+        bindIds(ensure, ids, 1);
+        ensure.next();
+    }
+    const std::string value = archived
+        ? "COALESCE(archived_at,strftime('%Y-%m-%dT%H:%M:%fZ','now'))" : "NULL";
+    Statement update(connection, "UPDATE project_details SET archived_at=" + value +
+                                 " WHERE project_id IN (" + inClause + ")");
+    bindIds(update, ids, 1);
+    update.next();
+    if (sqlite3_changes(connection) != static_cast<int>(ids.size())) {
+        throw std::runtime_error("批量归档状态写入不完整，已撤销本次操作。");
     }
     transaction.commit();
 }

@@ -106,6 +106,29 @@ def verify_round_trip(source: Path) -> None:
                 raise AssertionError(f"Python could not read the saved project status: {folder}")
 
 
+def verify_archive_round_trip(source: Path) -> None:
+    expected = source.with_name("python-archive-parity.db")
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(expected)) as backup:
+        original.backup(backup)
+    legacy = Database(expected)
+    legacy.bulk_update_projects([2, 4, 5], archived=True)
+    legacy.bulk_update_projects([4], archived=False)
+    actual = source.parent / "native-trial-archive" / "workbox-trial.db"
+    assert actual.is_file()
+    dumps = []
+    for file in (expected, actual):
+        with closing(sqlite3.connect(file)) as on_disk, closing(sqlite3.connect(":memory:")) as transient:
+            assert on_disk.execute("PRAGMA foreign_key_check").fetchone() is None
+            on_disk.backup(transient)
+            # Only the new archival timestamp differs between processes.
+            transient.execute(
+                "UPDATE project_details SET archived_at='normalized' "
+                "WHERE project_id=2 AND archived_at IS NOT NULL"
+            )
+            dumps.append(list(transient.iterdump()))
+    assert dumps[0] == dumps[1], "Archive/restore data or delivery history changed unexpectedly"
+
+
 def run_test(executable: Path, extra_projects: int, verify_native_save: bool) -> None:
     with TemporaryDirectory(prefix="workbox-cpp-") as folder:
         source = Path(folder) / "匿名项目.db"
@@ -143,6 +166,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool) ->
             raise AssertionError("The prototype modified its input database.")
         if verify_native_save:
             verify_round_trip(source)
+            verify_archive_round_trip(source)
 
 
 if __name__ == "__main__":
