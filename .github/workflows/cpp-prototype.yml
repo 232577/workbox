@@ -49,4 +49,4 @@ jobs:
       - name: Build native executable and tests
         run: cmake --build .local/cpp-ci --config Release --parallel 1
       - name: Run the data and Qt regression tests
-        run: ctest --test-dir .local/cpp-ci -C Release --output-on-failure
+        run: ctest --test-dir .local/cpp-ci -C Release --verbose
