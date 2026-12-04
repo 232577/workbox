@@ -21,7 +21,8 @@ from qdarkstyle.light.palette import LightPalette
 
 _MODES = ('light', 'dark', 'system')
 DEFAULT_FONT_SCALE = 100
-FONT_SCALES = (85, DEFAULT_FONT_SCALE, 110)
+MIN_FONT_SCALE = 85
+MAX_FONT_SCALE = 110
 _FONT_SIZE = re.compile(r'(\bfont(?:-size)?\s*:\s*(?:(?:normal|bold|[1-9]00)\s+)?)(\d+(?:\.\d+)?)(px|pt)\b')
 _UI_FONT_FAMILIES = (
     'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC',
@@ -87,8 +88,8 @@ def current_mode():
 
 
 def validate_font_scale(scale):
-    if type(scale) is not int or scale not in FONT_SCALES:
-        raise ValueError('请选择紧凑、默认或大字号。')
+    if type(scale) is not int or not MIN_FONT_SCALE <= scale <= MAX_FONT_SCALE:
+        raise ValueError(f'界面字号须在 {MIN_FONT_SCALE}% 至 {MAX_FONT_SCALE}% 之间。')
     return scale
 
 

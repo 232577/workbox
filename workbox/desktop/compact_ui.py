@@ -11,15 +11,15 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit as QtLineEdit, QListView, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPlainTextEdit, QProxyStyle, QScrollArea, QScrollBar,
-    QSizePolicy, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleFactory,
+    QSizePolicy, QSlider, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleFactory,
     QStyleOptionViewItem, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
-    QWidget,
+    QWidget, QWidgetAction,
 )
 from qfluentwidgets import FluentIcon, setCustomStyleSheet
 
 from workbox.desktop.theme import (
-    FONT_SCALES, apply_to, apply_scrollbar, current_font_scale, current_mode,
-    font_scale_signal, set_font_scale, set_theme, theme_signal,
+    MAX_FONT_SCALE, MIN_FONT_SCALE, apply_to, apply_scrollbar, current_font_scale, current_mode,
+    font_scale_signal, scaled_font_px, set_font_scale, set_theme, theme_signal,
 )
 from workbox.desktop.dialog_lifecycle import transient_dialog
 from workbox.desktop.ui_components import (
@@ -505,15 +505,34 @@ class CompactPanel(DropSurface, QWidget):
         theme_menu.addSeparator()
         font_menu = self.font_scale_menu = QMenu('界面字号', theme_menu)
         theme_menu.addMenu(font_menu)
-        self.font_scale_actions = {}
-        font_group = QActionGroup(font_menu)
-        font_group.setExclusive(True)
-        for scale, caption in zip(FONT_SCALES, ('紧凑', '默认', '大字号'), strict=True):
-            action = font_menu.addAction(f'{caption}（{scale}%）')
-            action.setCheckable(True)
-            font_group.addAction(action)
-            action.triggered.connect(lambda _checked=False, value=scale: self.change_font_scale(value))
-            self.font_scale_actions[scale] = action
+        font_control = QWidget(font_menu)
+        font_control.setMinimumWidth(238)
+        font_layout = QVBoxLayout(font_control)
+        font_layout.setContentsMargins(12, 8, 12, 8)
+        font_layout.setSpacing(4)
+        self.font_scale_sample = QLabel(font_control)
+        self.font_scale_sample.setFixedHeight(27)
+        self.font_scale_sample.setAlignment(Qt.AlignCenter)
+        font_layout.addWidget(self.font_scale_sample)
+        slider = self.font_scale_slider = QSlider(Qt.Horizontal, font_control)
+        slider.setRange(MIN_FONT_SCALE, MAX_FONT_SCALE)
+        slider.setSingleStep(1)
+        slider.setPageStep(5)
+        slider.setFocusPolicy(Qt.StrongFocus)
+        slider.setAccessibleName('界面字号（百分比）')
+        slider.setAccessibleDescription('左右方向键每次调整百分之一，拖动时预览，松手后应用')
+        slider.setToolTip('拖动预览，松手后应用到整个界面')
+        font_layout.addWidget(slider)
+        font_action = QWidgetAction(font_menu)
+        font_action.setDefaultWidget(font_control)
+        font_menu.addAction(font_action)
+        self._font_scale_timer = QTimer(self)
+        self._font_scale_timer.setSingleShot(True)
+        self._font_scale_timer.setInterval(90)
+        self._font_scale_timer.timeout.connect(self._commit_font_scale)
+        slider.sliderPressed.connect(self._font_scale_timer.stop)
+        slider.valueChanged.connect(self._preview_font_scale)
+        slider.sliderReleased.connect(self._commit_font_scale)
         self.appearance_button.setMenu(theme_menu)
         theme_menu.aboutToShow.connect(self.sync_theme_menu)
         theme_signal().connect(self.sync_theme_menu)
@@ -2666,8 +2685,30 @@ class CompactPanel(DropSurface, QWidget):
     def sync_theme_menu(self, *_):
         for mode, action in self.theme_actions.items():
             action.setChecked(mode == current_mode())
-        for scale, action in self.font_scale_actions.items():
-            action.setChecked(scale == current_font_scale())
+        slider = self.font_scale_slider
+        if slider.isSliderDown() or self._font_scale_timer.isActive():
+            return
+        scale = current_font_scale()
+        with QSignalBlocker(slider):
+            slider.setValue(scale)
+        self._update_font_scale_sample(scale)
+
+    def _update_font_scale_sample(self, scale):
+        sample = self.font_scale_sample
+        sample.setText(f'界面字号预览  {scale}%')
+        style = f'font-size: {scaled_font_px(17, scale)}px;'
+        if sample.styleSheet() != style:
+            sample.setStyleSheet(style)
+
+    def _preview_font_scale(self, scale):
+        # Keep pointer motion local: no global style/layout or SQLite write.
+        self._update_font_scale_sample(scale)
+        if not self.font_scale_slider.isSliderDown():
+            self._font_scale_timer.start()
+
+    def _commit_font_scale(self):
+        self._font_scale_timer.stop()
+        self.change_font_scale(self.font_scale_slider.value())
 
     def change_font_scale(self, scale):
         if scale != current_font_scale():
