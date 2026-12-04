@@ -50,3 +50,7 @@ jobs:
         run: cmake --build .local/cpp-ci --config Release --parallel 1
       - name: Run the data and Qt regression tests
         run: ctest --test-dir .local/cpp-ci -C Release --verbose
+      - name: Install locked Python WorkBox dependencies for comparison
+        run: python -m pip install -r requirements-lock.txt
+      - name: Measure the same anonymous project list on one runner
+        run: python desktop-cpp/tests/startup_comparison.py .local/cpp-ci/Release/WorkBoxCppPrototype.exe
