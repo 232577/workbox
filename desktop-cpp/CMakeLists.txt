@@ -53,5 +53,9 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py"
                     --test "$<TARGET_FILE:project_window_test>" --extra-projects 695)
         set_tests_properties(cpp_project_window_contract PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        add_test(NAME cpp_first_project_list_paint
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/startup_probe.py"
+                "$<TARGET_FILE:WorkBoxCppPrototype>")
+        set_tests_properties(cpp_first_project_list_paint PROPERTIES TIMEOUT 100)
     endif()
 endif()
