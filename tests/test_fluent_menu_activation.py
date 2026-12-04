@@ -77,7 +77,8 @@ def test_advanced_button_opens_native_menu_through_its_activation(qapp, tmp_path
         assert 'history' not in panel.advanced_actions
         theme_menu = next(action.menu() for action in menu.actions() if action.text() == '外观')
         assert theme_menu is panel.appearance_button.menu()
-        assert [action.text() for action in theme_menu.actions()] == ['浅色', '深色', '跟随系统']
+        assert [action.text() for action in theme_menu.actions()] == ['浅色', '深色', '跟随系统', '', '界面字号']
+        assert theme_menu.actions()[-1].menu() is panel.font_scale_menu
         assert service.get_setting('appearance_theme', 'light') == before
     finally:
         observer.stop()
