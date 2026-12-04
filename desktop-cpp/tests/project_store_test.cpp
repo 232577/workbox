@@ -45,7 +45,7 @@ void expectUnreadable(const std::filesystem::path& source) {
 }
 
 int run(const std::filesystem::path& source, const std::filesystem::path& incompatible,
-        const std::filesystem::path& legacy) {
+        const std::filesystem::path& legacy, const std::filesystem::path& broken) {
     ProjectStore store(source);
     const auto projects = store.listProjects();
     check(projectIds(projects) == std::vector<Id>{2, 3, 1, 8, 4},
@@ -119,6 +119,17 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     check(projectIds(ProjectStore(saved).listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
           "A refusal must preserve the earlier completed checkpoint.");
 
+    // quick_check alone accepts this structure; publishing would lose a project link.
+    const auto brokenOutput = source.parent_path() / "native-trial-broken-link";
+    bool refusedBrokenLink = false;
+    try {
+        ProjectStore(broken).saveTrialCopy(brokenOutput);
+    } catch (const std::runtime_error&) {
+        refusedBrokenLink = true;
+    }
+    check(refusedBrokenLink && !std::filesystem::exists(brokenOutput / "workbox-trial.db"),
+          "A checkpoint with a broken association must not be published.");
+
     const ProjectStore reopened(source);
     check(projectIds(reopened.listProjects({}, Status::delivered)) == std::vector<Id>{4},
           "Changes must never be written back to the source.");
@@ -137,10 +148,10 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
     try {
-        if (argc != 4) {
-            throw std::runtime_error("Pass the anonymous, incompatible, and legacy databases.");
+        if (argc != 5) {
+            throw std::runtime_error("Pass the anonymous, incompatible, legacy, and broken-association databases.");
         }
-        return run(argv[1], argv[2], argv[3]);
+        return run(argv[1], argv[2], argv[3], argv[4]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

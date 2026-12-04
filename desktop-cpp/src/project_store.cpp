@@ -251,6 +251,10 @@ std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& n
         if (!check.next() || check.text(0) != "ok" || check.next()) {
             throw std::runtime_error("试用数据库完整性校验失败。");
         }
+        Statement relations(opened, "PRAGMA foreign_key_check");
+        if (relations.next()) {
+            throw std::runtime_error("试用数据库含缺失的项目关联，未保存正式副本。");
+        }
     }
     // Hard-link the fully closed file without overwriting any existing name.
     // Fail closed on file systems that do not support hard links.

@@ -117,8 +117,19 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool) ->
         with closing(sqlite3.connect(source)) as current, closing(sqlite3.connect(legacy)) as db:
             current.backup(db)
             db.execute("DROP VIEW original_site_active_projects")
+        arguments = [str(executable), str(source), str(incompatible), str(legacy)]
+        if verify_native_save:
+            broken = source.with_name("broken-association.db")
+            with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(broken)) as copy:
+                original.backup(copy)
+                copy.execute("PRAGMA foreign_keys=OFF")
+                with copy:
+                    copy.execute("UPDATE projects SET batch_id=912345 WHERE id=1")
+                assert copy.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+                assert copy.execute("PRAGMA foreign_key_check").fetchone() is not None
+            arguments.append(str(broken))
         before = sha256(source.read_bytes()).digest()
-        subprocess.run([str(executable), str(source), str(incompatible), str(legacy)], check=True)
+        subprocess.run(arguments, check=True)
         if sha256(source.read_bytes()).digest() != before:
             raise AssertionError("The prototype modified its input database.")
         if verify_native_save:
