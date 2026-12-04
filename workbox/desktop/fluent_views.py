@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPalette, QPen, QTextCharFormat, QTextLayout, QTextOption
 from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyleOptionViewItem, QWidget
 from qfluentwidgets import ListWidget, SmoothMode, TableWidget
@@ -506,6 +506,10 @@ class WorkbenchTableWidget(TableWidget):
         self.setTextElideMode(Qt.ElideNone)
         set_scalable_fluent_style(self, _fluent_item_styles('QTableView', 16, 'light'),
                                   _fluent_item_styles('QTableView', 16, 'dark'))
+        self._typography_layout = QTimer(self)
+        self._typography_layout.setSingleShot(True)
+        self._typography_layout.timeout.connect(self._resize_wrapped_rows)
+        font_scale_signal().connect(self._schedule_typography_layout)
         configure_native_scroll(self)
         self.selectionModel().selectionChanged.connect(self._sync_selection)
         self.model().modelReset.connect(self._sync_selection)
@@ -515,6 +519,13 @@ class WorkbenchTableWidget(TableWidget):
 
     def setWrapColumns(self, columns: set[int]):
         self.delegate.wrapColumns = set(columns)
+        self._resize_wrapped_rows()
+
+    def _schedule_typography_layout(self, *_):
+        if self.rowCount() and self.delegate.wrapColumns:
+            self._typography_layout.start(0)
+
+    def _resize_wrapped_rows(self):
         self.resizeRowsToContents()
         self.viewport().update()
 
