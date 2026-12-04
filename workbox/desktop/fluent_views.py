@@ -11,9 +11,11 @@ import re
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPalette, QPen, QTextCharFormat, QTextLayout, QTextOption
 from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyleOptionViewItem, QWidget
-from qfluentwidgets import ListWidget, SmoothMode, TableWidget, setCustomStyleSheet
+from qfluentwidgets import ListWidget, SmoothMode, TableWidget
 from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 from qfluentwidgets.components.widgets.table_view import TableItemDelegate
+from workbox.desktop.theme import font_scale_signal, scaled_font_px
+from workbox.desktop.ui_components import set_scalable_fluent_style
 
 
 PROJECT_NAME_ROLE = int(Qt.UserRole) + 10
@@ -121,7 +123,9 @@ def _fluent_item_styles(selector: str, horizontal_padding: int, mode: str, *, us
     QTableCornerButton::section {{ background: {colors['surface']}; border: none; }}
     ''' if selector == 'QTableView' else ''
     project_background = 'QListView#projectList { background: transparent; }' if selector == 'QListView' else ''
+    body_font = 'font-size: 13px;' if selector == 'QTableView' else ''
     return f'''{selector} {{
+        {body_font}
         color: {color}; selection-color: {color}; background: {colors['surface']};
         selection-background-color: transparent; alternate-background-color: transparent;
     }}
@@ -272,7 +276,10 @@ class ProjectListDelegate(WrappedFluentListDelegate):
     horizontalInset = 12
     blockSpacing = 2
     batchSpacing = 3
-    batchHeight = 16
+    @property
+    def batchHeight(self):
+        return scaled_font_px(16)
+
     verticalPadding = 5
 
     def __init__(self, parent, *, show_batch_progress=True):
@@ -314,10 +321,10 @@ class ProjectListDelegate(WrappedFluentListDelegate):
 
     def _text_blocks(self, index, width, colors=None):
         font = QFont(self.parent().font())
-        font.setPixelSize(14)
+        font.setPixelSize(scaled_font_px(14))
         font.setWeight(QFont.Medium)
         name = self._text_layout(str(index.data(PROJECT_NAME_ROLE)), font, width)
-        font.setPixelSize(12)
+        font.setPixelSize(scaled_font_px(12))
         font.setWeight(QFont.Normal)
         detail = str(index.data(PROJECT_DETAIL_ROLE) or '')
         status = detail.split('\n', 1)[0].split(' · ', 1)[0]
@@ -345,7 +352,7 @@ class ProjectListDelegate(WrappedFluentListDelegate):
         badge_line = None
         if markers:
             font = QFont(self.parent().font())
-            font.setPixelSize(11)
+            font.setPixelSize(scaled_font_px(11))
             metrics = QFontMetrics(font)
             x = math.ceil(detail[0].lineAt(0).naturalTextWidth()) + 8 if detail[1] else 0
             badges, summary = _batch_badge_layout(markers, metrics, width - x)
@@ -468,8 +475,9 @@ class WorkbenchListWidget(ListWidget):
         self.setTextElideMode(Qt.ElideNone)
         self.setResizeMode(QListView.Adjust)
         # 库内置的固定35px行高不适用于业务长名称。
-        setCustomStyleSheet(self, _fluent_item_styles('QListView', 11, 'light'),
-                            _fluent_item_styles('QListView', 11, 'dark'))
+        set_scalable_fluent_style(self, _fluent_item_styles('QListView', 11, 'light'),
+                                  _fluent_item_styles('QListView', 11, 'dark'))
+        font_scale_signal().connect(self._relayout_typography)
         configure_native_scroll(self)
         # 业务刷新会直接改Qt模型/选择，库的鼠标回调之外也同步其选中绘制状态。
         self.selectionModel().selectionChanged.connect(self._sync_selection)
@@ -477,6 +485,11 @@ class WorkbenchListWidget(ListWidget):
 
     def _sync_selection(self, *_):
         self.updateSelectedRows()
+
+
+    def _relayout_typography(self, *_):
+        self.scheduleDelayedItemsLayout()
+        self.viewport().update()
 
 
 class WorkbenchTableWidget(TableWidget):
@@ -491,8 +504,8 @@ class WorkbenchTableWidget(TableWidget):
         self.setAlternatingRowColors(False)
         self.setWordWrap(True)
         self.setTextElideMode(Qt.ElideNone)
-        setCustomStyleSheet(self, _fluent_item_styles('QTableView', 16, 'light'),
-                            _fluent_item_styles('QTableView', 16, 'dark'))
+        set_scalable_fluent_style(self, _fluent_item_styles('QTableView', 16, 'light'),
+                                  _fluent_item_styles('QTableView', 16, 'dark'))
         configure_native_scroll(self)
         self.selectionModel().selectionChanged.connect(self._sync_selection)
         self.model().modelReset.connect(self._sync_selection)
@@ -509,5 +522,5 @@ class WorkbenchTableWidget(TableWidget):
         self.delegate.emphasizedColumns = set(emphasized)
         self.delegate.mutedColumns = set(muted)
         use_item_palette = bool(self.delegate.emphasizedColumns or self.delegate.mutedColumns)
-        setCustomStyleSheet(self, _fluent_item_styles('QTableView', 16, 'light', use_item_palette=use_item_palette),
-                            _fluent_item_styles('QTableView', 16, 'dark', use_item_palette=use_item_palette))
+        set_scalable_fluent_style(self, _fluent_item_styles('QTableView', 16, 'light', use_item_palette=use_item_palette),
+                                  _fluent_item_styles('QTableView', 16, 'dark', use_item_palette=use_item_palette))
