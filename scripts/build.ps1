@@ -77,6 +77,7 @@ $UpdaterHash = (Get-FileHash -LiteralPath $Updater -Algorithm SHA256).Hash
 & $Python -m PyInstaller --noconfirm --clean --onedir --windowed --noupx `
     --name WorkBox --paths $RepositoryRoot --icon $Icon --version-file $VersionFile `
     --hidden-import qdarkstyle.dark.darkstyle_rc --hidden-import qdarkstyle.light.lightstyle_rc `
+    --hidden-import win32timezone `
     --collect-data qfluentwidgets --collect-data qframelesswindow `
     @MainOptions `
     --specpath $BuildRoot --workpath "$BuildRoot/pyinstaller" --distpath $DistRoot workbox/__main__.py

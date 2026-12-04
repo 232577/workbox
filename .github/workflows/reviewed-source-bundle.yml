@@ -1,0 +1,53 @@
+name: WorkBox reviewed source bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact reviewed source commit in main history
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    if: github.repository == '232577/workbox' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bundle only the reviewed source and its ancestors
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          out="$RUNNER_TEMP/workbox-reviewed-source"
+          mkdir -p "$out"
+          git branch reviewed-source "$SOURCE_SHA"
+          git bundle create "$out/source.bundle" refs/heads/reviewed-source
+          git bundle verify "$out/source.bundle"
+          test "$(git bundle list-heads "$out/source.bundle")" = "$SOURCE_SHA refs/heads/reviewed-source"
+          git clone --quiet --branch reviewed-source "$out/source.bundle" "$RUNNER_TEMP/source-bundle-check"
+          test "$(git -C "$RUNNER_TEMP/source-bundle-check" rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git -C "$RUNNER_TEMP/source-bundle-check" status --porcelain)"
+          (
+            cd "$out"
+            sha256sum source.bundle > SOURCE_BUNDLE.sha256
+            printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
+          )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: workbox-reviewed-source-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/workbox-reviewed-source/
+          if-no-files-found: error
+          retention-days: 3

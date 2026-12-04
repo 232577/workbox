@@ -15,6 +15,7 @@ import shiboken6
 from workbox.desktop.compact_ui import CompactPanel, zip_delivery_hint
 from workbox.desktop.floating import FloatingBall, decode_mime
 from workbox.desktop.floating_settings import DEFAULT_FLOATING_SIZE, validate_floating_size
+from workbox.desktop.project_delivery_choice import resolve_board_delivery
 from workbox.desktop.ui import FileJob, app_icon, label
 from workbox.desktop.ui_components import button
 from workbox.storage.native_files import plain_path
@@ -114,6 +115,8 @@ class FloatingController(QObject):
         self.personal_site = None
         self.worker = None
         self.queue = deque()
+        self._delivery_jobs = {}
+        self._delivery_failures = {}
         self.errors = []
         self.closed = False
         self.quitting = False
@@ -162,6 +165,9 @@ class FloatingController(QObject):
 
     def _sync_panel_busy(self):
         busy = self.foreground_busy
+        pending = frozenset(pid for ids in self._delivery_jobs.values() for pid in ids)
+        self.panel.set_delivery_queue_state(self._can_queue_delivery(), pending,
+                                            tuple(self._delivery_failures.values()))
         if self.panel.busy != busy:
             self.panel.set_busy(busy)
         for page in self._business_pages():
@@ -264,6 +270,7 @@ class FloatingController(QObject):
         self.panel.approve_requested.connect(lambda zid: self.enqueue('已标记为可用版本', lambda **_: self.service.snapshots.approve_version(zid)))
         self.panel.bundle_requested.connect(lambda zid, batch: self.enqueue('核对包内项目', lambda **kw: self.service.snapshots.recognize_bundle(zid, batch_id=batch, **kw)))
         self.panel.delivery_requested.connect(self.deliver_project)
+        self.panel.board_delivery_requested.connect(self.deliver_board_project)
         self.panel.board_file_drag_requested.connect(self.drag_project_file)
         self.panel.delivery_linkage_save_requested.connect(self.save_delivery_linkage)
         self.panel.delivery_linkage_retry_requested.connect(self.retry_delivery_linkage)
@@ -278,7 +285,9 @@ class FloatingController(QObject):
         self._restore_panel_geometry()
         self.panel.restore_team_start_page()
         self.orb.show()
-        self.refresh()
+        # CompactPanel already populated its views during construction.
+        self._sync_storage_blocked()
+        self.orb.set_summary(self.service.db.count_pending_projects())
         # 即使外壳暂未就绪也注册图标；Qt 会在托盘恢复可用时自动添加。
         if self.tray_enabled:
             self.tray = QSystemTrayIcon(app_icon(), self)
@@ -376,16 +385,53 @@ class FloatingController(QObject):
     def request_site_delivery_sync(self, project_id, task_id):
         if self.foreground_busy or self.closed or self.quitting:
             return
+        self.panel.activate_personal_site_workspace()
         if self.personal_site is not None and self.personal_site.site.current_personal_snapshot() is not None:
             self.personal_site.request_delivery_sync(project_id, task_id)
             return
         self.panel.open_team_delivery()
         self.notify('请在团队交件登录「这是家」材料账号并刷新任务，再对该项目补同步。')
 
-    def deliver_projects(self, project_ids):
-        if self.foreground_busy:
+    def _can_queue_delivery(self):
+        if (self.closed or self.quitting or self.storage_blocked or self.choosing_intake
+                or self.choosing_pending_export or self._page_busy()):
+            return False
+        if self.worker and not self.silent_current and self.worker.operation not in self._delivery_jobs:
+            return False
+        return all(silent or operation in self._delivery_jobs
+                   for _, operation, silent, _, _ in self.queue)
+
+    def _queue_delivery(self, ids, caption, operation, complete, cancel_notice):
+        pending = {pid for projects in self._delivery_jobs.values() for pid in projects}
+        if not ids or not self._can_queue_delivery():
             return
-        ids = list(project_ids)
+        if pending.intersection(ids):
+            self.notify('所选项目中已有交付进行中或排队，请勿重复提交。')
+            return
+        rows = self.panel._project_rows
+        names = {pid: rows.get(pid, {}).get('name') or f'项目 #{pid}' for pid in ids}
+        self._delivery_jobs[operation] = ids
+
+        def cancelled():
+            self._delivery_jobs.pop(operation, None)
+            self.notify(cancel_notice)
+
+        def finished(worker):
+            self._delivery_jobs.pop(operation, None)
+            for pid, name in names.items():
+                if worker.error:
+                    self._delivery_failures[pid] = f'{name}：{worker.error}'
+                elif not worker.cancelled:
+                    self._delivery_failures.pop(pid, None)
+            self._sync_panel_busy()
+            complete(worker)
+
+        if not self.enqueue(caption, operation, on_cancel=cancelled, on_complete=finished):
+            self._delivery_jobs.pop(operation, None)
+            self._sync_panel_busy()
+
+    def deliver_projects(self, project_ids):
+        ids = tuple(dict.fromkeys(project_ids))
 
         def confirm(**kwargs):
             result = self.service.confirm_project_deliveries(ids, confirmed=True, **kwargs)
@@ -393,22 +439,37 @@ class FloatingController(QObject):
                              zip(result['project_ids'], result['event_ids'], strict=True))
             return self._with_linkage_plan(result, event_results)
 
-        self.enqueue(
+        self._queue_delivery(
+            ids,
             f'正在归档并核对 {len(ids)} 个项目',
             confirm,
-            on_cancel=lambda: self.notify(BULK_DELIVERY_CANCELLED),
-            on_complete=self._complete_bulk_delivery,
+            self._complete_bulk_delivery,
+            BULK_DELIVERY_CANCELLED,
         )
 
     def deliver_project(self, project_id, zip_id):
+        self._deliver_project(project_id, lambda: zip_id)
+
+    def deliver_board_project(self, project_id):
+        def source():
+            project = self.service.get_project(project_id)
+            if (project.get('status') != '待交付' or
+                    any(project.get(key) for key in ('archived_at', 'deleted_at', 'merged_into_id', 'block_reason'))):
+                raise ValueError('项目已不在待交付状态，不能重复交付。')
+            return resolve_board_delivery(self.service, project_id)
+        self._deliver_project(project_id, source)
+
+    def _deliver_project(self, project_id, source):
         def confirm(**kwargs):
-            result = self.service.confirm_delivery(project_id, zip_id, confirmed=True, **kwargs)
+            result = self.service.confirm_delivery(project_id, source(), confirmed=True, **kwargs)
             return self._with_linkage_plan(result, ((project_id, result),))
 
-        self.enqueue(
+        self._queue_delivery(
+            (project_id,),
             '正在确认交付',
             confirm,
-            on_complete=self._complete_project_delivery,
+            self._complete_project_delivery,
+            '已取消确认交付。',
         )
 
     def drag_project_file(self, project_id, source):
@@ -486,6 +547,8 @@ class FloatingController(QObject):
             return [self.service.delivery_linkage.retry(row['event_id'], row['target'], **kwargs) for row in jobs]
 
         def done(worker):
+            self._delivery_jobs.pop(copy, None)
+            self._sync_panel_busy()
             if self.quitting:
                 return
             if page := self.panel.delivery_linkage_page:
@@ -499,10 +562,30 @@ class FloatingController(QObject):
                 self.notify(message + ('\n' + '\n'.join(errors) if errors else ''),
                             kind='delivery-error' if errors else 'persistent')
 
-        self.enqueue('本机已交付，正在复制交付文件', copy, on_complete=done, on_cancel=cancelled)
+        def cancel_copy():
+            self._delivery_jobs.pop(copy, None)
+            cancelled()
+
+        self._delivery_jobs[copy] = ()
+        if not self.enqueue('本机已交付，正在复制交付文件', copy, on_complete=done, on_cancel=cancel_copy):
+            self._delivery_jobs.pop(copy, None)
+
+    def _wake_confirmed_site_delivery(self):
+        self.panel.activate_personal_site_workspace()
+        if self.personal_site is not None:
+            self.personal_site.wake()
+
+    def _refresh_after_delivery(self):
+        if self.panel.tabs.currentIndex() == 0:
+            # Refresh the visible project view and today count now; reload ZIPs when opened.
+            self.panel._zip_scope = None
+            self.refresh(project_only=True)
+            self.panel.refresh_today_count()
+        else:
+            self.refresh()
 
     def _complete_project_delivery(self, worker):
-        self.refresh()
+        self._refresh_after_delivery()
         if worker.cancelled:
             self.notify('已取消确认交付。')
             return
@@ -510,8 +593,7 @@ class FloatingController(QObject):
             self.notify('确认交付失败：' + worker.error, kind='delivery-error')
             return
         result = worker.result
-        if self.personal_site is not None:
-            self.personal_site.wake()
+        self._wake_confirmed_site_delivery()
         if 'archive' not in result:
             self.notify('已确认交付。')
             self._start_delivery_linkage(worker)
@@ -536,7 +618,7 @@ class FloatingController(QObject):
         self._start_delivery_linkage(worker)
 
     def _complete_bulk_delivery(self, worker):
-        self.refresh()
+        self._refresh_after_delivery()
         if worker.cancelled:
             self.notify(BULK_DELIVERY_CANCELLED)
         elif worker.error:
@@ -544,8 +626,7 @@ class FloatingController(QObject):
         else:
             ids = worker.result['project_ids']
             self.notify(f'已归档并确认交付 {len(ids)} 个项目。', kind='page-success')
-            if self.personal_site is not None:
-                self.personal_site.wake()
+            self._wake_confirmed_site_delivery()
             self._start_delivery_linkage(worker)
 
     def set_project_deleted(self, project_id, deleted):
@@ -1129,7 +1210,7 @@ class FloatingController(QObject):
             message = '已移入历史文稿，以后交付仅包含当前文件。可在文件操作中查看历史文稿。'
         elif isinstance(worker.result, dict) and worker.result.get('operation') in ('rename', 'merge'):
             message = worker.result.get('message') or '项目变更已完成。'
-            if len(self.panel.project_list.selectedItems()) <= 1:
+            if len(self.panel.selected_project_ids()) <= 1:
                 changed_project_id = worker.result.get('project_id')
                 keep_project_detail = self.panel._project_detail_open
         elif isinstance(worker.result, dict) and 'deleted_project_ids' in worker.result:
@@ -1187,9 +1268,7 @@ class FloatingController(QObject):
         else:
             self.refresh()
         if changed_project_id and self.panel.tabs.currentIndex() == 0:
-            focused = self.panel.focus_visible_project(changed_project_id)
-            if focused and keep_project_detail:
-                self.panel.show_project_detail()
+            self.panel.focus_visible_project(changed_project_id, open_detail=keep_project_detail)
         if not self.queue and self.errors:
             if len(self.errors) == 1:
                 message = f'处理失败：{worker.error or self.errors[0]}'
@@ -1333,10 +1412,11 @@ class FloatingController(QObject):
         cancel_queued_action_only = (self.worker is not None and self.silent_current
                                      and self.worker.operation == self.service.scan_archives
                                      and not (self.quitting or shutting_down) and len(pending) == 1
-                                     and pending[0][4] in (self._pending_export_finished,
+                                     and (pending[0][1] in self._delivery_jobs
+                                          or pending[0][4] in (self._pending_export_finished,
                                                           self._project_table_export_finished,
                                                           self._complete_personal_project_sync,
-                                                          self._complete_bulk_delivery))
+                                                          self._complete_bulk_delivery)))
         if self.worker and not cancel_queued_action_only:
             self.worker.cancel_event.set()
         self.queue.clear()

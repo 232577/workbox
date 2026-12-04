@@ -132,3 +132,56 @@ def test_cancelling_queued_delivery_keeps_the_background_scan_running(prepared_c
         assert all(not controller.service.db.delivery_events_for_project(pid) for pid in project_ids)
     finally:
         release_scan.set()
+
+
+def test_delivery_can_queue_other_projects_and_continues_after_failure(prepared_controller, monkeypatch):
+    controller, (first, second, third), _ = prepared_controller
+    service = controller.service
+    original = service.confirm_delivery
+    entered, release = Event(), Event()
+    calls = []
+    other_view_refreshes = []
+    refresh_other_views = controller.panel._refresh_other_views
+    def record_other_views():
+        other_view_refreshes.append(True)
+        return refresh_other_views()
+
+    def confirm(project_id, zip_id, **kwargs):
+        calls.append(project_id)
+        if project_id == first:
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('fixture did not release the first delivery')
+            raise OSError('测试：工作文件暂不可读')
+        return original(project_id, zip_id, **kwargs)
+
+    monkeypatch.setattr(service, 'confirm_delivery', confirm)
+    controller.panel.show_project_board()
+    monkeypatch.setattr(controller.panel, '_refresh_other_views', record_other_views)
+    actions = controller.panel.project_board.lanes['待交付'].actions
+    try:
+        actions[first].click()
+        assert entered.wait(3)
+        assert not actions[first].isEnabled() and actions[first].text() == '排队中'
+        assert actions[second].isEnabled()
+        actions[first].click()
+        actions[second].click()
+        assert len(controller.queue) == 1
+        assert controller.panel.open_board_project(third)
+        actions[third].click()
+        assert len(controller.queue) == 2
+    finally:
+        release.set()
+    deadline = time.monotonic() + 30
+    while controller.busy and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert not controller.busy
+    assert calls == [first, second, third]
+    assert not service.db.delivery_events_for_project(first)
+    assert len(service.db.delivery_events_for_project(second)) == 1
+    assert len(service.db.delivery_events_for_project(third)) == 1
+    assert '工作文件暂不可读' in controller.panel.delivery_queue_status.toolTip()
+    assert not other_view_refreshes
+    controller.panel.tabs.setCurrentIndex(1)
+    assert other_view_refreshes == [True]

@@ -5,14 +5,14 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QSize, QDate, QLocale, QPoint, QRect, QSignalBlocker, QTimer
+from PySide6.QtCore import QEvent, Qt, Signal, QSize, QDate, QLocale, QPoint, QRect, QSignalBlocker, QTimer
 from PySide6.QtGui import QContextMenuEvent, QActionGroup, QFontMetrics, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QListView, QListWidget, QListWidgetItem,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit as QtLineEdit, QListView, QListWidget, QListWidgetItem,
     QMenu, QMessageBox, QPlainTextEdit, QProxyStyle, QScrollArea, QScrollBar,
     QSizePolicy, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleFactory,
-    QStyleOptionViewItem, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QStyleOptionViewItem, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import FluentIcon, setCustomStyleSheet
@@ -32,7 +32,6 @@ from workbox.desktop.fluent_views import (WorkbenchListWidget, WorkbenchTableWid
                           PROJECT_DETAIL_ROLE, PROJECT_BATCH_MARKERS_ROLE)
 from workbox.projects.database import STATUSES
 from workbox.desktop.project_date_filter import ProjectDateFilter
-from workbox.desktop.project_delivery_choice import resolve_board_delivery
 from workbox.desktop.toolbox_board import ProjectBoard
 from workbox.desktop.floating import DropSurface
 from workbox.projects.parser import ParsedProject
@@ -334,6 +333,7 @@ class CompactPanel(DropSurface, QWidget):
     state_requested = Signal(int, str)
     urgent_requested = Signal(int, bool)
     delivery_requested = Signal(int, object)
+    board_delivery_requested = Signal(int)
     delivery_linkage_save_requested = Signal(str, str)
     delivery_linkage_retry_requested = Signal(int, str)
     board_file_drag_requested = Signal(int, object)
@@ -370,6 +370,9 @@ class CompactPanel(DropSurface, QWidget):
         self.service = service
         self.window_shortcut = None
         self.busy = False
+        self._delivery_queue_open = False
+        self._delivery_pending = frozenset()
+        self._delivery_failures = ()
         self.refreshing = False
         self._project_read_error = ''
         self._storage_notice = ''
@@ -379,8 +382,10 @@ class CompactPanel(DropSurface, QWidget):
         self.team_page = None
         self.team_page_container = None
         self.team_controller = None
+        self._personal_site_workspace_active = False
         self.delivery_linkage_page = None
         self._project_rows = {}
+        self._project_board_mode = False
         self.project_scope = None
         self._refresh_after_drag = False
         self.today_dialog = None
@@ -530,11 +535,15 @@ class CompactPanel(DropSurface, QWidget):
         self._notice_timer.setInterval(6500)
         self._notice_timer.timeout.connect(lambda: self.show_notice(''))
         layout.addWidget(self.notice)
+        self.delivery_queue_status = button('')
+        self.delivery_queue_status.hide()
+        self.delivery_queue_status.clicked.connect(self._show_delivery_queue_details)
+        layout.addWidget(self.delivery_queue_status)
         self.tabs = QTabWidget()
         self.tabs.setObjectName('workbenchPages')
         self.tabs.tabBar().hide()
         self.tabs.setFocusPolicy(Qt.NoFocus)
-        self.nav_projects.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
+        self.nav_projects.clicked.connect(self.show_projects_page)
         self.nav_zip.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
         self.nav_review.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
         for control in (self.nav_projects, self.nav_zip, self.nav_review):
@@ -590,7 +599,7 @@ class CompactPanel(DropSurface, QWidget):
         self.clear_project_filters.hide()
         top.insertWidget(3, self.clear_project_filters)
         self.added_date_filter = ProjectDateFilter(self)
-        date_row = self.project_date_row = QHBoxLayout()
+        date_row = QHBoxLayout()
         date_row.setSpacing(8)
         self.project_count_context = label('首次记录\n日常项目', 'subtle')
         date_row.addWidget(self.project_count_context)
@@ -710,7 +719,7 @@ class CompactPanel(DropSurface, QWidget):
         project_layout.addWidget(self.project_queue_header)
         self.project_queue_tools = QWidget()
         self.project_queue_tools.setObjectName('projectQueueTools')
-        queue_tools = self.project_queue_tools_layout = QVBoxLayout(self.project_queue_tools)
+        queue_tools = QVBoxLayout(self.project_queue_tools)
         queue_tools.setContentsMargins(0, 0, 0, 0)
         queue_tools.setSpacing(8)
         queue_tools.addWidget(self.project_scope_tools)
@@ -827,27 +836,23 @@ class CompactPanel(DropSurface, QWidget):
         self.project_view_tools = QHBoxLayout(self.project_view_header)
         self.project_view_tools.setContentsMargins(0, 0, 0, 0)
         self.project_view_tools.setSpacing(6)
-        self.project_view_group = QButtonGroup(self)
-        self.project_board_button = button('看板', 'filter')
-        self.projects_list_button = button('全部项目', 'filter')
-        for control in (self.project_board_button, self.projects_list_button):
-            control.setCheckable(True)
-            self.project_view_group.addButton(control)
-            self.project_view_tools.addWidget(control)
-        self.project_view_tools.addStretch()
-        self.project_board_button.clicked.connect(self.show_project_board)
-        self.projects_list_button.clicked.connect(self.show_projects_list)
+        self.project_view_header.hide()
         pl.addWidget(self.project_view_header)
         self.project_board = ProjectBoard()
         self.project_board.project_requested.connect(self.open_board_project)
+        self.project_board.project_title_clicked.connect(self.switch_board_project)
         self.project_board.delivery_requested.connect(self.deliver_from_board)
         self.project_board.file_drag_requested.connect(self._drag_from_board)
+        self.project_board.context_requested.connect(self.show_project_context_menu)
+        self.project_board.selection_changed.connect(self.update_actions)
+        self.project_board.copy_requested.connect(self.copy_board_project_names)
         self.project_view_stack = QStackedWidget()
         self.project_view_stack.setFrameShape(QFrame.NoFrame)
         self.project_view_stack.setContentsMargins(0, 0, 0, 0)
         self.project_view_stack.layout().setContentsMargins(0, 0, 0, 0)
         self.project_view_stack.addWidget(self.project_board)
         self.project_view_stack.addWidget(self.project_splitter)
+        self.project_view_stack.setCurrentWidget(self.project_splitter)
         self.project_splitter.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         pl.addWidget(self.project_view_stack, 1)
         self.bulk_bar = ProjectPopup(self, self.bulk_tools_button, '批量操作', max_width=360, align_right=True)
@@ -1001,10 +1006,11 @@ class CompactPanel(DropSurface, QWidget):
         self.archive_filter.currentIndexChanged.connect(self._refresh_project_filters)
         self.due_filter.currentIndexChanged.connect(self._refresh_project_filters)
         self.urgent_filter.toggled.connect(self._refresh_project_filters)
-        self.select_all_button.clicked.connect(self.project_list.selectAll)
-        self.bulk_select_all_button.clicked.connect(self.project_list.selectAll)
-        self.clear_selection_button.clicked.connect(self.project_list.clearSelection)
+        self.select_all_button.clicked.connect(self.select_all_projects)
+        self.bulk_select_all_button.clicked.connect(self.select_all_projects)
+        self.clear_selection_button.clicked.connect(self.clear_project_selection)
         self.bulk_apply.clicked.connect(self.apply_bulk)
+        self.bulk_action.currentIndexChanged.connect(self.update_actions)
         self.link_button.clicked.connect(self.link_package)
         self.receipt_list.itemSelectionChanged.connect(self.update_actions)
         self.review_button.clicked.connect(self.review_text)
@@ -1016,7 +1022,8 @@ class CompactPanel(DropSurface, QWidget):
             view.verticalScrollBar().sliderReleased.connect(self._finish_scroll)
         for lane in self.project_board.lanes.values():
             lane.scroll.verticalScrollBar().sliderReleased.connect(self._finish_scroll)
-        self._show_project_view(project_board_default)
+        if project_board_default:
+            self._enable_project_board()
         self.refresh()
         self.task_groups_page = None
         self.build_advanced_menu(theme_menu)
@@ -1034,6 +1041,7 @@ class CompactPanel(DropSurface, QWidget):
         # 普通禁用项保留 Windows 原生菜单里的分组标题；section 文字可能被样式隐藏。
         self.advanced_menu.addAction('工作与规则').setEnabled(False)
         add('settings', '工作设置…', lambda: self.edit_directories() if not self.business_page_busy() else None)
+        add('original_login', '这是家自动登录…', self.show_original_login_settings)
         add('delivery_linkage', '交付联动', self.show_delivery_linkage_settings)
         add('classification', '归档分类', lambda: self.classification_requested.emit() if not self.business_page_busy() else None)
         self.advanced_menu.addSeparator()
@@ -1075,7 +1083,7 @@ class CompactPanel(DropSurface, QWidget):
         self.scan_action.setEnabled(not busy)
         self.pending_export_button.setEnabled(not busy)
         self.sync_project_export_actions()
-        for key in ('settings', 'delivery_linkage', 'classification'):
+        for key in ('settings', 'original_login', 'delivery_linkage', 'classification'):
             if key in actions:
                 available = True
                 if key == 'classification':
@@ -1097,18 +1105,88 @@ class CompactPanel(DropSurface, QWidget):
             self.scan_requested.emit()
 
     def restore_team_start_page(self):
-        address = self.service.db.path.parent / '团队交件' / 'workbox-url.txt'
+        from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
+        from workbox.team_delivery.original_login_store import OriginalLoginStoreError
+
+        directory = self.service.db.path.parent / '团队交件'
+        credential = None
         try:
-            configured = address.is_file()
+            credential = self._original_login_store().read()
+        except OriginalLoginStoreError as error:
+            self.show_notice(str(error))
+        try:
+            saved_original = (directory / ORIGINAL_PROFILE_NAME).is_dir()
+            configured = (directory / 'workbox-url.txt').is_file()
         except OSError:
             return
-        if configured:
+        if credential is not None:
+            if self._prepare_team_delivery():
+                controller = self.team_controller
+                QTimer.singleShot(0, controller, lambda: controller.start_saved_original_login(credential))
+        elif saved_original:
+            if self._prepare_team_delivery():
+                controller = self.team_controller
+                QTimer.singleShot(0, controller, controller.resume_original_session)
+        elif configured:
             self.open_team_delivery()
 
-    def open_team_delivery(self, filename=None):
+    def _original_login_store(self):
+        from workbox.team_delivery.application import LIVE_SITE_URL
+        from workbox.team_delivery.original_login_store import OriginalLoginStore
+
+        return OriginalLoginStore(self.service.db.path.parent, LIVE_SITE_URL)
+
+    def show_original_login_settings(self):
+        from workbox.team_delivery.original_login_settings import OriginalLoginSettings
+        from workbox.team_delivery.original_login_store import OriginalLoginStoreError
+
+        if self.business_page_busy() or (self.team_controller is not None
+                                         and not self.team_controller.can_start_saved_original_login()):
+            self.show_notice('当前操作尚未结束，请稍后设置这是家登录。')
+            return
+        try:
+            store = self._original_login_store()
+            try:
+                current = store.read()
+            except OriginalLoginStoreError:
+                current = None
+                self.show_notice('无法读取已保存的登录信息，可以重新填写。')
+            username = current.username if current else None
+            del current
+            with transient_dialog(OriginalLoginSettings(username, self)) as dialog:
+                if dialog.exec() != QDialog.Accepted:
+                    return
+                credential = dialog.credential
+            if self.business_page_busy() or (self.team_controller is not None
+                                             and not self.team_controller.can_start_saved_original_login()):
+                self.show_notice('当前操作尚未结束，请稍后设置这是家登录。')
+                return
+            if credential is None:
+                store.remove()
+                if self.team_controller is not None:
+                    self.team_controller.forget_saved_original_login()
+                self.show_notice('已移除保存的账号和密码。')
+                return
+            if not self._prepare_team_delivery() or not self.team_controller.can_start_saved_original_login():
+                return
+            store.save(credential)
+            if self.team_controller.start_saved_original_login(credential):
+                self.show_notice('已保存登录信息，正在核对这是家。')
+        except OriginalLoginStoreError as error:
+            self.show_notice(str(error))
+
+    def _show_saved_original_login_result(self, result, username):
+        messages = {
+            'ready': f'已用账号 {username} 登录这是家。',
+            'unavailable': '暂时无法连接这是家，请稍后重试。',
+            'manual-required': '这是家自动登录未完成。请核对账号和密码，或从「团队交件」点「打开这是家/登录」继续。',
+        }
+        self.show_notice(messages.get(result, messages['manual-required']))
+
+    def _prepare_team_delivery(self):
         if self.team_page is None:
             from workbox.team_delivery.application import IntakeController, LIVE_SITE_URL
-            from workbox.team_delivery.configuration import load_shared_root, staging_journal
+            from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME, load_shared_root, staging_journal
             from workbox.team_delivery.desktop import DesktopWindow
             directory = self.service.db.path.parent / '团队交件'
             try:
@@ -1121,19 +1199,31 @@ class CompactPanel(DropSurface, QWidget):
                 journal = staging_journal(directory, material_root)
                 page = DesktopWindow()
                 controller = IntakeController(page, LIVE_SITE_URL, material_root, journal, settings=settings,
-                                              personal_sync_enabled=True)
+                                              personal_sync_enabled=True,
+                                              original_site_profile=directory / ORIGINAL_PROFILE_NAME)
             except (ValueError, OSError) as error:
                 self.show_notice(f'团队交件未打开，请检查工作箱数据目录。{error}')
-                return
+                return False
             container = QScrollArea()
             container.setFrameShape(QFrame.NoFrame)
             container.setWidgetResizable(True)
             container.setWidget(page)
             self.team_page_container, self.team_page, self.team_controller = container, page, controller
             self.tabs.addTab(container, '团队交件')
-            self.team_workspace_opened.emit(controller)
             controller.personal_sync_requested.connect(self.personal_project_sync_requested)
+            controller.saved_original_login_result.connect(self._show_saved_original_login_result)
             controller.start()
+        return True
+
+    def activate_personal_site_workspace(self):
+        if self.team_controller is not None and not self._personal_site_workspace_active:
+            self._personal_site_workspace_active = True
+            self.team_workspace_opened.emit(self.team_controller)
+
+    def open_team_delivery(self, filename=None):
+        if not self._prepare_team_delivery():
+            return
+        self.activate_personal_site_workspace()
         self.tabs.setCurrentWidget(self.team_page_container)
         if filename:
             self.team_page.offer_personal_document(filename)
@@ -1277,16 +1367,38 @@ class CompactPanel(DropSurface, QWidget):
         self._refresh_project_filters()
         self.search.setFocus()
 
+    def selected_project_ids(self):
+        if self._project_board_mode:
+            return self.project_board.selected_ids
+        return tuple(item.data(Qt.UserRole) for item in self.project_list.selectedItems() if not item.isHidden())
+
+    def select_all_projects(self):
+        if self._project_board_mode:
+            self.project_board.select_all()
+        else:
+            self.project_list.selectAll()
+
+    def clear_project_selection(self):
+        if self._project_board_mode:
+            self.project_board.clear_selection()
+        else:
+            self.project_list.clearSelection()
+
+    def copy_board_project_names(self):
+        names = [self._project_rows[pid]['name'] for pid in self.project_board.selected_ids]
+        if names:
+            QApplication.clipboard().setText('\n'.join(names))
+
     def project_export_ids(self, *, checked=False):
-        if self.project_view_stack.currentWidget() is self.project_board:
-            return () if checked else tuple(self._project_rows)
+        if checked:
+            return self.selected_project_ids()
+        if self._project_board_mode:
+            return tuple(self._project_rows)
         return tuple(item.data(Qt.UserRole) for index in range(self.project_list.count())
-                     if (item := self.project_list.item(index)) is not None
-                     and (not checked or item.isSelected()))
+                     if (item := self.project_list.item(index)) is not None)
 
     def sync_project_export_actions(self):
-        showing_board = self.project_view_stack.currentWidget() is self.project_board
-        count = len(self._project_rows) if showing_board else self.project_list.count()
+        count = len(self._project_rows) if self._project_board_mode else self.project_list.count()
         checked = len(self.project_export_ids(checked=True))
         available = (not self.business_page_busy() and not self._project_read_error
                      and not self._refresh_after_drag)
@@ -1295,9 +1407,8 @@ class CompactPanel(DropSurface, QWidget):
         self.project_export_filtered_action.setEnabled(available and count > 0)
         self.project_export_checked_action.setText(f'导出所选项目（{checked}项）')
         self.project_export_checked_action.setEnabled(available and checked > 0)
-        self.project_export_checked_action.setVisible(not showing_board)
         self.project_export_checked_action.setToolTip('导出当前选中项目。Ctrl 点选增减，Shift 连选。')
-        self.pending_export_action.setVisible(not showing_board and self.status_buttons['待开发'].isChecked())
+        self.pending_export_action.setVisible(self._project_board_mode or self.status_buttons['待开发'].isChecked())
         self.pending_export_action.setEnabled(not self.business_page_busy())
 
     def request_project_table_export(self, mode):
@@ -1308,9 +1419,8 @@ class CompactPanel(DropSurface, QWidget):
         if not project_ids:
             return
         title = '所选项目' if mode == 'checked' else '当前筛选结果'
-        showing_board = self.project_view_stack.currentWidget() is self.project_board
         state = None
-        if not showing_board:
+        if not self._project_board_mode:
             state = next((state for state, control in self.status_buttons.items() if control.isChecked()), None)
         date_caption = self.added_date_filter.caption()
         details = [f'{title}（{len(project_ids)}项）', f'状态：{state or "全部"}',
@@ -1321,7 +1431,7 @@ class CompactPanel(DropSurface, QWidget):
         if self.due_filter.currentData() is not None:
             details.append('截止日期：' + self.due_filter.currentText())
         if self.urgent_filter.isChecked():
-            details.append('只看加急（按看板标记筛选，表内「加急」为本机设置）' if showing_board else '只看加急')
+            details.append('只看加急（按看板标记筛选，表内「加急」为本机设置）' if self._project_board_mode else '只看加急')
         self.project_table_export_requested.emit(project_ids, '；'.join(details))
 
     def _sync_filter_chips(self, scope):
@@ -1355,7 +1465,10 @@ class CompactPanel(DropSurface, QWidget):
         self.refresh(preserve_project_position=preserve_project_position, _project_only=True)
 
     def refresh(self, *_, preserve_project_position=False, _project_only=False):
-        showing_board = self.project_view_stack.currentWidget() is self.project_board
+        board_mode = self._project_board_mode
+        detail_open = self._project_detail_open
+        detail_id = self.document_pane.project_id if detail_open else None
+        restore_card_focus = board_mode and detail_open and self.project_board.project_has_focus(detail_id)
         views = (self.project_list, self.zip_list, self.receipt_list,
                  *(lane.scroll for lane in self.project_board.lanes.values()))
         if getattr(self, '_board_dragging', False) or any(view.verticalScrollBar().isSliderDown() for view in views):
@@ -1371,13 +1484,13 @@ class CompactPanel(DropSurface, QWidget):
                 if not _project_only:
                     self.refresh_type_controls()
                 batch = self.batch_filter.currentData()
-                status = None if showing_board else next((s for s, b in self.status_buttons.items() if b.isChecked()), None)
+                status = None if board_mode else next((s for s, b in self.status_buttons.items() if b.isChecked()), None)
                 scope = (self.search.text(), status, batch, self.archive_filter.currentData(), self.due_filter.currentData(), self.urgent_filter.isChecked(), self.type_filter.currentData(), self.added_date_filter.selection())
                 deleted_view = scope[3] == 'deleted'
                 snapshot = self.service.project_workbench_snapshot(
                     scope[0], scope[1], scope[2], scope[5],
                     archived=None if deleted_view else scope[3], due_filter=scope[4],
-                    deleted=deleted_view, type_id=scope[6], use_board_urgency=showing_board,
+                    deleted=deleted_view, type_id=scope[6], use_board_urgency=board_mode,
                     **self.added_date_filter.filter_kwargs())
                 active_batch = next((item for item in snapshot['batch_options'] if item['key'] == batch), None)
                 if batch is not None and active_batch is None:
@@ -1386,7 +1499,7 @@ class CompactPanel(DropSurface, QWidget):
                     snapshot = self.service.project_workbench_snapshot(
                         scope[0], scope[1], None, scope[5],
                         archived=None if deleted_view else scope[3], due_filter=scope[4],
-                        deleted=deleted_view, type_id=scope[6], use_board_urgency=showing_board,
+                        deleted=deleted_view, type_id=scope[6], use_board_urgency=board_mode,
                         **self.added_date_filter.filter_kwargs())
             except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
                 self._project_read_error = ('项目清单读取失败，保留上次结果；请调整搜索或筛选重试。\n'
@@ -1429,8 +1542,13 @@ class CompactPanel(DropSurface, QWidget):
             self.project_filter_button.setAccessibleDescription(filter_description)
             self.clear_project_filters.setVisible(active_filters > 0)
             self._sync_filter_chips(scope)
-            if showing_board:
-                self.project_board.update_projects(rows)
+            if board_mode:
+                self.project_board.update_projects(
+                    rows, single_selection=deleted_view, original_batch_progress=snapshot.get('original_batch_progress'),
+                    batch_key=batch)
+                if detail_open:
+                    detail_row = self._project_rows.get(detail_id)
+                    populate(self.project_list, [detail_row] if detail_row else [], self.project_caption)
             else:
                 populate(self.project_list, rows, self.project_caption,
                          clear_selection=scope != self.project_scope and not preserve_project_position)
@@ -1461,10 +1579,13 @@ class CompactPanel(DropSurface, QWidget):
                     self.show_notice('ZIP 或待核对信息读取失败：' + str(error))
         finally:
             self.refreshing = False
-        if showing_board:
-            self.sync_project_export_actions()
+        if board_mode and not detail_open:
+            self.update_actions()
         else:
             self.select_project()
+            if restore_card_focus and not self.project_board.project_has_focus(detail_id):
+                if not self.project_board.focus_project(detail_id, select=False):
+                    self.search.setFocus(Qt.OtherFocusReason)
 
     def _refresh_other_views(self):
         self._zip_scope = None
@@ -1639,22 +1760,25 @@ class CompactPanel(DropSurface, QWidget):
         self.added_date_filter.clear()
         del blockers
         self.status_segments.setCurrentItem('all')
-        self.project_list.clearSelection()
-        self.tabs.setCurrentIndex(0)
-        self._show_project_view(False)
+        self.clear_project_selection()
+        self.show_projects_page()
         self.refresh()
-        if not self.focus_visible_project(ids[0], scroll_hint=QAbstractItemView.PositionAtCenter):
-            self.show_notice('项目列表正在更新，请再次点击查看。')
+        if not self.focus_visible_project(ids[0], scroll_hint=QAbstractItemView.PositionAtCenter,
+                                          open_detail=not self._project_board_mode):
+            self.show_notice('项目正在更新，请再次点击查看。')
             return False
-        self.show_project_detail()
         self.show_notice(f'已定位本次收录的 {len(ids)} 个项目，当前选中：' + all_projects[ids[0]]['name'],
                          kind='page-success')
         return True
 
-    def focus_visible_project(self, project_id, *, scroll_hint=QAbstractItemView.EnsureVisible):
+    def focus_visible_project(self, project_id, *, scroll_hint=QAbstractItemView.EnsureVisible, open_detail=False):
         """在当前筛选结果中定位项目，沿用所在页面与批次。"""
         if self._refresh_after_drag or self._project_read_error:
             return False
+        if self._project_board_mode:
+            if open_detail and not self.open_board_project(project_id):
+                return False
+            return self.project_board.focus_project(project_id)
         item = next((row for i in range(self.project_list.count())
                      if (row := self.project_list.item(i)).data(Qt.UserRole) == project_id and not row.isHidden()), None)
         if item is None:
@@ -1663,6 +1787,8 @@ class CompactPanel(DropSurface, QWidget):
         self.project_list.scrollToItem(item, scroll_hint)
         self.project_list.setFocus(Qt.OtherFocusReason)
         self.select_project()
+        if open_detail:
+            self.show_project_detail()
         return True
 
     def select_project(self, *_):
@@ -1742,8 +1868,10 @@ class CompactPanel(DropSurface, QWidget):
 
     def update_actions(self, *_):
         project = self.current_project
+        can_deliver = bool(project) and self._can_queue_delivery((project['id'],)) \
+            and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason', 'merged_into_id'))
         self.project_actions_button.setVisible(project is not None)
-        self.project_actions_button.setEnabled(project is not None and not self.busy)
+        self.project_actions_button.setEnabled(bool(project) and (not self.busy or can_deliver))
         editable = bool(project) and not self.busy and not project.get('archived_at') \
             and not project.get('deleted_at') and not project.get('block_reason') \
             and project.get('merged_into_id') is None
@@ -1753,7 +1881,7 @@ class CompactPanel(DropSurface, QWidget):
             and bool(project.get('workspace') or editable))
         self.confirm_delivery_button.setVisible(bool(project) and project['status'] == '待交付'
             and not project.get('archived_at') and not project.get('deleted_at'))
-        self.confirm_delivery_button.setEnabled(editable)
+        self.confirm_delivery_button.setEnabled(can_deliver)
         self.material_check_button.setEnabled(bool(project) and not self.busy
             and not project.get('deleted_at') and not project.get('block_reason')
             and project.get('merged_into_id') is None)
@@ -1761,32 +1889,37 @@ class CompactPanel(DropSurface, QWidget):
         for control in (self.review_button, self.dismiss_button):
             control.setVisible(has_receipt)
             control.setEnabled(has_receipt and not self.busy)
-        items = self.project_list.selectedItems()
-        count = len(items)
+        selected_ids = self.selected_project_ids()
+        count = len(selected_ids)
+        total = self.project_board.visible_project_count if self._project_board_mode else self.project_list.count()
         self.selection_count.setText(f'已选 {count} 项')
-        self.selection_count.setToolTip(f'已选 {count} 项 / 当前 {self.project_list.count()} 项')
+        self.selection_count.setToolTip(f'已选 {count} 项 / 当前 {total} 项')
         self.bulk_tools_button.setToolTip(self.selection_count.toolTip())
         self.bulk_tools_button.setAccessibleDescription(self.selection_count.toolTip())
         deleted_view = self.archive_filter.currentData() == 'deleted'
         bulk_allowed = not self.busy and not deleted_view
+        bulk_delivery_allowed = not deleted_view and self._can_queue_delivery(selected_ids)
+        bulk_menu_allowed = bulk_allowed or bulk_delivery_allowed
         has_bulk_selection = count > 1 and not deleted_view
         self.project_selection_tools.setCurrentWidget(
             self.bulk_tools_button if has_bulk_selection else self.select_all_button)
-        self.bulk_tools_button.setEnabled(bulk_allowed)
-        self.bulk_select_all_button.setEnabled(bulk_allowed and count < self.project_list.count())
-        if not has_bulk_selection or not bulk_allowed:
+        self.bulk_tools_button.setEnabled(bulk_menu_allowed)
+        self.bulk_select_all_button.setEnabled(bulk_menu_allowed and count < total)
+        if not has_bulk_selection or not bulk_menu_allowed:
             self.bulk_bar.hide()
-        self.select_all_button.setEnabled(bulk_allowed and self.project_list.count() > 0)
-        self.bulk_apply.setEnabled(bool(count) and count <= 500 and bulk_allowed)
-        self.bulk_action.setEnabled(bulk_allowed)
+        self.select_all_button.setEnabled((not self.busy or self._delivery_queue_open) and not deleted_view and total > 0)
+        chosen_delivery = self.bulk_action.currentData() == 'deliver'
+        self.bulk_apply.setEnabled(bool(count) and count <= 500 and
+                                   (bulk_delivery_allowed if chosen_delivery else bulk_allowed))
+        self.bulk_action.setEnabled(bulk_menu_allowed)
         type_editable = bulk_allowed and 1 <= count <= 500 and hasattr(self.service, 'set_project_types')
         if type_editable:
             # 按钮状态复用列表快照；执行修改时仍逐项核对当前项目并由服务层校验。
-            if count == 1:
+            if count == 1 and not self._project_board_mode:
                 projects = [project] if (project is not None
-                    and project['id'] == items[0].data(Qt.UserRole)) else [None]
+                    and project['id'] == selected_ids[0]) else [None]
             else:
-                projects = (self._project_rows.get(item.data(Qt.UserRole)) for item in items)
+                projects = (self._project_rows.get(pid) for pid in selected_ids)
             type_editable = all(p is not None and not p.get('archived_at') and not p.get('deleted_at')
                                 for p in projects)
         self.change_type_button.setEnabled(type_editable)
@@ -1804,12 +1937,42 @@ class CompactPanel(DropSurface, QWidget):
 
     def set_busy(self, busy):
         self.busy = busy
-        self.project_board.set_busy(busy)
+        self.project_board.set_busy(busy and not self._delivery_queue_open, self._delivery_pending)
         self.cancel_button.setVisible(busy)
         self.update_actions()
 
-    def _action_project(self, project_id, *, editable=False):
-        if self.busy:
+    def set_delivery_queue_state(self, is_open, pending, failures):
+        if (is_open, pending, failures) == (self._delivery_queue_open, self._delivery_pending, self._delivery_failures):
+            return
+        self._delivery_queue_open, self._delivery_pending, self._delivery_failures = is_open, pending, failures
+        self.project_board.set_busy(self.busy and not is_open, pending)
+        parts = []
+        if pending:
+            parts.append(f'{len(pending)} 项交付处理中或排队')
+        if failures:
+            parts.append(f'{len(failures)} 项交付失败 · 查看详情')
+        caption = '；'.join(parts)
+        self.delivery_queue_status.setText(caption)
+        self.delivery_queue_status.setToolTip('\n'.join(failures) or caption)
+        self.delivery_queue_status.setEnabled(bool(failures))
+        self.delivery_queue_status.setVisible(bool(parts))
+        self.update_actions()
+
+    def _show_delivery_queue_details(self):
+        if self._delivery_failures:
+            with transient_dialog(QMessageBox(self)) as dialog:
+                dialog.setWindowTitle('交付失败详情')
+                dialog.setTextFormat(Qt.PlainText)
+                dialog.setText('下列项目未确认交付。请解决原因后重新点击交付。')
+                dialog.setDetailedText('\n\n'.join(self._delivery_failures))
+                dialog.exec()
+
+    def _can_queue_delivery(self, ids):
+        return (bool(ids) and (not self.busy or self._delivery_queue_open)
+                and not self._delivery_pending.intersection(ids))
+
+    def _action_project(self, project_id, *, editable=False, queue_delivery=False):
+        if (queue_delivery and not self._can_queue_delivery((project_id,))) or (self.busy and not queue_delivery):
             return None
         try:
             project = self.service.get_project(project_id)
@@ -1841,7 +2004,7 @@ class CompactPanel(DropSurface, QWidget):
             item.triggered.connect(callback)
             return item
 
-        batch_ids = tuple(item.data(Qt.UserRole) for item in self.project_list.selectedItems() if not item.isHidden())
+        batch_ids = self.selected_project_ids()
         if len(batch_ids) < 2 or project_id not in batch_ids or project.get('deleted_at'):
             batch_ids = ()
         if batch_ids:
@@ -1863,7 +2026,10 @@ class CompactPanel(DropSurface, QWidget):
             batch_delivery = add(
                 menu, f'批量确认交付（{len(batch_ids)} 项）…',
                 lambda: self.request_bulk_delivery(list(batch_ids)),
-                batch_editable and all(self._project_rows[pid]['status'] == '待交付' for pid in batch_ids))
+                self._can_queue_delivery(batch_ids) and all(
+                    (row := self._project_rows.get(pid)) is not None and row['status'] == '待交付'
+                    and not any(row.get(key) for key in ('deleted_at', 'archived_at', 'merged_into_id', 'block_reason'))
+                    for pid in batch_ids))
             batch_delivery.setToolTip('归档所选项目的工作文件。所选项目须为待交付。')
             add(menu, '标记加急', lambda: self.request_bulk(list(batch_ids), {'urgent': True}), batch_editable)
             add(menu, '取消加急', lambda: self.request_bulk(list(batch_ids), {'urgent': False}), batch_editable)
@@ -1922,7 +2088,8 @@ class CompactPanel(DropSurface, QWidget):
         menu.addSeparator()
         delivery_label = '仅确认当前项目交付…' if batch_ids else '确认交付…'
         delivery = add(menu, delivery_label, lambda: self.confirm_delivery(project_id),
-                       editable and project['status'] == '待交付')
+                       self._can_queue_delivery((project_id,)) and project['status'] == '待交付'
+                       and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason')))
         delivery.setToolTip('选择归档项目工作文件，或明确指定一个 ZIP 版本；首次交付计入当天统计，补交只保留记录。')
         original_task_id = project.get('original_task_id')
         if not batch_ids and editable and project['status'] == '已交付' and original_task_id:
@@ -2105,11 +2272,13 @@ class CompactPanel(DropSurface, QWidget):
             self.restore_deleted_requested.emit(project_id)
 
     def apply_bulk(self):
-        ids = [item.data(Qt.UserRole) for item in self.project_list.selectedItems() if not item.isHidden()]
-        if not ids or self.busy or self.archive_filter.currentData() == 'deleted':
+        ids = list(self.selected_project_ids())
+        if not ids or self.archive_filter.currentData() == 'deleted':
+            return
+        action = self.bulk_action.currentData()
+        if self.busy and action != 'deliver':
             return
         self.bulk_bar.hide()
-        action = self.bulk_action.currentData()
         if action == 'deliver':
             self.request_bulk_delivery(ids)
             return
@@ -2126,7 +2295,7 @@ class CompactPanel(DropSurface, QWidget):
         self.request_bulk(ids, options)
 
     def request_bulk_delivery(self, ids):
-        if self.busy or not 1 <= len(ids) <= 500:
+        if not self._can_queue_delivery(ids) or not 1 <= len(ids) <= 500:
             return
         try:
             pending = {project['id']: project for project in self.service.list_projects(status='待交付')}
@@ -2148,7 +2317,7 @@ class CompactPanel(DropSurface, QWidget):
             '全部核验成功后将它们设为已交付并登记交付记录。' + site_note,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if answer == QMessageBox.Yes and not self.busy:
+        if answer == QMessageBox.Yes and self._can_queue_delivery(ids):
             self.bulk_delivery_requested.emit(ids)
 
     def assign_project_types(self, project_ids, type_id):
@@ -2173,7 +2342,7 @@ class CompactPanel(DropSurface, QWidget):
         if self.busy:
             return
         self.bulk_bar.hide()
-        ids = [item.data(Qt.UserRole) for item in self.project_list.selectedItems()]
+        ids = list(self.selected_project_ids())
         if not 1 <= len(ids) <= 500:
             return
         try:
@@ -2224,13 +2393,13 @@ class CompactPanel(DropSurface, QWidget):
             self.history_archive_requested.emit(project_id, file_id)
 
     def confirm_delivery(self, project_id):
-        project = self._action_project(project_id, editable=True)
+        project = self._action_project(project_id, editable=True, queue_delivery=True)
         if not project or project['status'] != '待交付':
             return
         with transient_dialog(ProjectDeliveryDialog(project, self)) as dialog:
             if dialog.exec() != QDialog.Accepted:
                 return
-            project = self._action_project(project_id, editable=True)
+            project = self._action_project(project_id, editable=True, queue_delivery=True)
             if not project or project['status'] != '待交付':
                 return
             zid = dialog.version_box.currentData()
@@ -2239,20 +2408,9 @@ class CompactPanel(DropSurface, QWidget):
                 self.delivery_requested.emit(project_id, zid)
 
     def deliver_from_board(self, project_id):
-        if self.business_page_busy():
+        if not self._can_queue_delivery((project_id,)) or (not self.busy and self.business_page_busy()):
             return
-        try:
-            project = self._action_project(project_id, editable=True)
-            if project is None:
-                return
-            if project['status'] != '待交付':
-                QTimer.singleShot(0, self, self._refresh_project_filters)
-                return
-            zip_id = resolve_board_delivery(self.service, project_id)
-        except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
-            self.show_notice(str(error), kind='delivery-error')
-            return
-        self.delivery_requested.emit(project_id, zip_id)
+        self.board_delivery_requested.emit(project_id)
 
     def locate_project_zip(self, project_id, zip_id):
         project = self._action_project(project_id)
@@ -2576,45 +2734,57 @@ class CompactPanel(DropSurface, QWidget):
         if not self._project_narrow:
             self.show_project_detail()
 
-    def _show_project_view(self, board):
-        self.project_board_button.setChecked(board)
-        self.projects_list_button.setChecked(not board)
-        self.project_view_stack.setCurrentWidget(self.project_board if board else self.project_splitter)
-        if board:
-            self.project_view_tools.insertWidget(0, self.project_board_button)
-            self.project_view_tools.addWidget(self.project_export_button)
-            self.project_view_tools.addWidget(self.added_date_filter)
-            self.project_board.layout().insertWidget(0, self.active_project_filters)
-            self.project_filter_panel.hide()
-            self.bulk_bar.hide()
-        else:
-            if self.project_export_button.parentWidget() is not self.project_queue_header:
-                self.project_queue_header.layout().insertWidget(2, self.project_export_button)
-            self.project_date_row.insertWidget(1, self.project_board_button)
-            self.project_date_row.addWidget(self.added_date_filter, 1)
-            self.project_queue_tools_layout.insertWidget(1, self.active_project_filters)
-        self.project_view_header.setVisible(board)
-        self.project_board_button.show()
+    def _enable_project_board(self):
+        self._project_board_mode = True
+        self._project_detail_open = False
+        self._board_blank_press = None
+        self.project_board.attach_detail(self.document_side)
+        self.document_side.setAccessibleName('项目详情')
+        self.document_side.setAccessibleDescription('按 Esc 返回项目看板。')
+        for widget in self._board_blank_surfaces():
+            widget.installEventFilter(self)
+        self.document_pane.table.viewport().installEventFilter(self)
+        self.project_view_tools.addWidget(self.project_selection_tools)
+        self.project_view_tools.addStretch()
+        self.project_view_tools.addWidget(self.project_export_button)
+        self.project_view_tools.addWidget(self.added_date_filter)
+        self.project_board.layout().insertWidget(0, self.active_project_filters)
+        self.project_board.layout().insertWidget(1, self.empty)
+        self.project_board.layout().insertWidget(2, self.empty_clear_filters_button, 0, Qt.AlignLeft)
+        self.project_board.layout().insertWidget(3, self.deleted_note)
+        self.select_all_button.setToolTip('全选可见看板项目（Ctrl+A）。Ctrl 点选增减，Shift 连选。')
+        self.project_selection_tools.show()
         self.project_export_button.show()
-        self.urgent_filter.setToolTip('按看板的紧急度标记筛选。' if board else '筛选已在本机标为加急的项目。')
+        self.added_date_filter.show()
+        self.urgent_filter.setToolTip('按看板的紧急度标记筛选。')
+        self.project_view_stack.setCurrentWidget(self.project_board)
         self._sync_project_layout()
 
     def show_project_board(self):
-        self.tabs.setCurrentIndex(0)
-        self._show_project_view(True)
+        if not self._project_board_mode:
+            self._enable_project_board()
+        self.show_projects_page()
         self._refresh_project_filters(preserve_project_position=True)
 
-    def show_projects_list(self):
+    def show_projects_page(self):
         self.tabs.setCurrentIndex(0)
-        self._project_detail_open = False
-        self._show_project_view(False)
-        self._refresh_project_filters(preserve_project_position=True)
+        if self._project_board_mode and self._project_detail_open:
+            self.show_project_queue()
+
+    def switch_board_project(self, project_id):
+        if self._project_detail_open and project_id != self.document_pane.project_id:
+            self.open_board_project(project_id)
 
     def open_board_project(self, project_id):
-        self.status_buttons[None].setChecked(True)
-        self.show_projects_list()
-        if self.focus_visible_project(project_id):
-            self.show_project_detail()
+        row = self._project_rows.get(project_id)
+        if row is None or self._project_read_error or self._refresh_after_drag:
+            return False
+        populate(self.project_list, [row], self.project_caption)
+        with QSignalBlocker(self.project_list):
+            self.project_list.setCurrentRow(0)
+        self.select_project()
+        self.show_project_detail()
+        return self.document_pane.project_id == project_id
 
     def _drag_from_board(self, project_id, source):
         if self.busy:
@@ -2629,6 +2799,10 @@ class CompactPanel(DropSurface, QWidget):
     def show_project_detail(self, *_):
         if self.document_pane.project_id is None:
             return
+        if self._project_board_mode:
+            self._project_detail_open = True
+            self._sync_project_layout()
+            return
         if not self._project_detail_open:
             item = self.project_list.itemAt(QPoint(2, 0))
             self._project_queue_anchor = (item.data(Qt.UserRole), self.project_list.visualItemRect(item).top()) if item else None
@@ -2639,9 +2813,67 @@ class CompactPanel(DropSurface, QWidget):
 
     def show_project_queue(self):
         self._project_detail_open = False
+        if self._project_board_mode:
+            self._board_blank_press = None
+            self._sync_project_layout()
+            if not self.project_board.focus_project(self.document_pane.project_id, select=False):
+                self.search.setFocus(Qt.OtherFocusReason)
+            return
         self._sync_project_layout()
         self.project_list.setFocus(Qt.OtherFocusReason)
         QTimer.singleShot(0, self, self._restore_queue_anchor)
+
+    def _can_dismiss_board_detail(self):
+        return (self._project_board_mode and self._project_detail_open and self.document_side.isVisible()
+                and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None)
+
+    def keyPressEvent(self, event):
+        if (event.key() == Qt.Key_Escape and event.modifiers() == Qt.NoModifier
+                and self._can_dismiss_board_detail()
+                and not isinstance(self.focusWidget(), (QtLineEdit, QPlainTextEdit, QTextEdit))):
+            self.show_project_queue()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if (kind not in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseMove)
+                or not self._can_dismiss_board_detail()):
+            return super().eventFilter(watched, event)
+        point = event.globalPosition().toPoint()
+        if kind == QEvent.MouseButtonPress:
+            self._board_blank_press = point if event.button() == Qt.LeftButton and self._is_board_blank(point) else None
+        elif self._board_blank_press is not None:
+            if (point - self._board_blank_press).manhattanLength() >= QApplication.startDragDistance():
+                self._board_blank_press = None
+            elif kind == QEvent.MouseButtonRelease:
+                self._board_blank_press = None
+                if event.button() == Qt.LeftButton and self._is_board_blank(point):
+                    self.show_project_queue()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _board_blank_surfaces(self):
+        yield from (self, self.navigation, self.workbench, self.header_surface, self.project_view_header,
+                    self.project_board, self.document_side, self.document_heading, self.project_actions_row,
+                    self.document_pane)
+        for lane in self.project_board.lanes.values():
+            yield lane
+            yield lane.scroll.viewport()
+            if lane.scroll.widget() is not None:
+                yield lane.scroll.widget()
+
+    def _is_board_blank(self, global_point):
+        local_point = self.mapFromGlobal(global_point)
+        if not self.rect().contains(local_point):
+            return False
+        # 使用落点最上层的控件，避免鼠标事件冒泡后将文件行或按钮认作容器空白。
+        widget = self.childAt(local_point) or self
+        table = self.document_pane.table
+        if widget is table.viewport():
+            return not table.indexAt(widget.mapFromGlobal(global_point)).isValid()
+        return widget in self._board_blank_surfaces()
 
     def _restore_queue_anchor(self):
         if not self._project_queue_anchor or self._project_detail_open:
@@ -2671,11 +2903,20 @@ class CompactPanel(DropSurface, QWidget):
         self._project_narrow = narrow
         has_preview = self.document_pane.project_id is not None
         detail = self._project_detail_open and has_preview
-        self.project_side.setVisible(not narrow or not detail)
-        self.document_side.setVisible(not narrow or detail)
-        self.project_detail_button.setVisible(narrow and not detail and has_preview)
-        detail_command = (self.tabs.currentIndex() == 0 and narrow and detail
-                          and self.project_view_stack.currentWidget() is self.project_splitter)
+        self.project_side.setVisible(not self._project_board_mode and (not narrow or not detail))
+        if self._project_board_mode:
+            if self.project_board.set_detail_project(self.document_pane.project_id if detail else None):
+                self.update_actions()
+            if detail:
+                # 刷新看板时滚动区的内容控件会重建，重新监听当前内容的空白。
+                for lane in self.project_board.lanes.values():
+                    if (content := lane.scroll.widget()) is not None and lane.isVisible():
+                        content.installEventFilter(self)
+        else:
+            self.document_side.setVisible(detail or not narrow)
+        self.project_detail_button.setVisible(not self._project_board_mode and narrow and not detail and has_preview)
+        self.project_view_header.setVisible(self._project_board_mode)
+        detail_command = self.tabs.currentIndex() == 0 and detail and narrow and not self._project_board_mode
         if detail_command:
             self.project_filter_panel.hide()
             self.bulk_bar.hide()
@@ -2700,7 +2941,7 @@ class CompactPanel(DropSurface, QWidget):
             title.updateGeometry()
 
     def _fit_project_width(self):
-        if (self._project_narrow or self._project_split_manual or not self.isVisible()
+        if (self._project_board_mode or self._project_narrow or self._project_split_manual or not self.isVisible()
                 or not self.document_side.isVisible()):
             return
         available = sum(self.project_splitter.sizes())

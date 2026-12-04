@@ -4,11 +4,11 @@ import { readFile } from 'node:fs/promises';
 import { documents } from './public-documents.test-helper.mjs';
 import { handleRequest, release, releaseAssets, releases } from './worker.mjs';
 
-const source = '711cb675da7423c6ccae77a26a191d744ef54e81';
-const tag = 'v1.0.0.20261126.3';
-const filename = 'WorkBox-1.0.0-Setup-x64-20261126-r3.exe';
-const size = 135321834;
-const sha256 = 'ad9de3836fa454497c8aa2f64fe63457dae7a9466492a1cde9077bbc6361eaf7';
+const source = '0a125c91b6b91dfb44fe63182f2f24c41e86b8d6';
+const tag = 'v1.0.0.20261201.1';
+const filename = 'WorkBox-1.0.0-Setup-x64-20261201-r1.exe';
+const size = 135460542;
+const sha256 = '172cdde615dbc03a3848f7221817535b3229ed3188c3851a2a7115fa16f10db4';
 
 const expectedDeltas = [
   {
@@ -31,14 +31,15 @@ const expectedDeltas = [
   }
 ];
 
-test('这是家个人交付说明区分本机收件、提交状态和办公室交接', async () => {
+test('原站个人交付说明区分本机收件、提交状态和办公室交接', async () => {
   const guide = documents['/guide.html'];
   const personal = guide.match(/<h3 id="personal-site-delivery">([\s\S]*?)<h3/)?.[1];
   assert.ok(personal);
   assert.match(personal, /办公室账号未登录时[^<]*本人材料待办/);
   assert.match(personal, /同名[^<]*编号/);
   assert.match(personal, /拖入[^<]*Word[^<]*待交付/);
-  assert.match(personal, /确认交付[^<]*本机归档[^<]*材料完成/);
+  assert.match(personal, /「交付」[^<]*本机归档[^<]*材料完成/);
+  assert.match(personal, /可省略列表序号和版本号/);
   assert.match(personal, /Word 原件保留在本机/);
   const releasePage = documents['/releases.html'];
   assert.ok(releasePage.includes('/guide.html#personal-site-delivery'));
@@ -57,27 +58,27 @@ test('本次更新与指南说明精确定位已完成任务、批量状态与�
   const personal = guide.match(/<h3 id="personal-site-delivery">([\s\S]*?)<h3/)?.[1];
   assert.ok(personal);
   assert.match(personal, /无需登录办公室服务/);
-  assert.match(personal, /原站页面[^。]*刷新[^。]*「已完成」[^。]*同一编号/);
+  assert.match(personal, /原站页面[^。]*刷新[^。]*「只看我的」[^。]*收起「已完成」/);
   const batch = guide.match(/<details id="bulk-project-status">([\s\S]*?)<\/details>/)?.[1];
   assert.ok(batch);
   assert.match(batch, /右击已选项目[^。]*「批量设为待交付」/);
   assert.match(batch, /「批量删除[^。]*「已删除」[^。]*恢复/);
   const update = await (await handleRequest(new Request('https://example.com/updates/stable.json'), {})).json();
   for (const content of [documents['/releases.html'], update.body.split('\n\n')[0]]) {
-    assert.match(content, /「已完成」[^。<]*同一编号/);
+    assert.match(content, /「只看我的」[^。<]*收起「已完成」/);
     assert.match(content, /批量[^。<]*状态[^。<]*删除/);
     assert.match(content, /NTFS[^。<]*收录[^。<]*命名数据流/);
   }
 });
 
-test('首页、指南及发布说明的下载入口和校验值绑定同一个 r3 安装包', async () => {
+test('首页、指南及发布说明的下载入口和校验值绑定同一个当前安装包', async () => {
   assert.equal(release.tag, tag);
   assert.equal(release.filename, filename);
   assert.equal(release.size, size);
   assert.equal(release.sha256, sha256);
   assert.equal(release.version, '1.0.0');
   assert.equal(release.edition, '正式安装版');
-  assert.equal(release.date, '2026-11-26');
+  assert.equal(release.date, '2026-12-01');
   assert.notEqual(release.sha256, releases[1].sha256, '新安装包不能复用旧摘要');
   const home = documents['/index.html'];
   assert.equal([...home.matchAll(/class="[^\"]*download-link[^\"]*" href="([^"#]+)"/g)]
@@ -90,7 +91,7 @@ test('首页、指南及发布说明的下载入口和校验值绑定同一个 r
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const currentNotes = notes.replaceAll('\r\n', '\n').split('\n---\n')[0];
-  assert.ok(currentNotes.includes('6d5d5c368221314e73068aa0201db18533f8c926a8c6c996eb8e4f8377a9bdbe'));
+  assert.ok(currentNotes.includes('9c7e778855c0e597187a50e90e072214021888bb0cd85b2a0291300ba330aac0'));
   for (const text of [readme, currentNotes]) {
     for (const value of [source, tag, filename, release.sha256, release.size.toLocaleString('en-US')]) assert.ok(text.includes(value), value);
   }
@@ -104,36 +105,33 @@ test('11月25日 r1 的两份来源增量只保留在历史身份下', () => {
   })));
 });
 
-test('11月26日 r3 仅向正式 r2 提供经校验的增量包，完整安装包仍可用', async () => {
+test('11月27日 r1 历史增量保持原发布身份', async () => {
   const delta = {
-    "from_tag": "v1.0.0.20261126.2",
-    "to_tag": "v1.0.0.20261126.3",
-    "name": "WorkBox-1.0.0-Delta-x64-20261126-r2-to-20261126-r3.wbdelta",
-    "size": 16196928,
-    "sha256": "feba1ec742af10e034387a727935a9f94c81b97a83e2be40b799d6ddea55b55d",
-    "url": "https://github.com/232577/workbox/releases/download/v1.0.0.20261126.3/WorkBox-1.0.0-Delta-x64-20261126-r2-to-20261126-r3.wbdelta",
+    "from_tag": "v1.0.0.20261126.3",
+    "to_tag": "v1.0.0.20261127.1",
+    "name": "WorkBox-1.0.0-Delta-x64-20261126-r3-to-20261127-r1.wbdelta",
+    "size": 16258314,
+    "sha256": "1cf9d0d6d0dc9fbc5b3ed2f4f7e18fd47d2ed1876b578a82a10348b407766d0f",
+    "url": "https://github.com/232577/workbox/releases/download/v1.0.0.20261127.1/WorkBox-1.0.0-Delta-x64-20261126-r3-to-20261127-r1.wbdelta",
     "state": "uploaded"
   };
-  const response = await handleRequest(new Request('https://example.com/updates/stable.json'), {});
-  const metadata = await response.json();
-  assert.deepEqual(release.deltas, [delta]);
-  assert.deepEqual(metadata.assets.slice(1), [{
-    name: delta.name, size: delta.size, state: 'uploaded',
-    digest: `sha256:${delta.sha256}`, browser_download_url: delta.url,
-  }]);
+  const previous = releases.find(item => item.tag === delta.to_tag);
+  assert.deepEqual(previous.deltas, [delta]);
+  assert.deepEqual(releaseAssets(previous).slice(1), [{name:delta.name, size:delta.size, state:'uploaded', digest:`sha256:${delta.sha256}`, browser_download_url:delta.url}]);
+});
+
+test('当前稳定清单只公开本轮验收的资产', async () => {
+  const currentDeltas = [];
+  assert.deepEqual(release.deltas ?? [], currentDeltas);
+  const metadata = await (await handleRequest(new Request('https://example.com/updates/stable.json'), {})).json();
   assert.equal(metadata.assets[0].name, filename);
-  const last = releases.find(item => item.tag === delta.from_tag);
-  assert.deepEqual(releaseAssets(last).map(asset => asset.name), [
-    'WorkBox-1.0.0-Setup-x64-20261126-r2.exe',
-    'WorkBox-1.0.0-Delta-x64-20261126-r1-to-20261126-r2.wbdelta',
-  ]);
-  for (const text of [metadata.body.split('\n\n')[0], documents['/guide.html'], documents['/releases.html']]) {
-    assert.match(text, /从 11 月 26 日 r2 更新时[^。<]*程序文件校验通过可使用增量包/);
-    assert.match(text, /首次安装[^。<]*来源版本不匹配[^。<]*增量不可用[^。<]*完整安装包/);
+  assert.deepEqual(metadata.assets.slice(1), currentDeltas.map(({name,size,sha256,url}) => ({name,size,state:'uploaded',digest:`sha256:${sha256}`,browser_download_url:url})));
+  for (const text of [metadata.body, documents['/guide.html'], documents['/releases.html']]) {
+    assert.match(text, /双击或按 Enter 打开详情/);
+    assert.match(text, /自动登录[^。]*账号和密码[^。]*。[\s\S]*Windows 凭据管理器/);
+    assert.match(text, /「只看我的」[^。<]*收起「已完成」/);
+    assert.ok(text.includes("本次更新提供完整安装包，不提供增量包。"));
   }
-  const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
-  const currentNotes = notes.replaceAll('\r\n', '\n').split('\n---\n')[0];
-  for (const value of [delta.name, delta.sha256, '16,196,928']) assert.ok(currentNotes.includes(value), value);
 });
 
 test('当前摘要、指南和更新源说明键盘确认、批量交付及工作量刷新', async () => {
@@ -162,7 +160,7 @@ test('当前摘要、指南和更新源说明键盘确认、批量交付及工�
   assert.match(page, /改名后仍归原批次/);
   assert.match(page, /合并.*沿用保留项目的工作目录/);
   assert.match(page, /完整安装包.*原安装目录/);
-  assert.match(page, /查看 45 个历史安装包/);
+  assert.match(page, /查看 49 个历史安装包/);
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261123-r1.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r2.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r1.exe'));
@@ -190,7 +188,7 @@ test('当前摘要、指南和更新源说明键盘确认、批量交付及工�
   assert.match(bulkDelivery, /「批量确认交付」.*「仅确认当前项目交付」/);
   assert.doesNotMatch(bulkDelivery, /(?:开启|勾选)「批量选择」|「多选」/);
   const filtering = guide.match(/<details><summary>项目筛选和操作在哪里？<\/summary>([\s\S]*?)<\/details>/)?.[1];
-  assert.match(filtering, /窄窗单击只选中项目.*「查看文件」.*Enter.*打开详情/);
+  assert.match(filtering, /单击只选中项目.*双击或按 Enter 打开详情.*空白处或按 Esc/);
   assert.match(bulkDelivery, /全部材料校验通过后.*交付记录/);
   const workload = guide.match(/<details id="refresh-workload">([\s\S]*?)<\/details>/)?.[1];
   assert.ok(workload);

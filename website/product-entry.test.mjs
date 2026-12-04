@@ -38,7 +38,7 @@ test('首页以一句用途、下载和同一首屏的真实工作台组织产�
   assert.doesNotMatch(hero, /<video|data-demo-root/);
 });
 
-test('当前更新默认只有三项重点，完整旧说明和44个历史包原生折叠保留', () => {
+test('当前更新默认只有三项重点，完整旧说明和历史包原生折叠保留', () => {
   const page = documents['/releases.html'];
   const highlights = page.match(/<ul class="release-highlights">([\s\S]*?)<\/ul>/)?.[1];
   assert.equal([...highlights?.matchAll(/<li>/g) ?? []].length, 3);
@@ -52,5 +52,5 @@ test('当前更新默认只有三项重点，完整旧说明和44个历史包原
   assert.ok(history);
   assert.deepEqual([...history.matchAll(/href="(\/download\/[^"#]+)"/g)].map(match => match[1]),
     releases.slice(1).map(release => `/download/${release.filename}`));
-  assert.match(history, /45 个历史安装包/);
+  assert.match(history, /49 个历史安装包/);
 });

@@ -1,10 +1,11 @@
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QPushButton
 
 import pytest
 
@@ -38,7 +39,7 @@ def board_panel(tmp_path):
     app.processEvents()
 
 
-def test_board_keeps_three_columns_in_narrow_window_and_opens_existing_details(board_panel):
+def test_single_click_selects_and_double_click_opens_inline_details(board_panel):
     panel, ids = board_panel
     board = panel.project_board
     lanes = list(board.lanes.values())
@@ -49,14 +50,198 @@ def test_board_keeps_three_columns_in_narrow_window_and_opens_existing_details(b
     assert set(lanes[0].rows) == {ids['匿名批次待开发项目'], ids['匿名开发中项目']}
     assert set(lanes[1].rows) == {ids['匿名待交付项目']}
     assert set(lanes[2].rows) == {ids['匿名已交付项目']}
-    lanes[1].rows[ids['匿名待交付项目']].click()
+    assert not any(button.isVisible() and button.text() in ('看板', '全部项目')
+                   for button in panel.findChildren(QPushButton))
+    card = lanes[1].rows[ids['匿名待交付项目']]
+    opened = QSignalSpy(board.project_requested)
+    QTest.mouseClick(card, Qt.LeftButton)
+    assert card.isChecked()
+    assert opened.count() == 0
+    assert not panel.document_side.isVisible()
+    assert all(lane.isVisible() for lane in lanes)
+
+    QTest.mouseDClick(card, Qt.LeftButton)
+    assert opened.count() == 1
     assert panel.document_pane.project_id == ids['匿名待交付项目']
     assert panel.document_side.isVisible()
-    assert panel.projects_list_button.isChecked()
-    panel.show_project_board()
+    assert not panel.project_side.isVisible()
+    assert board.isVisible() and lanes[1].isVisible()
+    assert not lanes[0].isVisible() and not lanes[2].isVisible()
+    assert panel.document_side.width() > lanes[1].width()
+    assert panel.search.isVisible() and panel.project_export_button.isVisible()
+    assert not panel.project_back_button.isVisible()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
     assert board.isVisible() and all(lane.isVisible() for lane in lanes)
-    assert panel.project_board_button.isChecked()
     assert lanes[1].rows[ids['匿名待交付项目']].isChecked()
+    assert lanes[1].rows[ids['匿名待交付项目']].hasFocus()
+
+
+def test_return_opens_the_focused_card_and_space_selects_it(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名待交付项目']
+    card = panel.project_board.lanes['待交付'].rows[project_id]
+    card.setFocus()
+    QTest.keyClick(card, Qt.Key_Space)
+    assert card.isChecked() and not panel.document_side.isVisible()
+    QTest.keyClick(card, Qt.Key_Return)
+    assert panel.document_side.isVisible()
+    assert panel.document_pane.project_id == project_id
+
+
+def test_board_keeps_selected_lane_and_replaces_open_details_on_one_click(board_panel):
+    panel, ids = board_panel
+    lanes = panel.project_board.lanes
+    pending, finished = lanes['待开发'], lanes['已完成']
+    first = ids['匿名批次待开发项目']
+    second = ids['匿名开发中项目']
+    QTest.mouseDClick(pending.rows[first], Qt.LeftButton)
+    assert pending.isVisible()
+    assert pending.geometry().right() < panel.document_side.geometry().left()
+    assert panel.document_pane.project_id == first
+    QTest.mouseClick(pending.rows[second], Qt.LeftButton, Qt.ControlModifier)
+    assert panel.document_pane.project_id == first
+    assert set(panel.selected_project_ids()) == {first, second}
+    QTest.mouseClick(pending.rows[second], Qt.LeftButton)
+    assert panel.document_pane.project_id == second
+    assert panel.current_project['id'] == second
+    assert pending.rows[second].isChecked() and not pending.rows[first].isChecked()
+    assert pending.isVisible() and panel.document_side.isVisible()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
+
+    QTest.mouseDClick(finished.rows[ids['匿名已交付项目']], Qt.LeftButton)
+    assert finished.isVisible() and not pending.isVisible()
+    assert panel.document_side.geometry().right() < finished.geometry().left()
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
+    assert all(lane.isVisible() for lane in lanes.values())
+
+
+def test_development_card_shows_urgency_and_development_status_together(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名开发中项目']
+    panel.service.set_urgent(project_id, True)
+    panel.refresh()
+    lane = panel.project_board.lanes['待开发']
+    card = lane.rows[project_id]
+    assert card.findChild(QLabel, 'projectBoardUrgency').text() == '加急'
+    assert card.findChild(QLabel, 'projectBoardProgress').text() == '开发中'
+    QTest.mouseDClick(card, Qt.LeftButton)
+    assert card.isVisible()
+    assert card.findChild(QLabel, 'projectBoardUrgency').isVisible()
+
+
+def test_inline_detail_limits_bulk_selection_to_its_column(board_panel):
+    panel, ids = board_panel
+    lane = panel.project_board.lanes['待开发']
+    project_id = ids['匿名批次待开发项目']
+    QTest.mouseDClick(lane.rows[project_id], Qt.LeftButton)
+    panel.select_all_button.click()
+    assert set(panel.selected_project_ids()) == set(lane.rows)
+    assert not panel.bulk_select_all_button.isEnabled()
+    assert panel.selection_count.toolTip() == '已选 2 项 / 当前 2 项'
+
+    QTest.mouseClick(lane.rows[project_id], Qt.LeftButton, Qt.ControlModifier)
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
+    assert panel.selected_project_ids() == (ids['匿名开发中项目'],)
+
+
+def test_inline_detail_keeps_card_focus_when_project_moves_to_another_column(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名开发中项目']
+    lanes = panel.project_board.lanes
+    card = lanes['待开发'].rows[project_id]
+    QTest.mouseDClick(card, Qt.LeftButton)
+    card.setFocus()
+    assert panel.focusWidget() is card
+    panel.service.set_status(project_id, '待交付')
+    panel.refresh()
+    moved = lanes['待交付'].rows[project_id]
+    assert moved.isVisible() and panel.focusWidget() is moved
+    assert panel.document_pane.project_id == project_id
+
+
+def test_inline_detail_refresh_keeps_focus_in_the_search_field(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名开发中项目']
+    card = panel.project_board.lanes['待开发'].rows[project_id]
+    QTest.mouseDClick(card, Qt.LeftButton)
+    card.setFocus()
+    panel.search.setFocus()
+    panel.service.set_status(project_id, '待交付')
+    panel.refresh()
+    assert panel.focusWidget() is panel.search
+
+
+def test_all_projects_is_a_board_filter_and_project_navigation_returns_to_it(board_panel):
+    panel, ids = board_panel
+    project_id = ids['匿名待交付项目']
+    panel.service.db.bulk_update_projects([project_id], archived=True)
+    panel.refresh()
+    lane = panel.project_board.lanes['待交付']
+    assert project_id not in lane.rows
+    panel.archive_filter.setCurrentIndex(panel.archive_filter.findText('全部项目'))
+    assert panel.project_board.isVisible() and project_id in lane.rows
+    QTest.mouseDClick(lane.rows[project_id], Qt.LeftButton)
+    panel.nav_projects.click()
+    assert panel.project_board.isVisible() and project_id in lane.rows
+    assert panel.archive_filter.currentText() == '全部项目'
+
+
+def test_intake_location_highlights_the_project_on_the_board(board_panel):
+    panel, ids = board_panel
+    panel.search.setText('无法匹配的搜索词')
+    assert not any(lane.rows for lane in panel.project_board.lanes.values())
+
+    project_id = ids['匿名待交付项目']
+    assert panel.focus_projects([project_id])
+    card = panel.project_board.lanes['待交付'].rows[project_id]
+    assert card.isVisible() and card.isChecked() and card.hasFocus()
+    assert not panel.search.text()
+    assert not panel.project_side.isVisible()
+
+
+def test_can_reopen_detail_for_a_replacement_project_after_refresh(board_panel):
+    panel, ids = board_panel
+    panel.resize(1320, 780)
+    source = ids['匿名批次待开发项目']
+    target = ids['匿名开发中项目']
+    lane = panel.project_board.lanes['待开发']
+    QTest.mouseDClick(lane.rows[source], Qt.LeftButton)
+    assert panel.document_pane.project_id == source
+    assert panel.document_side.isVisible() and not panel.project_side.isVisible()
+
+    panel.service.db.bulk_update_projects([source], archived=True)
+    panel.refresh()
+    assert panel.project_board.isVisible()
+    assert panel.focus_visible_project(target, open_detail=True)
+    assert panel.document_pane.project_id == target
+    assert panel.document_side.isVisible() and not panel.project_side.isVisible()
+
+
+def test_board_bulk_selection_can_export_selected_projects(board_panel):
+    panel, ids = board_panel
+    lane = panel.project_board.lanes['待开发']
+    projects = (ids['匿名批次待开发项目'], ids['匿名开发中项目'])
+    for project_id in projects:
+        QTest.mouseClick(lane.rows[project_id], Qt.LeftButton, Qt.ControlModifier)
+
+    assert panel.project_board.isVisible()
+    assert panel.bulk_tools_button.isVisible()
+    assert set(panel.project_export_ids(checked=True)) == set(projects)
+    menu = panel.project_context_menu(projects[0])
+    assert any(action.text() == '批量设为开发中' for action in menu.actions())
+    menu.deleteLater()
+
+
+def test_board_copies_only_selected_project_names(board_panel, monkeypatch):
+    panel, ids = board_panel
+    lane = panel.project_board.lanes['待开发']
+    titles = ('匿名批次待开发项目', '匿名开发中项目')
+    for name in titles:
+        QTest.mouseClick(lane.rows[ids[name]], Qt.LeftButton, Qt.ControlModifier)
+    copied = []
+    monkeypatch.setattr(QApplication, 'clipboard', lambda: SimpleNamespace(setText=copied.append))
+    QTest.keyClick(lane.rows[ids[titles[-1]]], Qt.Key_C, Qt.ControlModifier)
+    assert len(copied) == 1 and set(copied[0].splitlines()) == set(titles)
 
 
 def test_board_groups_verified_original_batches_and_displays_urgency_only(board_panel):
@@ -64,7 +249,8 @@ def test_board_groups_verified_original_batches_and_displays_urgency_only(board_
     account = Account('fixture', '匿名材料员', 'material', 'fixture-session', 'fixture-material')
     first = Task('55', '匿名原站项目', account.id, Stage.RETURNED, '55-1',
                  original_batch_id='batch-55', original_batch_name='匿名原站批次', original_urgency='非常紧急')
-    second = Task('56', '匿名同批项目', account.id, Stage.READY, '56-1', original_batch_id='batch-55')
+    second = Task('56', '匿名同批项目', account.id, Stage.READY, '56-1',
+                  original_batch_id='batch-55', original_urgency='比较紧急')
     other = Task('57', '匿名未分批原站项目', account.id, Stage.READY, '57-1', original_batch_name='无编号标签')
     assert panel.service.sync_personal_site_snapshot(Snapshot(account, (first, second, other))) == 3
     project_ids = {row['original_task_id']: row['id'] for row in panel.service.list_projects()}
@@ -78,6 +264,11 @@ def test_board_groups_verified_original_batches_and_displays_urgency_only(board_
     assert batches['未分批'].isAncestorOf(lane.rows[other_id])
     urgency = lane.rows[project_ids['55']].findChild(QLabel, 'projectBoardUrgency')
     assert urgency.text() == '非常紧急'
+    high = lane.rows[project_ids['56']].findChild(QLabel, 'projectBoardUrgency')
+    assert high.text() == '比较紧急'
+    urgency.ensurePolished()
+    high.ensurePolished()
+    assert urgency.palette().color(urgency.foregroundRole()) != high.palette().color(high.foregroundRole())
     assert not lane.rows[other_id].findChild(QLabel, 'projectBoardUrgency')
     assert not any(label.text() == '预审退回' for label in lane.findChildren(QLabel))
 
@@ -95,9 +286,6 @@ def test_board_urgent_filter_matches_badges_counts_and_export(board_panel):
     local_urgent = ids['匿名待交付项目']
     service.set_urgent(remote_normal, True)
     service.set_urgent(local_urgent, True)
-    panel.show_projects_list()
-    panel.status_buttons['待开发'].click()
-    panel.show_project_board()
     panel.urgent_filter.setChecked(True)
 
     lanes = panel.project_board.lanes
@@ -117,30 +305,31 @@ def test_board_urgent_filter_matches_badges_counts_and_export(board_panel):
     assert not service.get_project(remote_urgent)['urgent']
     assert service.get_project(remote_normal)['urgent']
 
-    panel.show_projects_list()
-    assert panel.project_export_ids() == (remote_normal,)
+    QTest.mouseDClick(lanes['待开发'].rows[remote_urgent], Qt.LeftButton)
+    assert panel.document_pane.project_id == remote_urgent
+    QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
+    assert set(panel.project_export_ids()) == {remote_urgent, local_urgent}
 
 
 def test_board_delivery_click_emits_once_without_a_dialog(board_panel, monkeypatch):
     panel, ids = board_panel
     pending = ids['匿名待交付项目']
-    dispatch = QSignalSpy(panel.delivery_requested)
+    dispatch = QSignalSpy(panel.board_delivery_requested)
     monkeypatch.setattr(ProjectDeliveryDialog, 'exec', lambda *_: pytest.fail('Unexpected delivery dialog'))
     action = panel.project_board.lanes['待交付'].actions[pending]
     action.click()
-    assert dispatch.count() == 1 and dispatch.at(0) == [pending, None]
+    assert dispatch.count() == 1 and dispatch.at(0) == [pending]
     panel.service.confirm_delivery(pending, confirmed=True)
-    action.click()
-    assert dispatch.count() == 1
     panel.refresh()
     assert pending not in panel.project_board.lanes['待交付'].rows
     assert pending in panel.project_board.lanes['已完成'].rows
 
 
-def test_board_uses_single_archive_and_reports_alternatives_in_the_page(board_panel, tmp_path):
+def test_board_delivery_source_uses_single_archive_and_rejects_alternatives(board_panel, tmp_path):
+    from workbox.desktop.project_delivery_choice import resolve_board_delivery
+
     panel, ids = board_panel
     pending = ids['匿名待交付项目']
-    dispatch = QSignalSpy(panel.delivery_requested)
     path = tmp_path / '匿名待交付项目.zip'
 
     def import_version(text):
@@ -151,20 +340,14 @@ def test_board_uses_single_archive_and_reports_alternatives_in_the_page(board_pa
         return record['id']
 
     first_zip = import_version('匿名归档材料一')
-    action = panel.project_board.lanes['待交付'].actions[pending]
-    action.click()
-    assert not dispatch.count()
-    assert panel.notice.isVisible()
-    assert '全部项目' in panel.notice.text()
-    assert panel.project_board.isVisible()
+    with pytest.raises(ValueError, match='项目详情'):
+        resolve_board_delivery(panel.service, pending)
     workspace = Path(panel.service.workspaces.get_workspace(pending)['path'])
     (workspace / '匿名材料.txt').unlink()
-    action.click()
-    assert dispatch.count() == 1 and dispatch.at(0) == [pending, first_zip]
+    assert resolve_board_delivery(panel.service, pending) == first_zip
     assert import_version('匿名归档材料二') != first_zip
-    action.click()
-    assert dispatch.count() == 1
-    assert '全部项目' in panel.notice.text()
+    with pytest.raises(ValueError, match='项目详情'):
+        resolve_board_delivery(panel.service, pending)
 
 
 def test_advanced_delivery_linkage_opens_as_a_workbench_page(board_panel):
