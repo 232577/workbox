@@ -123,7 +123,7 @@ def _fluent_item_styles(selector: str, horizontal_padding: int, mode: str, *, us
     QTableCornerButton::section {{ background: {colors['surface']}; border: none; }}
     ''' if selector == 'QTableView' else ''
     project_background = 'QListView#projectList { background: transparent; }' if selector == 'QListView' else ''
-    body_font = 'font-size: 13px;' if selector == 'QTableView' else ''
+    body_font = 'font-size: 14px;' if selector == 'QTableView' else ''
     return f'''{selector} {{
         {body_font}
         color: {color}; selection-color: {color}; background: {colors['surface']};
