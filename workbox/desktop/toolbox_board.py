@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from workbox.desktop.fluent_views import batch_progress_details, batch_progress_summary
-from workbox.desktop.theme import apply_scrollbar, theme_signal, tokens
+from workbox.desktop.theme import apply_scrollbar, font_scale_signal, scale_font_sizes, scaled_font_px, theme_signal, tokens
 from workbox.projects.project_urgency import board_urgency
 
 
@@ -29,8 +29,8 @@ def _label(text, name):
     return label
 
 
-def _project_batch(project, original_progress, *, include_local, batch_key):
-    local = (project.get('batch_markers') or ()) if include_local else ()
+def _project_batch(project, original_progress, *, batch_key):
+    local = project.get('batch_markers') or ()
     selected = next((marker for marker in local if marker['key'] == batch_key), None) if batch_key else None
     original_id = project.get('original_batch_id')
     if selected is None and original_id:
@@ -39,12 +39,13 @@ def _project_batch(project, original_progress, *, include_local, batch_key):
         name = progress.get('label') or str(project.get('original_batch_name') or '').strip()
         details = batch_progress_details(progress)
         return (('original', identity), name, batch_progress_summary(progress, include_total=False),
-                '按本机已同步项目统计。' + details if details else '')
-    marker = selected or next(iter(local), None)
+                '按本机已同步项目统计。' + details if details else '', progress.get('total_count'))
+    # A site task without a verified site batch is not a named site batch.
+    marker = selected or (next(iter(local), None) if not project.get('original_task_id') else None)
     if marker:
         return (('local', marker['key']), marker['label'], batch_progress_summary(marker, include_total=False),
-                batch_progress_details(marker))
-    return (None, '未分批', '', '')
+                batch_progress_details(marker), marker.get('total_count'))
+    return (None, '未分批', '', '', None)
 
 
 class ProjectTitle(QPushButton):
@@ -61,7 +62,7 @@ class ProjectTitle(QPushButton):
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
-        self.setMinimumHeight(34)
+        self.setMinimumHeight(scaled_font_px(34))
         self.setAccessibleName('，'.join(filter(None, (name, urgency, progress))))
         self.setAccessibleDescription('双击或按 Enter 查看详情，详情打开后单击可切换项目。')
         self.setToolTip(name + '\n双击查看详情，打开后单击切换'
@@ -163,6 +164,8 @@ class ProjectLane(QFrame):
         self.setMinimumWidth(185)
         self.rows = {}
         self.actions = {}
+        self._group_frames = {}
+        self._group_rows = {}
         self._signature = None
         self._reading_anchor = None
         self._resize_anchor = None
@@ -309,6 +312,9 @@ class ProjectLane(QFrame):
         if batch_info is None and self._patch_plain_rows(signature, board):
             self._signature = signature
             return
+        if batch_info is not None and self._patch_group_removals(signature):
+            self._signature = signature
+            return
         self._signature = signature
         bar = self.scroll.verticalScrollBar()
         selected_ids = set(board.selected_ids)
@@ -324,43 +330,34 @@ class ProjectLane(QFrame):
         layout.setSpacing(5)
         self.rows.clear()
         self.actions.clear()
+        self._group_frames.clear()
+        self._group_rows.clear()
         self.count.setText(str(len(projects)))
         self.setAccessibleDescription(f'{len(projects)} 个项目')
-        groups = {}
-        batch_headers = {}
-        for entry in entries:
-            if batch_info is not None:
-                batch_id, batch_name, progress, details = entry[-1]
-                if batch_id not in batch_headers or not batch_headers[batch_id][0]:
-                    batch_headers[batch_id] = batch_name, progress, details
-            else:
-                batch_id = None
-            groups.setdefault(batch_id, []).append(entry)
+        groups, batch_headers = self._partition(entries)
         for batch_id, group in groups.items():
             target = layout
             if batch_info is not None:
-                batch_name, progress, details = batch_headers[batch_id]
-                batch_name = batch_name or f'原站批次 {batch_id[1]}'
                 batch_frame = QFrame()
                 batch_frame.setObjectName('projectBoardBatch')
-                batch_frame.setAccessibleName(batch_name)
                 target = QVBoxLayout(batch_frame)
                 target.setContentsMargins(5, 4, 5, 5)
                 target.setSpacing(4)
-                title = f'{batch_name}  {len(group)} 项'
-                group_title = _label(f'{title} · {progress}' if progress else title, 'projectBoardBatchTitle')
-                group_title.setToolTip(details)
-                group_title.setAccessibleDescription(details)
+                group_title = _label('', 'projectBoardBatchTitle')
+                self._set_group_heading(batch_id, batch_frame, group_title, batch_headers[batch_id])
                 group_title.setWordWrap(True)
                 group_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
                 target.addWidget(group_title)
                 layout.addWidget(batch_frame)
+                self._group_frames[batch_id] = batch_frame, group_title
             for entry in group:
                 pid, name, _, status, archived, _ = entry
                 title = self._project_title(entry, board, selected_ids)
                 self.rows[pid] = title
                 if status == '待交付' and not archived:
-                    row = QHBoxLayout()
+                    row_widget = QWidget()
+                    row = QHBoxLayout(row_widget)
+                    row.setContentsMargins(0, 0, 0, 0)
                     row.setSpacing(4)
                     action = QPushButton('交付')
                     action.setObjectName('projectBoardDeliver')
@@ -370,10 +367,13 @@ class ProjectLane(QFrame):
                     action.clicked.connect(lambda _checked=False, value=pid: board.delivery_requested.emit(value))
                     row.addWidget(title, 1)
                     row.addWidget(action, 0, Qt.AlignVCenter)
-                    target.addLayout(row)
+                    target.addWidget(row_widget)
                     self.actions[pid] = action
                 else:
                     target.addWidget(title)
+                    row_widget = title
+                if batch_info is not None:
+                    self._group_rows[pid] = row_widget
         if not entries:
             empty = _label('没有项目', 'projectBoardCount')
             empty.setContentsMargins(4, 4, 0, 0)
@@ -385,6 +385,73 @@ class ProjectLane(QFrame):
             focused.setFocus(Qt.OtherFocusReason)
         layout.activate()
         self._restore_scroll(anchor, scroll_position)
+
+    @staticmethod
+    def _partition(entries):
+        groups, headers = {}, {}
+        for entry in entries:
+            info = entry[-1]
+            batch_id = info[0] if info is not None else None
+            if info is not None and (batch_id not in headers or not headers[batch_id][1]):
+                headers[batch_id] = info
+            groups.setdefault(batch_id, []).append(entry)
+        return groups, headers
+
+    @staticmethod
+    def _set_group_heading(batch_id, frame, label, info):
+        _, batch_name, progress, details, total = info
+        batch_name = batch_name or (f'原站批次 {batch_id[1]}' if batch_id else '未分批')
+        frame.setAccessibleName(batch_name)
+        title = f'{batch_name}  共{total} 项' if type(total) is int and total >= 0 else batch_name
+        label.setText(f'{title} · {progress}' if progress else title)
+        label.setToolTip(details)
+        label.setAccessibleDescription(details)
+
+    def _patch_group_removals(self, entries):
+        previous = self._signature
+        content = self.scroll.widget()
+        if not previous or not entries or not self._group_frames or content is None:
+            return False
+        # Compare card data and batch identity, not changing batch totals/progress.
+        anchor_keys = lambda entry: (*entry[:-1], entry[-1][0])
+        keep = {entry[0] for entry in entries}
+        if any(entry[-1] is None for entry in previous) or tuple(map(anchor_keys, entries)) != tuple(
+                anchor_keys(entry) for entry in previous if entry[0] in keep):
+            return False
+        fallback = self.scroll.verticalScrollBar().value()
+        anchor = self._scroll_anchor()
+        layout = content.layout()
+        groups, headers = self._partition(entries)
+        for batch_id, (frame, label) in tuple(self._group_frames.items()):
+            if batch_id not in groups:
+                self._group_frames.pop(batch_id)
+                layout.removeWidget(frame)
+                frame.hide()
+                frame.deleteLater()
+            else:
+                self._set_group_heading(batch_id, frame, label, headers[batch_id])
+        for pid in tuple(self.rows):
+            if pid not in keep:
+                widget = self._group_rows.pop(pid)
+                self.rows.pop(pid)
+                self.actions.pop(pid, None)
+                widget.parentWidget().layout().removeWidget(widget)
+                widget.hide()
+                widget.deleteLater()
+        self.count.setText(str(len(entries)))
+        self.setAccessibleDescription(f'{len(entries)} 个项目')
+        layout.activate()
+        self._restore_scroll(anchor, fallback)
+        if anchor is not None and anchor[0] in keep:
+            bar = self.scroll.verticalScrollBar()
+            initial = bar.value()
+
+            def settle_anchor():
+                if self._signature is entries and bar.value() == initial and not bar.isSliderDown():
+                    self._restore_scroll(anchor, fallback)
+
+            QTimer.singleShot(0, self, settle_anchor)
+        return True
 
 
 class ProjectBoard(QWidget):
@@ -417,9 +484,16 @@ class ProjectBoard(QWidget):
             self.columns.addWidget(lane, 1)
         self._apply_theme()
         theme_signal().connect(self._apply_theme)
+        font_scale_signal().connect(self._apply_font_scale)
+
+    def _apply_font_scale(self, *_):
+        self._apply_theme()
+        for lane in self.lanes.values():
+            for row in lane.rows.values():
+                row.setMinimumHeight(scaled_font_px(34))
 
     def _apply_theme(self, *_):
-        self.setStyleSheet('''
+        self.setStyleSheet(scale_font_sizes('''
             QFrame#projectBoardLane {
                 background: %(subtle_surface)s; border: 1px solid %(border)s; border-radius: 6px;
             }
@@ -461,7 +535,7 @@ class ProjectBoard(QWidget):
             }
             QPushButton#projectBoardDeliver:hover { background: %(notice_bg)s; }
             QPushButton#projectBoardDeliver:disabled { color: %(disabled)s; background: %(disabled_bg)s; }
-        ''' % tokens())
+        ''' % tokens()))
 
     def update_projects(self, projects, *, single_selection=False, original_batch_progress=None, batch_key=None):
         self._single_selection = single_selection
@@ -470,7 +544,7 @@ class ProjectBoard(QWidget):
         for name, states in _LANES:
             rows = [project for project in projects if project['status'] in states]
             batch_info = None if name == '已完成' else {
-                row['id']: _project_batch(row, original_progress, include_local=name == '待交付', batch_key=batch_key)
+                row['id']: _project_batch(row, original_progress, batch_key=batch_key)
                 for row in rows
             }
             self.lanes[name].update_projects(rows, duplicates, self, batch_info=batch_info)
