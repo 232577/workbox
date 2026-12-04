@@ -249,7 +249,8 @@ def test_board_groups_verified_original_batches_and_displays_urgency_only(board_
     account = Account('fixture', '匿名材料员', 'material', 'fixture-session', 'fixture-material')
     first = Task('55', '匿名原站项目', account.id, Stage.RETURNED, '55-1',
                  original_batch_id='batch-55', original_batch_name='匿名原站批次', original_urgency='非常紧急')
-    second = Task('56', '匿名同批项目', account.id, Stage.READY, '56-1', original_batch_id='batch-55')
+    second = Task('56', '匿名同批项目', account.id, Stage.READY, '56-1',
+                  original_batch_id='batch-55', original_urgency='比较紧急')
     other = Task('57', '匿名未分批原站项目', account.id, Stage.READY, '57-1', original_batch_name='无编号标签')
     assert panel.service.sync_personal_site_snapshot(Snapshot(account, (first, second, other))) == 3
     project_ids = {row['original_task_id']: row['id'] for row in panel.service.list_projects()}
@@ -263,6 +264,11 @@ def test_board_groups_verified_original_batches_and_displays_urgency_only(board_
     assert batches['未分批'].isAncestorOf(lane.rows[other_id])
     urgency = lane.rows[project_ids['55']].findChild(QLabel, 'projectBoardUrgency')
     assert urgency.text() == '非常紧急'
+    high = lane.rows[project_ids['56']].findChild(QLabel, 'projectBoardUrgency')
+    assert high.text() == '比较紧急'
+    urgency.ensurePolished()
+    high.ensurePolished()
+    assert urgency.palette().color(urgency.foregroundRole()) != high.palette().color(high.foregroundRole())
     assert not lane.rows[other_id].findChild(QLabel, 'projectBoardUrgency')
     assert not any(label.text() == '预审退回' for label in lane.findChildren(QLabel))
 
@@ -308,23 +314,22 @@ def test_board_urgent_filter_matches_badges_counts_and_export(board_panel):
 def test_board_delivery_click_emits_once_without_a_dialog(board_panel, monkeypatch):
     panel, ids = board_panel
     pending = ids['匿名待交付项目']
-    dispatch = QSignalSpy(panel.delivery_requested)
+    dispatch = QSignalSpy(panel.board_delivery_requested)
     monkeypatch.setattr(ProjectDeliveryDialog, 'exec', lambda *_: pytest.fail('Unexpected delivery dialog'))
     action = panel.project_board.lanes['待交付'].actions[pending]
     action.click()
-    assert dispatch.count() == 1 and dispatch.at(0) == [pending, None]
+    assert dispatch.count() == 1 and dispatch.at(0) == [pending]
     panel.service.confirm_delivery(pending, confirmed=True)
-    action.click()
-    assert dispatch.count() == 1
     panel.refresh()
     assert pending not in panel.project_board.lanes['待交付'].rows
     assert pending in panel.project_board.lanes['已完成'].rows
 
 
-def test_board_uses_single_archive_and_reports_alternatives_in_the_page(board_panel, tmp_path):
+def test_board_delivery_source_uses_single_archive_and_rejects_alternatives(board_panel, tmp_path):
+    from workbox.desktop.project_delivery_choice import resolve_board_delivery
+
     panel, ids = board_panel
     pending = ids['匿名待交付项目']
-    dispatch = QSignalSpy(panel.delivery_requested)
     path = tmp_path / '匿名待交付项目.zip'
 
     def import_version(text):
@@ -335,20 +340,14 @@ def test_board_uses_single_archive_and_reports_alternatives_in_the_page(board_pa
         return record['id']
 
     first_zip = import_version('匿名归档材料一')
-    action = panel.project_board.lanes['待交付'].actions[pending]
-    action.click()
-    assert not dispatch.count()
-    assert panel.notice.isVisible()
-    assert '项目详情' in panel.notice.text()
-    assert panel.project_board.isVisible()
+    with pytest.raises(ValueError, match='项目详情'):
+        resolve_board_delivery(panel.service, pending)
     workspace = Path(panel.service.workspaces.get_workspace(pending)['path'])
     (workspace / '匿名材料.txt').unlink()
-    action.click()
-    assert dispatch.count() == 1 and dispatch.at(0) == [pending, first_zip]
+    assert resolve_board_delivery(panel.service, pending) == first_zip
     assert import_version('匿名归档材料二') != first_zip
-    action.click()
-    assert dispatch.count() == 1
-    assert '项目详情' in panel.notice.text()
+    with pytest.raises(ValueError, match='项目详情'):
+        resolve_board_delivery(panel.service, pending)
 
 
 def test_advanced_delivery_linkage_opens_as_a_workbench_page(board_panel):
