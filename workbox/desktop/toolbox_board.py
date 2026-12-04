@@ -10,7 +10,10 @@ from PySide6.QtWidgets import (
 )
 
 from workbox.desktop.fluent_views import batch_progress_details, batch_progress_summary
-from workbox.desktop.theme import apply_scrollbar, font_scale_signal, scale_font_sizes, scaled_font_px, theme_signal, tokens
+from workbox.desktop.theme import (
+    DEFAULT_FONT_SCALE, apply_scrollbar, current_font_scale, font_scale_signal, scale_font_sizes,
+    scaled_font_px, theme_signal, tokens,
+)
 from workbox.projects.project_urgency import board_urgency
 
 
@@ -62,7 +65,7 @@ class ProjectTitle(QPushButton):
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
-        self.setMinimumHeight(scaled_font_px(34))
+        self.setMinimumHeight(34)
         self.setAccessibleName('，'.join(filter(None, (name, urgency, progress))))
         self.setAccessibleDescription('双击或按 Enter 查看详情，详情打开后单击可切换项目。')
         self.setToolTip(name + '\n双击查看详情，打开后单击切换'
@@ -484,16 +487,10 @@ class ProjectBoard(QWidget):
             self.columns.addWidget(lane, 1)
         self._apply_theme()
         theme_signal().connect(self._apply_theme)
-        font_scale_signal().connect(self._apply_font_scale)
-
-    def _apply_font_scale(self, *_):
-        self._apply_theme()
-        for lane in self.lanes.values():
-            for row in lane.rows.values():
-                row.setMinimumHeight(scaled_font_px(34))
+        font_scale_signal().connect(self._apply_theme)
 
     def _apply_theme(self, *_):
-        self.setStyleSheet(scale_font_sizes('''
+        style = scale_font_sizes('''
             QFrame#projectBoardLane {
                 background: %(subtle_surface)s; border: 1px solid %(border)s; border-radius: 6px;
             }
@@ -535,7 +532,14 @@ class ProjectBoard(QWidget):
             }
             QPushButton#projectBoardDeliver:hover { background: %(notice_bg)s; }
             QPushButton#projectBoardDeliver:disabled { color: %(disabled)s; background: %(disabled_bg)s; }
-        ''' % tokens()))
+        ''' % tokens())
+        if current_font_scale() != DEFAULT_FONT_SCALE:
+            # CSS owns the children's rendered heights; preserve the default rule verbatim.
+            style += f'''
+                QPushButton#projectBoardTitle {{ min-height: {scaled_font_px(26)}px; }}
+                QPushButton#projectBoardDeliver {{ min-height: {scaled_font_px(24)}px; }}
+            '''
+        self.setStyleSheet(style)
 
     def update_projects(self, projects, *, single_selection=False, original_batch_progress=None, batch_key=None):
         self._single_selection = single_selection
