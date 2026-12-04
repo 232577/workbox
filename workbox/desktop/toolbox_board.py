@@ -172,6 +172,7 @@ class ProjectLane(QFrame):
         self._signature = None
         self._reading_anchor = None
         self._resize_anchor = None
+        self._scroll_input_epoch = 0
         section = QVBoxLayout(self)
         section.setContentsMargins(7, 7, 7, 7)
         section.setSpacing(6)
@@ -191,7 +192,11 @@ class ProjectLane(QFrame):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         apply_scrollbar(self.scroll.verticalScrollBar())
         self.scroll.verticalScrollBar().valueChanged.connect(self._remember_scroll_anchor)
+        self.scroll.verticalScrollBar().actionTriggered.connect(self._scroll_action)
         section.addWidget(self.scroll, 1)
+
+    def _scroll_action(self, *_):
+        self._scroll_input_epoch += 1
 
     def _scroll_anchor(self):
         content = self.scroll.widget()
@@ -343,9 +348,11 @@ class ProjectLane(QFrame):
             if batch_info is not None:
                 batch_frame = QFrame()
                 batch_frame.setObjectName('projectBoardBatch')
+                batch_frame.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
                 target = QVBoxLayout(batch_frame)
                 target.setContentsMargins(5, 4, 5, 5)
                 target.setSpacing(4)
+                target.setAlignment(Qt.AlignTop)
                 group_title = _label('', 'projectBoardBatchTitle')
                 self._set_group_heading(batch_id, batch_frame, group_title, batch_headers[batch_id])
                 group_title.setWordWrap(True)
@@ -359,6 +366,7 @@ class ProjectLane(QFrame):
                 self.rows[pid] = title
                 if status == '待交付' and not archived:
                     row_widget = QWidget()
+                    row_widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
                     row = QHBoxLayout(row_widget)
                     row.setContentsMargins(0, 0, 0, 0)
                     row.setSpacing(4)
@@ -366,6 +374,7 @@ class ProjectLane(QFrame):
                     action.setObjectName('projectBoardDeliver')
                     action.setAccessibleName('交付 ' + name)
                     action.setCursor(Qt.PointingHandCursor)
+                    action.setFocusPolicy(Qt.TabFocus)
                     board.update_delivery_button(pid, action)
                     action.clicked.connect(lambda _checked=False, value=pid: board.delivery_requested.emit(value))
                     row.addWidget(title, 1)
@@ -425,6 +434,19 @@ class ProjectLane(QFrame):
         anchor = self._scroll_anchor()
         layout = content.layout()
         groups, headers = self._partition(entries)
+        if anchor and self._reading_anchor and anchor[0] == self._reading_anchor[0]:
+            # Queue feedback can reflow the viewport without moving the scrollbar.
+            # Keep the chosen card's last reading offset instead of that temporary geometry.
+            anchor = self._reading_anchor
+        if anchor is not None and anchor[0] not in keep:
+            old_batch = next(entry[-1][0] for entry in previous if entry[0] == anchor[0])
+            ordered = iter(self.rows)
+            for pid in ordered:
+                if pid == anchor[0]:
+                    break
+            same_group = {entry[0] for entry in groups.get(old_batch, ())}
+            successor = next((pid for pid in ordered if pid in same_group), None)
+            anchor = (successor, anchor[1]) if successor is not None else None
         for batch_id, (frame, label) in tuple(self._group_frames.items()):
             if batch_id not in groups:
                 self._group_frames.pop(batch_id)
@@ -445,12 +467,13 @@ class ProjectLane(QFrame):
         self.setAccessibleDescription(f'{len(entries)} 个项目')
         layout.activate()
         self._restore_scroll(anchor, fallback)
-        if anchor is not None and anchor[0] in keep:
+        if anchor is not None:
             bar = self.scroll.verticalScrollBar()
-            initial = bar.value()
+            epoch = self._scroll_input_epoch
 
             def settle_anchor():
-                if self._signature is entries and bar.value() == initial and not bar.isSliderDown():
+                if (self._signature is entries and self._scroll_input_epoch == epoch
+                        and not bar.isSliderDown()):
                     self._restore_scroll(anchor, fallback)
 
             QTimer.singleShot(0, self, settle_anchor)
@@ -533,6 +556,10 @@ class ProjectBoard(QWidget):
             QPushButton#projectBoardDeliver:hover { background: %(notice_bg)s; }
             QPushButton#projectBoardDeliver:disabled { color: %(disabled)s; background: %(disabled_bg)s; }
         ''' % tokens())
+        delivery_width = scaled_font_px(38)
+        style += f'''
+            QPushButton#projectBoardDeliver {{ min-width: {delivery_width}px; max-width: {delivery_width}px; }}
+        '''
         if current_font_scale() != DEFAULT_FONT_SCALE:
             # CSS owns the children's rendered heights; preserve the default rule verbatim.
             style += f'''
@@ -655,6 +682,7 @@ class ProjectBoard(QWidget):
                 viewport = lane.scroll.viewport()
                 bounds = QRect(title.mapTo(viewport, QPoint()), title.size())
                 if not viewport.rect().intersects(bounds):
+                    lane._scroll_action()
                     lane.scroll.ensureWidgetVisible(title, 0, 0)
                 title.setFocus(Qt.OtherFocusReason)
                 return True
