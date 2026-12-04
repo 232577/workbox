@@ -23,6 +23,7 @@ _MODES = ('light', 'dark', 'system')
 DEFAULT_FONT_SCALE = 100
 MIN_FONT_SCALE = 85
 MAX_FONT_SCALE = 110
+PROJECT_SCROLLBAR_WIDTH = 16
 _FONT_SIZE = re.compile(r'(\bfont(?:-size)?\s*:\s*(?:(?:normal|bold|[1-9]00)\s+)?)(\d+(?:\.\d+)?)(px|pt)\b')
 _UI_FONT_FAMILIES = (
     'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC',
@@ -400,6 +401,7 @@ QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed { bac
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; background: transparent; border: none; image: none; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; background: transparent; border: none; image: none; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QScrollBar[stableProjectScroll="true"]::handle:vertical:disabled { background: transparent; }
 QSplitter::handle { background: transparent; }
 QSplitter::handle:hover { background: %(hover)s; }
 QProgressBar { background: %(raised)s; color: %(ink)s; border: none; border-radius: 3px; text-align: center; }
@@ -755,6 +757,21 @@ def apply_scrollbar(bar):
         instance._scrollbars.add(bar)
         instance._apply_scrollbar(bar)
     return bar
+
+
+def configure_project_vertical_scroll(area):
+    # Keep the right gutter stable as project rows appear and disappear.
+    bar = area.verticalScrollBar()
+    if not bar.property('stableProjectScroll'):
+        bar.setProperty('stableProjectScroll', True)
+        # Always reserve the gutter, but do not paint a full-height thumb
+        # when the list fits. Only native range transitions touch this bar.
+        bar.rangeChanged.connect(lambda low, high: bar.setEnabled(low < high))
+    bar.setEnabled(bar.minimum() < bar.maximum())
+    bar.setFixedWidth(PROJECT_SCROLLBAR_WIDTH)
+    bar.setTracking(True)
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    return apply_scrollbar(bar)
 
 
 def theme_signal():

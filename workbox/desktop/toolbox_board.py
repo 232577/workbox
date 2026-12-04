@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 
 from workbox.desktop.fluent_views import batch_progress_details, batch_progress_summary
 from workbox.desktop.theme import (
-    DEFAULT_FONT_SCALE, apply_scrollbar, current_font_scale, font_scale_signal, scale_font_sizes,
+    DEFAULT_FONT_SCALE, configure_project_vertical_scroll, current_font_scale, font_scale_signal, scale_font_sizes,
     scaled_font_px, theme_signal, tokens,
 )
 from workbox.projects.project_urgency import board_urgency
@@ -190,7 +190,7 @@ class ProjectLane(QFrame):
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        apply_scrollbar(self.scroll.verticalScrollBar())
+        configure_project_vertical_scroll(self.scroll)
         self.scroll.verticalScrollBar().valueChanged.connect(self._remember_scroll_anchor)
         self.scroll.verticalScrollBar().actionTriggered.connect(self._scroll_action)
         section.addWidget(self.scroll, 1)
@@ -460,11 +460,18 @@ class ProjectLane(QFrame):
                 widget = self._group_rows.pop(pid)
                 self.rows.pop(pid)
                 self.actions.pop(pid, None)
-                widget.parentWidget().layout().removeWidget(widget)
+                frame = widget.parentWidget()
+                group_layout = frame.layout()
+                group_layout.removeWidget(widget)
                 widget.hide()
                 widget.deleteLater()
+                # The scroll gutter no longer changes width to trigger a resize.
+                # Refresh the group's size hint before laying out the next batch.
+                group_layout.invalidate()
+                frame.updateGeometry()
         self.count.setText(str(len(entries)))
         self.setAccessibleDescription(f'{len(entries)} 个项目')
+        layout.invalidate()
         layout.activate()
         self._restore_scroll(anchor, fallback)
         if anchor is not None:

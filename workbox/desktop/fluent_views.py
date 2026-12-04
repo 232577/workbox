@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyleOption
 from qfluentwidgets import ListWidget, SmoothMode, TableWidget
 from qfluentwidgets.components.widgets.list_view import ListItemDelegate
 from qfluentwidgets.components.widgets.table_view import TableItemDelegate
-from workbox.desktop.theme import font_scale_signal, scaled_font_px
+from workbox.desktop.theme import configure_project_vertical_scroll, font_scale_signal, scaled_font_px
 from workbox.desktop.ui_components import set_scalable_fluent_style
 
 
@@ -158,7 +158,7 @@ def configure_native_scroll(widget):
                 delattr(widget, name)
         widget.horizontalScrollBar().setStyleSheet('')
         widget._workbox_native_scroll = True
-    widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    configure_project_vertical_scroll(widget)
     widget.setHorizontalScrollBarPolicy(
         Qt.ScrollBarAsNeeded if isinstance(widget, TableWidget) else Qt.ScrollBarAlwaysOff)
     widget.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
