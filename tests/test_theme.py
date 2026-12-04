@@ -204,3 +204,134 @@ def test_system_color_changes_only_follow_in_system_mode(theme, qapp):
         assert events == ['dark', 'light', 'dark']
     finally:
         theme.manager().changed.disconnect(events.append)
+
+@pytest.mark.parametrize('invalid', [True, 85.0, '85', None, 90, [-1]])
+def test_invalid_font_preference_does_not_write_or_change_display(theme, invalid):
+    store = Settings('dark')
+    store.values['appearance_font_scale'] = invalid
+    theme.install_theme(store)
+    assert theme.current_font_scale() == 100
+    assert store.writes == []
+    with pytest.raises(ValueError, match='字号'):
+        theme.set_font_scale(invalid)
+
+
+def test_font_scale_updates_existing_windows_and_lists_without_losing_selection(theme, qapp):
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QLabel, QListWidgetItem, QStyleOptionViewItem
+    from workbox.desktop.fluent_views import (
+        PROJECT_DETAIL_ROLE, PROJECT_NAME_ROLE, ProjectListDelegate,
+        WorkbenchListWidget, WorkbenchTableWidget,
+    )
+    from workbox.desktop.ui_components import CheckBox, button
+
+    store = Settings('light')
+    theme.install_theme(store)
+    dialog = QDialog()
+    title = QLabel('标题', dialog)
+    title.setObjectName('pageTitle')
+    entries = WorkbenchListWidget(dialog)
+    entries.setItemDelegate(ProjectListDelegate(entries))
+    table = WorkbenchTableWidget(0, 1, dialog)
+    check = CheckBox('勾选', dialog)
+    action = button('交付')
+    action.setParent(dialog)
+    row = QListWidgetItem('项目验收')
+    row.setData(PROJECT_NAME_ROLE, '项目验收')
+    row.setData(PROJECT_DETAIL_ROLE, '待交付 · 材料完整')
+    entries.addItem(row)
+    entries.setCurrentItem(row)
+    index = entries.model().index(0, 0)
+    option = QStyleOptionViewItem()
+    option.rect = QRect(0, 0, 280, 80)
+    try:
+        dialog.show()
+        qapp.processEvents()
+        assert title.font().pixelSize() == 20
+        assert check.font().pixelSize() == 14
+        assert action.font().pixelSize() == 14
+        baseline_height = entries.itemDelegate().sizeHint(option, index).height()
+
+        theme.set_font_scale(85)
+        qapp.processEvents()
+        assert theme.current_font_scale() == 85
+        assert title.font().pixelSize() == 17
+        assert check.font().pixelSize() == 12
+        assert action.font().pixelSize() == 12
+        assert 'font-size: 10px' in table.styleSheet()
+        assert entries.itemDelegate().sizeHint(option, index).height() < baseline_height
+        assert entries.currentItem() is row and row.isSelected()
+        assert store.writes == [('appearance_font_scale', 85)]
+
+        theme.set_theme('dark')
+        theme.install_theme(store)
+        assert theme.current_mode() == 'dark'
+        assert theme.current_font_scale() == 85
+        assert title.font().pixelSize() == 17
+        assert store.writes == [('appearance_font_scale', 85), ('appearance_theme', 'dark')]
+
+        theme.set_font_scale(110)
+        assert title.font().pixelSize() == 22
+        assert entries.currentItem() is row
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_failed_font_preference_save_keeps_style_and_emits_no_signal(theme, qapp):
+    store = Settings()
+    theme.install_theme(store)
+    previous = qapp.styleSheet()
+    events = []
+    signal = theme.font_scale_signal()
+    signal.connect(events.append)
+    try:
+        store.fail = True
+        with pytest.raises(OSError, match='保存失败'):
+            theme.set_font_scale(85)
+        assert theme.current_font_scale() == 100
+        assert qapp.styleSheet() == previous
+        assert store.writes == [] and events == []
+    finally:
+        signal.disconnect(events.append)
+
+
+def test_font_css_scaling_does_not_change_geometry_or_colors(theme):
+    css = 'QWidget { font-size: 14px; min-height: 14px; color: #123456; }'
+    assert theme.scale_font_sizes(css, 100) == css
+    assert theme.scale_font_sizes(css, 85) == css.replace('font-size: 14px', 'font-size: 12px')
+
+
+def test_settings_font_action_persists_in_sqlite_without_refreshing_projects(theme, qapp, tmp_path, monkeypatch):
+    from workbox.desktop.compact_ui import CompactPanel
+    from workbox.desktop.desktop_service import DesktopService
+
+    db_path = tmp_path / 'font-workbox.db'
+    service = DesktopService(db_path)
+    theme.install_theme(service)
+    panel = CompactPanel(service)
+    try:
+        assert panel.font_scale_actions[100].isChecked()
+        refresh_calls = []
+        monkeypatch.setattr(panel, 'refresh', lambda *args, **kwargs: refresh_calls.append(True))
+        appearance = next(a.menu() for a in panel.advanced_menu.actions() if a.text() == '外观')
+        font_menu = next(a.menu() for a in appearance.actions() if a.text() == '界面字号')
+        assert [a.text() for a in font_menu.actions()] == ['紧凑（85%）', '默认（100%）', '大字号（110%）']
+        font_menu.actions()[0].trigger()
+        qapp.processEvents()
+        assert panel.font_scale_actions[85].isChecked()
+        assert not refresh_calls
+        reopened = DesktopService(db_path)
+        assert reopened.get_setting('appearance_font_scale') == 85
+        theme.install_theme()
+        assert theme.current_font_scale() == 100
+        theme.install_theme(reopened)
+        assert theme.current_font_scale() == 85
+        assert reopened.db.counts() == {'projects': 0, 'batches': 0, 'zips': 0}
+        with pytest.raises(ValueError, match='字号'):
+            reopened.set_setting('appearance_font_scale', True)
+        assert reopened.get_setting('appearance_font_scale') == 85
+    finally:
+        panel.document_pane.shutdown()
+        panel.close()
+        panel.deleteLater()
