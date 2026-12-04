@@ -40,7 +40,7 @@ if(BUILD_TESTING)
     target_link_libraries(project_store_test PRIVATE workbox_project_store)
     add_test(NAME cpp_project_store_contract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py"
-                --test "$<TARGET_FILE:project_store_test>")
+                --test "$<TARGET_FILE:project_store_test>" --verify-native-save)
     if(WORKBOX_CPP_BUILD_GUI)
         find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
         add_executable(original_site_snapshot_test tests/original_site_snapshot_test.cpp)

@@ -65,7 +65,48 @@ def create_fixture(path: Path, extra_projects: int = 0) -> None:
             VALUES (4,'匿名测试已交件','Sample 测试批次','manual-zip',1,'fixture-archive.zip')""")
 
 
-def run_test(executable: Path, extra_projects: int) -> None:
+def verify_round_trip(source: Path) -> None:
+    """Compare native restart checkpoints with the existing Python status workflow."""
+    expected = source.with_name("python-parity.db")
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(expected)) as copy:
+        original.backup(copy)
+    python_store = Database(expected)
+    python_store.bulk_update_projects([1, 3], status="开发中", confirmed_delivered_ids=[])
+    python_store.bulk_update_projects([1, 4], status="待交付", confirmed_delivered_ids=[4])
+
+    # Compare the complete logical database, not file layout or the clock time
+    # at which the two processes committed. Only the three edited rows differ in time.
+    def snapshot(connection: sqlite3.Connection) -> list[str]:
+        connection.execute("UPDATE projects SET updated_at=created_at WHERE id IN (1,3,4)")
+        return list(connection.iterdump())
+
+    for folder in ("native-trial-checkpoint", "native-trial-rollback"):
+        checkpoint = source.parent / folder / "workbox-trial.db"
+        # Use the production Python reader to reopen a disposable native save.
+        if not checkpoint.is_file():
+            raise AssertionError(f"Missing native checkpoint: {folder}")
+        # Compare before the Python constructor can repair or migrate a missing object.
+        with closing(sqlite3.connect(checkpoint)) as actual, closing(sqlite3.connect(expected)) as baseline:
+            if actual.execute("PRAGMA user_version").fetchone() != baseline.execute("PRAGMA user_version").fetchone():
+                raise AssertionError(f"Database version did not survive the native checkpoint: {folder}")
+            if actual.execute("PRAGMA integrity_check").fetchall()[0][0] != "ok":
+                raise AssertionError(f"Integrity check failed: {folder}")
+            if actual.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise AssertionError(f"Foreign keys did not survive the native checkpoint: {folder}")
+            # Normalize in independent in-memory copies; leave saved bytes intact.
+            with closing(sqlite3.connect(":memory:")) as actual_memory, closing(
+                sqlite3.connect(":memory:")
+            ) as baseline_memory:
+                actual.backup(actual_memory)
+                baseline.backup(baseline_memory)
+                if snapshot(actual_memory) != snapshot(baseline_memory):
+                    raise AssertionError(f"Python and C++ disagree on the saved schema or rows: {folder}")
+        with Database(checkpoint).connect() as reopened:
+            if reopened.execute("SELECT status FROM projects WHERE id = 4").fetchone()[0] != "待交付":
+                raise AssertionError(f"Python could not read the saved project status: {folder}")
+
+
+def run_test(executable: Path, extra_projects: int, verify_native_save: bool) -> None:
     with TemporaryDirectory(prefix="workbox-cpp-") as folder:
         source = Path(folder) / "匿名项目.db"
         create_fixture(source, extra_projects)
@@ -80,6 +121,8 @@ def run_test(executable: Path, extra_projects: int) -> None:
         subprocess.run([str(executable), str(source), str(incompatible), str(legacy)], check=True)
         if sha256(source.read_bytes()).digest() != before:
             raise AssertionError("The prototype modified its input database.")
+        if verify_native_save:
+            verify_round_trip(source)
 
 
 if __name__ == "__main__":
@@ -87,10 +130,11 @@ if __name__ == "__main__":
     parser.add_argument("path", type=Path, nargs="?")
     parser.add_argument("--extra-projects", type=int, default=0)
     parser.add_argument("--test", type=Path)
+    parser.add_argument("--verify-native-save", action="store_true")
     args = parser.parse_args()
     if args.test and args.path is None and args.extra_projects >= 0:
-        run_test(args.test, args.extra_projects)
-    elif args.path and args.test is None and args.extra_projects >= 0:
+        run_test(args.test, args.extra_projects, args.verify_native_save)
+    elif args.path and args.test is None and not args.verify_native_save and args.extra_projects >= 0:
         create_fixture(args.path, args.extra_projects)
     else:
         parser.error("Specify a fresh fixture path or --test with a C++ test executable.")
