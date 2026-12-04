@@ -161,6 +161,42 @@ class ProjectTitle(QPushButton):
         super().mouseMoveEvent(event)
 
 
+class ProjectBatchLayout(QVBoxLayout):
+    """Pack batch cards by their own wrapped heights, without sharing spare pixels."""
+
+    def _measure(self, width):
+        left, top, right, bottom = self.getContentsMargins()
+        width = max(0, width - left - right)
+        items = []
+        for index in range(self.count()):
+            item = self.itemAt(index)
+            if item is None or item.isEmpty():
+                continue
+            height = item.heightForWidth(width) if item.hasHeightForWidth() else -1
+            if height < 0:
+                height = item.sizeHint().height()
+            items.append((item, max(item.minimumSize().height(), height)))
+        return left, top, bottom, width, items
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        _, top, bottom, _, items = self._measure(width)
+        return top + bottom + sum(height for _, height in items) + self.spacing() * max(0, len(items) - 1)
+
+    def minimumHeightForWidth(self, width):
+        return self.heightForWidth(width)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        left, top, _, width, items = self._measure(rect.width())
+        y = rect.y() + top
+        for item, height in items:
+            item.widget().setGeometry(QRect(rect.x() + left, y, width, height))
+            y += height + self.spacing()
+
+
 class ProjectLane(QFrame):
     def __init__(self, title):
         super().__init__()
@@ -516,10 +552,9 @@ class ProjectLane(QFrame):
                 batch_frame = QFrame()
                 batch_frame.setObjectName('projectBoardBatch')
                 batch_frame.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-                target = QVBoxLayout(batch_frame)
+                target = ProjectBatchLayout(batch_frame)
                 target.setContentsMargins(5, 4, 5, 5)
                 target.setSpacing(4)
-                target.setAlignment(Qt.AlignTop)
                 group_title = _label('', 'projectBoardBatchTitle')
                 self._set_group_heading(batch_id, batch_frame, group_title, batch_headers[batch_id])
                 group_title.setWordWrap(True)
