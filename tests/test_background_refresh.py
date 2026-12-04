@@ -93,7 +93,7 @@ def test_idle_scan_backs_off_but_detected_zip_restores_fast_checks(controller, t
     assert controller.monitor_timer.interval() == 2000
 
 
-def test_hidden_launch_does_not_restore_team_page_until_panel_is_opened(qapp, tmp_path, monkeypatch):
+def test_hidden_launch_restores_saved_site_session_without_opening_panel(qapp, tmp_path, monkeypatch):
     from workbox.team_delivery.application import IntakeController
     from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
 
@@ -105,7 +105,8 @@ def test_hidden_launch_does_not_restore_team_page_until_panel_is_opened(qapp, tm
         assert controller.start()
         assert controller.orb.isVisible() and not controller.panel.isVisible()
         qapp.processEvents()
-        assert restored == []
+        assert restored == [controller.panel.team_controller]
+        assert not controller.panel.isVisible()
         assert controller.monitor_timer.isActive()
         assert controller.show_panel()
         assert controller.show_panel()

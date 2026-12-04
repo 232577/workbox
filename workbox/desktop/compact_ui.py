@@ -1104,8 +1104,7 @@ class CompactPanel(DropSurface, QWidget):
         if not self.business_page_busy():
             self.scan_requested.emit()
 
-    def restore_team_start_page(self, *, defer_original_login=False):
-        """Restore the configured page; defer opening a saved web session when hidden."""
+    def restore_team_start_page(self):
         from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
         from workbox.team_delivery.original_login_store import OriginalLoginStoreError
 
@@ -1119,9 +1118,7 @@ class CompactPanel(DropSurface, QWidget):
             saved_original = (directory / ORIGINAL_PROFILE_NAME).is_dir()
             configured = (directory / 'workbox-url.txt').is_file()
         except OSError:
-            return False
-        if defer_original_login and (credential is not None or saved_original):
-            return True
+            return
         if credential is not None:
             if self._prepare_team_delivery():
                 controller = self.team_controller
@@ -1132,7 +1129,6 @@ class CompactPanel(DropSurface, QWidget):
                 QTimer.singleShot(0, controller, controller.resume_original_session)
         elif configured:
             self.open_team_delivery()
-        return False
 
     def _original_login_store(self):
         from workbox.team_delivery.application import LIVE_SITE_URL
