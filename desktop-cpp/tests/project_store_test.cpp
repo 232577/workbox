@@ -165,6 +165,15 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
     try {
+        if (argc == 3 && std::filesystem::path(argv[1]) == "--historical-checkpoint") {
+            const std::filesystem::path source(argv[2]);
+            ProjectStore historical(source);
+            check(projectIds(historical.listProjects()) == std::vector<Id>{2, 1},
+                  "The previous release sample must show both projects.");
+            historical.setProjectStatus(std::array<Id, 1>{2}, Status::active);
+            historical.saveTrialCopy(source.parent_path() / "historical-output");
+            return 0;
+        }
         if (argc != 7) {
             throw std::runtime_error("Pass the current, invalid, legacy-view, broken-link, unversioned, and future fixtures.");
         }
