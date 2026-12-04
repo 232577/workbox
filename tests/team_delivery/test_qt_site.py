@@ -7,11 +7,11 @@ from threading import Thread
 from time import monotonic, sleep
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWebEngineCore import QWebEngineScript
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from workbox.team_delivery.contracts import ActionUncertain, GatewayError, Stage
 from workbox.team_delivery.qt_site import QtSiteGateway, QtSiteSession
@@ -162,7 +162,7 @@ def site():
         def do_GET(self):
             history.append(('GET', self.path, None))
             if self.path == '/':
-                self.reply(_PAGE, 'text/html; charset=utf-8')
+                self.reply(_PAGE, 'text/html; charset=utf-8', 503 if 'fail-home' in failures else 200)
             elif self.path == '/api/me':
                 self.reply({'user': user})
             elif self.path == '/api/state':
@@ -444,6 +444,97 @@ def test_session_stays_offline_until_open_and_background_reads_only_own_projects
     user['account'] = 'replacement'
     switched = execute(worker, gateway.poll_snapshot)
     assert switched.account != first.account and switched.tasks == ()
+
+
+def test_original_window_shows_and_recovers_from_failed_loading(site):
+    session, gateway, worker, _, _, history, failures = site
+    failures.add('fail-home')
+    execute(worker, gateway.open_login)
+    status = session.window.findChild(QLabel, 'originalSiteStatus')
+    retry = session.window.findChild(QPushButton, 'originalSiteRetry')
+    until(lambda: status is not None and status.isVisible() and retry.isEnabled() and retry.text() == '重试')
+    assert '加载失败' in status.text()
+    failures.remove('fail-home')
+    retry.click()
+    until(lambda: not status.isVisible())
+    until(lambda: page_script(session.page, "document.getElementById('who')?.textContent.includes('Alias')"))
+    assert [entry[1] for entry in history].count('/') == 2
+    assert not writes(history)
+
+
+def test_original_window_reopen_reloads_terminated_renderer_without_resetting_profile(site):
+    session, gateway, worker = open_site(site)
+    window, page, profile = session.window, session.page, session.page.profile()
+    # PySide 6.8 cannot emit this enum from Python; exercise the production signal callback.
+    session._original_renderer_terminated()
+    status = window.findChild(QLabel, 'originalSiteStatus')
+    assert status is not None and status.isVisible() and '渲染' in status.text()
+    window.close()
+    execute(worker, gateway.open_login)
+    assert session.window is window and session.page is page and session.page.profile() is profile
+    until(lambda: not status.isVisible())
+    assert [entry[1] for entry in site[5]].count('/') == 2
+    assert not writes(site[5])
+
+
+def test_original_site_toolbar_does_not_take_webpage_space():
+    app = QApplication.instance() or QApplication([])
+    window = QWidget()
+    window.resize(1060, 720)
+    session = QtSiteSession('https://zheshijia.dpdns.org', window)
+    layout = QVBoxLayout(window)
+    layout.setContentsMargins(0, 0, 0, 0)
+    session._add_original_site_toolbar(window, layout)
+    layout.addWidget(QWidget(window))  # Stand-in for the expanding web view.
+    session.window = window
+    try:
+        session._show_load_status('')
+        window.show()
+        app.processEvents()
+        bar = window.findChild(QWidget, 'originalSiteStatusBar')
+        assert bar.height() <= bar.sizeHint().height() + 2
+    finally:
+        session.close()
+
+
+def test_original_site_manual_reload_reports_recovery_for_immediate_sync():
+    app = QApplication.instance() or QApplication([])
+
+    class Page(QObject):
+        loadFinished = Signal(bool)
+
+        def load(self, url):
+            self.loaded = url
+
+        def url(self):
+            return self.loaded
+
+    session = QtSiteSession('https://zheshijia.dpdns.org', app)
+    page = Page()
+    session.page = page
+    signal = QSignalSpy(session.restored)
+    try:
+        session._reload_original_home()
+        assert page.loaded == QUrl(session.origin + '/')
+        page.loadFinished.emit(True)
+        assert signal.count() == 1 and signal.at(0) == [True]
+    finally:
+        session.page = None
+        session.close()
+
+
+def test_original_window_can_reload_when_browser_reports_success(site):
+    session, _, _ = open_site(site)
+    page = session.page
+    button = session.window.findChild(QPushButton, 'originalSiteRetry')
+    until(lambda: button is not None and button.isVisible() and button.isEnabled())
+    assert button.text() == '重新加载'
+    bar = session.window.findChild(QWidget, 'originalSiteStatusBar')
+    assert bar.height() <= bar.sizeHint().height() + 2
+    button.click()
+    until(lambda: len([entry for entry in site[5] if entry[1] == '/']) == 2 and button.isEnabled())
+    assert session.page is page
+    assert not writes(site[5])
 
 
 def test_original_site_window_is_independent_and_reopens_same_session(site):

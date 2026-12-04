@@ -85,6 +85,8 @@ class ProjectTitle(QPushButton):
             for caption, style in ((urgency, 'projectBoardUrgency'), (progress, 'projectBoardProgress')):
                 if caption:
                     badge = _label(caption, style)
+                    if style == 'projectBoardUrgency':
+                        badge.setProperty('urgencyLevel', {'非常紧急': 'critical', '比较紧急': 'high'}.get(caption, 'local'))
                     badge.setAttribute(Qt.WA_TransparentForMouseEvents)
                     badges.addWidget(badge, 0, Qt.AlignRight)
             row.addLayout(badges)
@@ -297,7 +299,7 @@ class ProjectLane(QFrame):
                     action.setObjectName('projectBoardDeliver')
                     action.setAccessibleName('交付 ' + name)
                     action.setCursor(Qt.PointingHandCursor)
-                    action.setEnabled(not board.busy)
+                    board.update_delivery_button(pid, action)
                     action.clicked.connect(lambda _checked=False, value=pid: board.delivery_requested.emit(value))
                     row.addWidget(title, 1)
                     row.addWidget(action, 0, Qt.AlignVCenter)
@@ -336,6 +338,7 @@ class ProjectBoard(QWidget):
         self._detail_widget = None
         self._detail_lane = None
         self.busy = False
+        self._pending_deliveries = frozenset()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(5)
@@ -364,8 +367,14 @@ class ProjectBoard(QWidget):
             QLabel#projectBoardBatchTitle { font-size: 12px; font-weight: 600; color: %(muted)s; }
             QLabel#projectBoardName { font-size: 13px; }
             QLabel#projectBoardUrgency {
-                background: %(warning_bg)s; color: %(state_pending)s; font-size: 11px;
+                background: %(info_bg)s; color: %(state_working)s; font-size: 11px;
                 border-radius: 3px; padding: 1px 3px;
+            }
+            QLabel#projectBoardUrgency[urgencyLevel="high"] {
+                background: %(warning_bg)s; color: %(state_pending)s;
+            }
+            QLabel#projectBoardUrgency[urgencyLevel="critical"] {
+                background: %(error_bg)s; color: %(error)s;
             }
             QLabel#projectBoardProgress {
                 background: %(notice_bg)s; color: %(ink)s; font-size: 11px;
@@ -510,7 +519,14 @@ class ProjectBoard(QWidget):
         if self.focus_project(project_id):
             self.context_requested.emit(project_id, position)
 
-    def set_busy(self, busy):
+    def update_delivery_button(self, project_id, action):
+        pending = project_id in self._pending_deliveries
+        action.setEnabled(not self.busy and not pending)
+        action.setText('排队中' if pending else '交付')
+        action.setToolTip('交付已在后台处理或排队' if pending else '')
+
+    def set_busy(self, busy, pending_deliveries=frozenset()):
         self.busy = busy
-        for action in self.lanes['待交付'].actions.values():
-            action.setEnabled(not busy)
+        self._pending_deliveries = pending_deliveries
+        for pid, action in self.lanes['待交付'].actions.items():
+            self.update_delivery_button(pid, action)

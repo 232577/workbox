@@ -1,4 +1,28 @@
+# WorkBox 工作箱 1.0.0 正式安装版 · 2026-12-01 r1
+
+- 构建 v1.0.0.20261201.1，来源提交 0a125c91b6b91dfb44fe63182f2f24c41e86b8d6。
+- 原站页面加载失败或显示异常时，可在 WorkBox 窗口重新加载，不必退出工作箱。
+- 本次更新提供完整安装包，不提供增量包。
+
+- 完整安装包 WorkBox-1.0.0-Setup-x64-20261201-r1.exe，135,460,542 字节。
+- 安装包 SHA-256 172cdde615dbc03a3848f7221817535b3229ed3188c3851a2a7115fa16f10db4。
+- 主程序 SHA-256 9c7e778855c0e597187a50e90e072214021888bb0cd85b2a0291300ba330aac0。
+- [Windows 构建记录](https://github.com/232577/workbox/actions/runs/46633232212) · [安装和升级验收](https://github.com/232577/workbox/actions/runs/46644985321)
+
+---
+
 [在 GitHub 查看最新正式版](https://github.com/232577/workbox/releases/latest)
+
+# WorkBox 工作箱 1.0.0 正式安装版 · 2026-11-30 r9010
+
+构建 `v1.0.0.20261130.9010` 来自提交 `9038fd341ceba42cf1b08042465652c4e1509443`。
+
+- 详情打开后，单击另一个项目即可切换。保留首次双击打开和 Ctrl、Shift 多选。
+- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261130-r9010.exe`，135,451,612 字节，SHA-256 `47714111bfc18e4a10caa98094d725e4b41ce7aea131e5556c14a55b56228ab7`。
+- r9009 可使用对应的增量包，完整安装包仍可用。主程序 SHA-256 `49629513217f33d9a167e8fbd7fdc45ae8591d7aa17add0c359a7c7803efbed7`。
+- [Windows 构建记录](https://github.com/232577/workbox/actions/runs/46408976008) · [安装和升级验收](https://github.com/232577/workbox/actions/runs/46418377406)
+
+---
 
 # WorkBox 工作箱 1.0.0 正式安装版 · 2026-11-30 r9009
 

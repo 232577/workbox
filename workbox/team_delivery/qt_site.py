@@ -16,7 +16,7 @@ from PySide6.QtWebEngineCore import (
     QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 from shiboken6 import delete
 
 from workbox.team_delivery.contracts import Account, ActionUncertain, GatewayError, Snapshot, Stage, Task
@@ -337,6 +337,37 @@ class QtSiteSession(QObject):
         page = self.page
         if page is not None and not self._closed:
             self._restore_failed = not loaded or _origin_key(page.url()) != _origin_key(QUrl(self.origin))
+            self._show_load_status('原站加载失败。请重试，或暂时用浏览器打开原站。'
+                                   if self._restore_failed else '', retry=self._restore_failed)
+
+    def _show_load_status(self, message, *, retry=False):
+        if self.window is None:
+            return
+        bar = self.window.findChild(QWidget, 'originalSiteStatusBar')
+        status = bar.findChild(QLabel, 'originalSiteStatus')
+        status.setText(message)
+        status.setVisible(bool(message))
+        button = bar.findChild(QPushButton, 'originalSiteRetry')
+        button.setText('重试' if retry else '重新加载')
+        button.setEnabled(not self._initial_load_pending)
+
+    @Slot()
+    def _reload_original_home(self):
+        if self._closed or self.page is None or self._initial_load_pending:
+            return
+        self._restore_failed = False
+        self._initial_load_pending = True
+        self._show_load_status('正在重新加载原站…')
+        self.page.loadFinished.connect(self._restore_finished, Qt.ConnectionType.SingleShotConnection)
+        self.page.load(QUrl(self.origin + '/'))
+
+    def _original_renderer_terminated(self, *_args):
+        if self._closed or self.page is None:
+            return
+        self._initial_load_pending = False
+        self._restore_failed = True
+        self._identity_changed()
+        self._show_load_status('原站网页渲染已停止。请重试，或暂时用浏览器打开原站。', retry=True)
 
     def _new_window(self, *, restoring=False):
         profile = self._new_profile()
@@ -347,9 +378,10 @@ class QtSiteSession(QObject):
         window.resize(1060, 720)
         layout = QVBoxLayout(window)
         layout.setContentsMargins(0, 0, 0, 0)
+        self._add_original_site_toolbar(window, layout)
         view = QWebEngineView(window)
         view.setAccessibleName('这是家原站')
-        layout.addWidget(view)
+        layout.addWidget(view, 1)
 
         interceptor = _OriginRequests(self.origin, profile, self._pair_guard, self)
         interceptor.auth_changed.connect(self._cancel_obsolete_identity_jobs, Qt.ConnectionType.QueuedConnection)
@@ -366,13 +398,30 @@ class QtSiteSession(QObject):
         page.loadStarted.connect(self._identity_changed)
         finish_load = self._restore_finished if restoring else self._remember_initial_load
         page.loadFinished.connect(finish_load, Qt.ConnectionType.SingleShotConnection)
-        page.renderProcessTerminated.connect(lambda *_args: self._identity_changed())
+        page.renderProcessTerminated.connect(self._original_renderer_terminated)
         view.setPage(page)
         self.page, self.window, self._profile, self._requests = page, window, profile, interceptor
         with self._lock:
             self._opened = True
         self._initial_load_pending = True
+        self._show_load_status('正在加载原站…')
         page.load(QUrl(self.origin + '/'))
+
+    def _add_original_site_toolbar(self, window, layout):
+        bar = QWidget(window)
+        bar.setObjectName('originalSiteStatusBar')
+        bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        status_layout = QHBoxLayout(bar)
+        status = QLabel(bar)
+        status.setObjectName('originalSiteStatus')
+        status.setWordWrap(True)
+        retry = QPushButton('重试', bar)
+        retry.setObjectName('originalSiteRetry')
+        retry.clicked.connect(self._reload_original_home)
+        status_layout.addWidget(status)
+        status_layout.addStretch(1)
+        status_layout.addWidget(retry)
+        layout.addWidget(bar)
 
     def _show_window(self):
         if self.window.isMinimized():
@@ -403,10 +452,7 @@ class QtSiteSession(QObject):
                 if self.page is None:
                     self._new_window()
                 elif self._restore_failed:
-                    self._restore_failed = False
-                    self._initial_load_pending = True
-                    self.page.loadFinished.connect(self._remember_initial_load, Qt.ConnectionType.SingleShotConnection)
-                    self.page.load(QUrl(self.origin + '/'))
+                    self._reload_original_home()
                 wait_for_page(self.page)
             except (OSError, RuntimeError):
                 self._finish_saved_login(key, 'unavailable')
@@ -545,10 +591,7 @@ class QtSiteSession(QObject):
                 if self.window is None:
                     self._new_window()
                 elif self._restore_failed:
-                    self._restore_failed = False
-                    self._initial_load_pending = True
-                    self.page.loadFinished.connect(self._remember_initial_load, Qt.ConnectionType.SingleShotConnection)
-                    self.page.load(QUrl(self.origin + '/'))
+                    self._reload_original_home()
             except (OSError, RuntimeError):
                 self._finish(job, error='origin')
                 return

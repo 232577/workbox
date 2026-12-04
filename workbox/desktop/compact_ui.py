@@ -32,7 +32,6 @@ from workbox.desktop.fluent_views import (WorkbenchListWidget, WorkbenchTableWid
                           PROJECT_DETAIL_ROLE, PROJECT_BATCH_MARKERS_ROLE)
 from workbox.projects.database import STATUSES
 from workbox.desktop.project_date_filter import ProjectDateFilter
-from workbox.desktop.project_delivery_choice import resolve_board_delivery
 from workbox.desktop.toolbox_board import ProjectBoard
 from workbox.desktop.floating import DropSurface
 from workbox.projects.parser import ParsedProject
@@ -334,6 +333,7 @@ class CompactPanel(DropSurface, QWidget):
     state_requested = Signal(int, str)
     urgent_requested = Signal(int, bool)
     delivery_requested = Signal(int, object)
+    board_delivery_requested = Signal(int)
     delivery_linkage_save_requested = Signal(str, str)
     delivery_linkage_retry_requested = Signal(int, str)
     board_file_drag_requested = Signal(int, object)
@@ -370,6 +370,9 @@ class CompactPanel(DropSurface, QWidget):
         self.service = service
         self.window_shortcut = None
         self.busy = False
+        self._delivery_queue_open = False
+        self._delivery_pending = frozenset()
+        self._delivery_failures = ()
         self.refreshing = False
         self._project_read_error = ''
         self._storage_notice = ''
@@ -532,6 +535,10 @@ class CompactPanel(DropSurface, QWidget):
         self._notice_timer.setInterval(6500)
         self._notice_timer.timeout.connect(lambda: self.show_notice(''))
         layout.addWidget(self.notice)
+        self.delivery_queue_status = button('')
+        self.delivery_queue_status.hide()
+        self.delivery_queue_status.clicked.connect(self._show_delivery_queue_details)
+        layout.addWidget(self.delivery_queue_status)
         self.tabs = QTabWidget()
         self.tabs.setObjectName('workbenchPages')
         self.tabs.tabBar().hide()
@@ -1003,6 +1010,7 @@ class CompactPanel(DropSurface, QWidget):
         self.bulk_select_all_button.clicked.connect(self.select_all_projects)
         self.clear_selection_button.clicked.connect(self.clear_project_selection)
         self.bulk_apply.clicked.connect(self.apply_bulk)
+        self.bulk_action.currentIndexChanged.connect(self.update_actions)
         self.link_button.clicked.connect(self.link_package)
         self.receipt_list.itemSelectionChanged.connect(self.update_actions)
         self.review_button.clicked.connect(self.review_text)
@@ -1864,8 +1872,10 @@ class CompactPanel(DropSurface, QWidget):
 
     def update_actions(self, *_):
         project = self.current_project
+        can_deliver = bool(project) and self._can_queue_delivery((project['id'],)) \
+            and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason', 'merged_into_id'))
         self.project_actions_button.setVisible(project is not None)
-        self.project_actions_button.setEnabled(project is not None and not self.busy)
+        self.project_actions_button.setEnabled(bool(project) and (not self.busy or can_deliver))
         editable = bool(project) and not self.busy and not project.get('archived_at') \
             and not project.get('deleted_at') and not project.get('block_reason') \
             and project.get('merged_into_id') is None
@@ -1875,7 +1885,7 @@ class CompactPanel(DropSurface, QWidget):
             and bool(project.get('workspace') or editable))
         self.confirm_delivery_button.setVisible(bool(project) and project['status'] == '待交付'
             and not project.get('archived_at') and not project.get('deleted_at'))
-        self.confirm_delivery_button.setEnabled(editable)
+        self.confirm_delivery_button.setEnabled(can_deliver)
         self.material_check_button.setEnabled(bool(project) and not self.busy
             and not project.get('deleted_at') and not project.get('block_reason')
             and project.get('merged_into_id') is None)
@@ -1892,16 +1902,20 @@ class CompactPanel(DropSurface, QWidget):
         self.bulk_tools_button.setAccessibleDescription(self.selection_count.toolTip())
         deleted_view = self.archive_filter.currentData() == 'deleted'
         bulk_allowed = not self.busy and not deleted_view
+        bulk_delivery_allowed = not deleted_view and self._can_queue_delivery(selected_ids)
+        bulk_menu_allowed = bulk_allowed or bulk_delivery_allowed
         has_bulk_selection = count > 1 and not deleted_view
         self.project_selection_tools.setCurrentWidget(
             self.bulk_tools_button if has_bulk_selection else self.select_all_button)
-        self.bulk_tools_button.setEnabled(bulk_allowed)
-        self.bulk_select_all_button.setEnabled(bulk_allowed and count < total)
-        if not has_bulk_selection or not bulk_allowed:
+        self.bulk_tools_button.setEnabled(bulk_menu_allowed)
+        self.bulk_select_all_button.setEnabled(bulk_menu_allowed and count < total)
+        if not has_bulk_selection or not bulk_menu_allowed:
             self.bulk_bar.hide()
-        self.select_all_button.setEnabled(bulk_allowed and total > 0)
-        self.bulk_apply.setEnabled(bool(count) and count <= 500 and bulk_allowed)
-        self.bulk_action.setEnabled(bulk_allowed)
+        self.select_all_button.setEnabled((not self.busy or self._delivery_queue_open) and not deleted_view and total > 0)
+        chosen_delivery = self.bulk_action.currentData() == 'deliver'
+        self.bulk_apply.setEnabled(bool(count) and count <= 500 and
+                                   (bulk_delivery_allowed if chosen_delivery else bulk_allowed))
+        self.bulk_action.setEnabled(bulk_menu_allowed)
         type_editable = bulk_allowed and 1 <= count <= 500 and hasattr(self.service, 'set_project_types')
         if type_editable:
             # 按钮状态复用列表快照；执行修改时仍逐项核对当前项目并由服务层校验。
@@ -1927,12 +1941,42 @@ class CompactPanel(DropSurface, QWidget):
 
     def set_busy(self, busy):
         self.busy = busy
-        self.project_board.set_busy(busy)
+        self.project_board.set_busy(busy and not self._delivery_queue_open, self._delivery_pending)
         self.cancel_button.setVisible(busy)
         self.update_actions()
 
-    def _action_project(self, project_id, *, editable=False):
-        if self.busy:
+    def set_delivery_queue_state(self, is_open, pending, failures):
+        if (is_open, pending, failures) == (self._delivery_queue_open, self._delivery_pending, self._delivery_failures):
+            return
+        self._delivery_queue_open, self._delivery_pending, self._delivery_failures = is_open, pending, failures
+        self.project_board.set_busy(self.busy and not is_open, pending)
+        parts = []
+        if pending:
+            parts.append(f'{len(pending)} 项交付处理中或排队')
+        if failures:
+            parts.append(f'{len(failures)} 项交付失败 · 查看详情')
+        caption = '；'.join(parts)
+        self.delivery_queue_status.setText(caption)
+        self.delivery_queue_status.setToolTip('\n'.join(failures) or caption)
+        self.delivery_queue_status.setEnabled(bool(failures))
+        self.delivery_queue_status.setVisible(bool(parts))
+        self.update_actions()
+
+    def _show_delivery_queue_details(self):
+        if self._delivery_failures:
+            with transient_dialog(QMessageBox(self)) as dialog:
+                dialog.setWindowTitle('交付失败详情')
+                dialog.setTextFormat(Qt.PlainText)
+                dialog.setText('下列项目未确认交付。请解决原因后重新点击交付。')
+                dialog.setDetailedText('\n\n'.join(self._delivery_failures))
+                dialog.exec()
+
+    def _can_queue_delivery(self, ids):
+        return (bool(ids) and (not self.busy or self._delivery_queue_open)
+                and not self._delivery_pending.intersection(ids))
+
+    def _action_project(self, project_id, *, editable=False, queue_delivery=False):
+        if (queue_delivery and not self._can_queue_delivery((project_id,))) or (self.busy and not queue_delivery):
             return None
         try:
             project = self.service.get_project(project_id)
@@ -1986,7 +2030,10 @@ class CompactPanel(DropSurface, QWidget):
             batch_delivery = add(
                 menu, f'批量确认交付（{len(batch_ids)} 项）…',
                 lambda: self.request_bulk_delivery(list(batch_ids)),
-                batch_editable and all(self._project_rows[pid]['status'] == '待交付' for pid in batch_ids))
+                self._can_queue_delivery(batch_ids) and all(
+                    (row := self._project_rows.get(pid)) is not None and row['status'] == '待交付'
+                    and not any(row.get(key) for key in ('deleted_at', 'archived_at', 'merged_into_id', 'block_reason'))
+                    for pid in batch_ids))
             batch_delivery.setToolTip('归档所选项目的工作文件。所选项目须为待交付。')
             add(menu, '标记加急', lambda: self.request_bulk(list(batch_ids), {'urgent': True}), batch_editable)
             add(menu, '取消加急', lambda: self.request_bulk(list(batch_ids), {'urgent': False}), batch_editable)
@@ -2045,7 +2092,8 @@ class CompactPanel(DropSurface, QWidget):
         menu.addSeparator()
         delivery_label = '仅确认当前项目交付…' if batch_ids else '确认交付…'
         delivery = add(menu, delivery_label, lambda: self.confirm_delivery(project_id),
-                       editable and project['status'] == '待交付')
+                       self._can_queue_delivery((project_id,)) and project['status'] == '待交付'
+                       and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason')))
         delivery.setToolTip('选择归档项目工作文件，或明确指定一个 ZIP 版本；首次交付计入当天统计，补交只保留记录。')
         original_task_id = project.get('original_task_id')
         if not batch_ids and editable and project['status'] == '已交付' and original_task_id:
@@ -2229,10 +2277,12 @@ class CompactPanel(DropSurface, QWidget):
 
     def apply_bulk(self):
         ids = list(self.selected_project_ids())
-        if not ids or self.busy or self.archive_filter.currentData() == 'deleted':
+        if not ids or self.archive_filter.currentData() == 'deleted':
+            return
+        action = self.bulk_action.currentData()
+        if self.busy and action != 'deliver':
             return
         self.bulk_bar.hide()
-        action = self.bulk_action.currentData()
         if action == 'deliver':
             self.request_bulk_delivery(ids)
             return
@@ -2249,7 +2299,7 @@ class CompactPanel(DropSurface, QWidget):
         self.request_bulk(ids, options)
 
     def request_bulk_delivery(self, ids):
-        if self.busy or not 1 <= len(ids) <= 500:
+        if not self._can_queue_delivery(ids) or not 1 <= len(ids) <= 500:
             return
         try:
             pending = {project['id']: project for project in self.service.list_projects(status='待交付')}
@@ -2271,7 +2321,7 @@ class CompactPanel(DropSurface, QWidget):
             '全部核验成功后将它们设为已交付并登记交付记录。' + site_note,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if answer == QMessageBox.Yes and not self.busy:
+        if answer == QMessageBox.Yes and self._can_queue_delivery(ids):
             self.bulk_delivery_requested.emit(ids)
 
     def assign_project_types(self, project_ids, type_id):
@@ -2347,13 +2397,13 @@ class CompactPanel(DropSurface, QWidget):
             self.history_archive_requested.emit(project_id, file_id)
 
     def confirm_delivery(self, project_id):
-        project = self._action_project(project_id, editable=True)
+        project = self._action_project(project_id, editable=True, queue_delivery=True)
         if not project or project['status'] != '待交付':
             return
         with transient_dialog(ProjectDeliveryDialog(project, self)) as dialog:
             if dialog.exec() != QDialog.Accepted:
                 return
-            project = self._action_project(project_id, editable=True)
+            project = self._action_project(project_id, editable=True, queue_delivery=True)
             if not project or project['status'] != '待交付':
                 return
             zid = dialog.version_box.currentData()
@@ -2362,20 +2412,9 @@ class CompactPanel(DropSurface, QWidget):
                 self.delivery_requested.emit(project_id, zid)
 
     def deliver_from_board(self, project_id):
-        if self.business_page_busy():
+        if not self._can_queue_delivery((project_id,)) or (not self.busy and self.business_page_busy()):
             return
-        try:
-            project = self._action_project(project_id, editable=True)
-            if project is None:
-                return
-            if project['status'] != '待交付':
-                QTimer.singleShot(0, self, self._refresh_project_filters)
-                return
-            zip_id = resolve_board_delivery(self.service, project_id)
-        except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
-            self.show_notice(str(error), kind='delivery-error')
-            return
-        self.delivery_requested.emit(project_id, zip_id)
+        self.board_delivery_requested.emit(project_id)
 
     def locate_project_zip(self, project_id, zip_id):
         project = self._action_project(project_id)
