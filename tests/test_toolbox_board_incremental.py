@@ -179,3 +179,31 @@ def test_large_completed_lane_keeps_scroll_focus_selection_and_actions():
         board.deleteLater()
         set_font_scale(previous, persist=False)
         app.processEvents()
+
+
+def test_windowed_completed_titles_keep_all_wrapped_lines(monkeypatch):
+    import workbox.desktop.toolbox_board as board_module
+
+    monkeypatch.setattr(board_module, '_COMPLETED_WINDOW_THRESHOLD', 6)
+    app = QApplication.instance() or QApplication([])
+    previous = current_font_scale()
+    board = ProjectBoard()
+    board.resize(720, 500)
+    rows = [dict(id=i, name=f'{i} 匿名归档交付项目 工程设计施工管理数据复核 '
+                             '路面参数检测与分析 匿名验收记录 ' * 3,
+                 status='已交付') for i in range(1, 7)]
+    try:
+        board.update_projects(rows)
+        board.show()
+        for scale in (85, 100, 110):
+            set_font_scale(scale, persist=False)
+            QTest.qWait(15)
+            assert board.focus_project(3)
+            card = board.lanes['已完成'].rows[3]
+            label = card.findChild(QLabel, 'projectBoardName')
+            assert label.height() >= label.heightForWidth(label.width())
+    finally:
+        board.close()
+        board.deleteLater()
+        set_font_scale(previous, persist=False)
+        app.processEvents()

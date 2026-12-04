@@ -3,7 +3,7 @@
 from collections import Counter
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QFontMetrics, QKeySequence
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -257,18 +257,31 @@ class ProjectLane(QFrame):
         self._paint_completed_window()
 
     def _measure_completed(self, width):
-        base = QFont(self.font())
-        base.setPixelSize(scaled_font_px(13))
-        text = QFontMetrics(base)
-        base.setPixelSize(scaled_font_px(11))
-        badge = QFontMetrics(base)
+        # Reuse the actual Qt card layout for each badge style. Font-metric
+        # estimates wrap Chinese and mixed-language titles differently.
+        holder = QWidget(self.scroll.widget())
+        holder.hide()
+        prototypes = {}
         view = []
-        for pid, entry in self._window_entries.items():
-            name, urgency = entry[1:3]
-            badge_width = badge.horizontalAdvance(urgency) + 11 if urgency else 0
-            rect = QRect(0, 0, max(20, width-16-badge_width), 4096)
-            content_height = text.boundingRect(rect, Qt.TextWordWrap, name).height()
-            view.append((pid, max(34, content_height + 12, badge.height() + 14 if urgency else 0)))
+        try:
+            for pid, entry in self._window_entries.items():
+                name, urgency = entry[1:3]
+                if urgency not in prototypes:
+                    probe = ProjectTitle(0, '', urgency, draggable=False)
+                    probe.setParent(holder)
+                    probe.show()
+                    label = probe.findChild(QLabel, 'projectBoardName')
+                    probe.ensurePolished()
+                    label.ensurePolished()
+                    prototypes[urgency] = (probe, label)
+                probe, label = prototypes[urgency]
+                label.setText(name)
+                layout = probe.layout()
+                layout.invalidate()
+                height = layout.totalHeightForWidth(max(10, width - 1))
+                view.append((pid, max(probe.minimumHeight(), height)))
+        finally:
+            holder.deleteLater()
         return CompletedLaneGeometry(view, spacing=5, padding=1)
 
     def _remove_window_row(self, pid):
