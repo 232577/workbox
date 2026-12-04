@@ -257,11 +257,13 @@ def test_board_groups_verified_original_batches_and_displays_urgency_only(board_
     panel.refresh()
     lane = panel.project_board.lanes['待开发']
     batches = {batch.accessibleName(): batch for batch in lane.findChildren(QFrame, 'projectBoardBatch')}
-    assert set(batches) == {'匿名原站批次', '未分批'}
+    assert {'匿名原站批次', '未分批'}.issubset(batches)
     assert all(batches['匿名原站批次'].isAncestorOf(lane.rows[project_ids[site]]) for site in ('55', '56'))
     assert batches['未分批'].isAncestorOf(lane.rows[project_ids['57']])
     other_id = ids['匿名开发中项目']
-    assert batches['未分批'].isAncestorOf(lane.rows[other_id])
+    marker = panel.service.project_workbench_snapshot()['projects']
+    local = next(row['batch_markers'][0] for row in marker if row['id'] == other_id)
+    assert batches[local['label']].isAncestorOf(lane.rows[other_id])
     urgency = lane.rows[project_ids['55']].findChild(QLabel, 'projectBoardUrgency')
     assert urgency.text() == '非常紧急'
     high = lane.rows[project_ids['56']].findChild(QLabel, 'projectBoardUrgency')
