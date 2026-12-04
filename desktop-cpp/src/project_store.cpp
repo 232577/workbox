@@ -163,6 +163,18 @@ std::string placeholders(std::size_t count) {
     return result;
 }
 
+void copyDatabase(sqlite3* destination, sqlite3* source) {
+    sqlite3_backup* backup = sqlite3_backup_init(destination, "main", source, "main");
+    if (!backup) {
+        fail(destination, "无法读取数据库副本。");
+    }
+    const int copyResult = sqlite3_backup_step(backup, -1);
+    const int finishResult = sqlite3_backup_finish(backup);
+    if (copyResult != SQLITE_DONE || finishResult != SQLITE_OK) {
+        fail(destination, "无法完成数据库复制，请检查输入是否可读。");
+    }
+}
+
 void bindIds(Statement& statement, std::span<const std::int64_t> ids, int index) {
     for (const auto id : ids) {
         statement.bind(index++, id);
@@ -192,15 +204,7 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
     connection_.reset(snapshot);
     requireOk(result, snapshot, "无法创建内存副本。");
 
-    sqlite3_backup* backup = sqlite3_backup_init(snapshot, "main", original, "main");
-    if (!backup) {
-        fail(snapshot, "无法读取数据库副本。");
-    }
-    const int copyResult = sqlite3_backup_step(backup, -1);
-    const int finishResult = sqlite3_backup_finish(backup);
-    if (copyResult != SQLITE_DONE || finishResult != SQLITE_OK) {
-        fail(snapshot, "无法完成数据库复制，请检查输入是否可读。");
-    }
+    copyDatabase(snapshot, original);
     execute(snapshot, "PRAGMA foreign_keys=ON");
     Statement version(snapshot, "PRAGMA user_version");
     if (!version.next() || version.integer(0) != 1) {
@@ -223,6 +227,37 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
                                           OriginalSiteBinding{bindings.text(1), bindings.text(2)});
         }
     }
+}
+
+std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& newDirectory) const {
+    if (newDirectory.empty() || !std::filesystem::create_directory(newDirectory)) {
+        throw std::invalid_argument("请选择一个尚未存在的试用副本目录。");
+    }
+    // SQLite writes only to an unpublished staging file in the newly created directory.
+    // A failed or interrupted save leaves no completed filename to reopen.
+    const auto staging = newDirectory / "trial.pending";
+    const auto final = newDirectory / "workbox-trial.db";
+    {
+        sqlite3* opened = nullptr;
+        const auto path = staging.u8string();
+        const int result = sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &opened,
+                                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                                           SQLITE_OPEN_PRIVATECACHE, nullptr);
+        std::unique_ptr<sqlite3, CloseDatabase> destination(opened);
+        requireOk(result, opened, "无法创建试用数据库副本。");
+        execute(opened, "PRAGMA synchronous=FULL");
+        copyDatabase(opened, connection_.get());
+        Statement check(opened, "PRAGMA quick_check");
+        if (!check.next() || check.text(0) != "ok" || check.next()) {
+            throw std::runtime_error("试用数据库完整性校验失败。");
+        }
+    }
+    // Hard-link the fully closed file without overwriting any existing name.
+    // Fail closed on file systems that do not support hard links.
+    std::filesystem::create_hard_link(staging, final);
+    std::error_code cleanup;
+    std::filesystem::remove(staging, cleanup);
+    return final;
 }
 
 ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status) const {

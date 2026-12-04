@@ -98,6 +98,27 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     check(projectIds(store.listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
           "A specifically confirmed delivered project may return to ready.");
 
+    const auto checkpointDirectory = source.parent_path() / "native-trial-checkpoint";
+    const auto saved = store.saveTrialCopy(checkpointDirectory);
+    check(saved.filename() == "workbox-trial.db" && std::filesystem::is_regular_file(saved),
+          "The checkpoint must have a completed name.");
+    const ProjectStore savedSession(saved);
+    check(projectIds(savedSession.listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "The committed changes must survive reopening a trial copy.");
+    expectRejected(store, std::array<Id, 2>{1, 8}, Status::active);
+    const auto rollback = store.saveTrialCopy(source.parent_path() / "native-trial-rollback");
+    check(projectIds(ProjectStore(rollback).listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A rejected batch must not be persisted in a trial copy.");
+    bool refusedExisting = false;
+    try {
+        store.saveTrialCopy(checkpointDirectory);
+    } catch (const std::invalid_argument&) {
+        refusedExisting = true;
+    }
+    check(refusedExisting, "A trial checkpoint must never replace an existing directory.");
+    check(projectIds(ProjectStore(saved).listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A refusal must preserve the earlier completed checkpoint.");
+
     const ProjectStore reopened(source);
     check(projectIds(reopened.listProjects({}, Status::delivered)) == std::vector<Id>{4},
           "Changes must never be written back to the source.");

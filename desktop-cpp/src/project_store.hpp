@@ -43,6 +43,9 @@ class ProjectStore {
 public:
     explicit ProjectStore(const std::filesystem::path& source);
 
+    // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
+    std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;
+
     ProjectListing listProjects(std::string_view search = {},
                                 std::optional<Status> status = std::nullopt) const;
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
