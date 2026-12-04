@@ -149,6 +149,27 @@ void testWindow(const std::filesystem::path& source)
                   "The 120-project batch skipped a selected row.");
         }
     }
+    auto& archiveFilter = control<QComboBox>(*window, QStringLiteral("归档范围"));
+    auto& archive = control<QPushButton>(*window, QStringLiteral("归档或恢复所选项目"));
+    search.setText(QStringLiteral("匿名测试已交件"));
+    check(!archive.isEnabled(), "Archive must not act on the previous selection while search is pending.");
+    QTest::qWait(250);
+    check(table.model()->rowCount() == 1, "The delivered fixture should be visible before archive.");
+    clickProject(table, 0, Qt::NoModifier);
+    check(archive.isEnabled(), "A delivered item can be archived without discarding delivery history.");
+    QTest::mouseClick(&archive, Qt::LeftButton);
+    check(table.model()->rowCount() == 0 && !archive.isEnabled(), "Archived item must leave the active list.");
+    archiveFilter.setCurrentIndex(1);
+    check(table.model()->rowCount() == 1, "Archived view must include the same searched project.");
+    clickProject(table, 0, Qt::NoModifier);
+    check(archive.isEnabled() && !apply->isEnabled(), "An archived item allows restore, not direct status changes.");
+    QTest::mouseClick(&archive, Qt::LeftButton);
+    check(table.model()->rowCount() == 0 && !archive.isEnabled(), "Restored item must leave the archived list.");
+    archiveFilter.setCurrentIndex(0);
+    check(table.model()->rowCount() == 1 &&
+          model->index(0,1).data().toString() == QStringLiteral("已交付"),
+          "Restore must return the item with the same delivery status.");
+
     std::sort(samples.begin(), samples.end());
     std::cout << "Batch of 120 plus list refresh, median of six: "
               << (samples[2] + samples[3]) / 2 << " ms\n";

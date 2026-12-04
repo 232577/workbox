@@ -144,6 +144,11 @@ public:
         }
         filters->addWidget(search_, 1);
         filters->addWidget(filter_);
+        archiveFilter_ = new QComboBox;
+        archiveFilter_->setAccessibleName(QStringLiteral("归档范围"));
+        archiveFilter_->addItem(QStringLiteral("未归档"));
+        archiveFilter_->addItem(QStringLiteral("已归档"));
+        filters->addWidget(archiveFilter_);
         layout->addLayout(filters);
 
         counts_ = new QLabel;
@@ -189,6 +194,9 @@ public:
         sideLayout->addWidget(target_);
         apply_ = new QPushButton(QStringLiteral("更新所选项目"));
         sideLayout->addWidget(apply_);
+        archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
+        archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
+        sideLayout->addWidget(archiveAction_);
         splitter->addWidget(side);
         splitter->setStretchFactor(0, 1);
         splitter->setCollapsible(0, false);
@@ -215,11 +223,18 @@ public:
         connect(table_->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] { updateDetails(); });
         connect(table_->selectionModel(), &QItemSelectionModel::currentRowChanged, this, [this] { updateDetails(); });
         connect(apply_, &QPushButton::clicked, this, [this] { applyStatus(); });
+        connect(archiveFilter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(archiveAction_, &QPushButton::clicked, this, [this] { applyArchive(); });
 
         render(store_.listProjects());
     }
 
 private:
+    bool archivedView() const { return archiveFilter_->currentIndex() == 1; }
+
     void reload()
     {
         const int selectedFilter = filter_->currentIndex();
@@ -228,7 +243,7 @@ private:
             status = statuses[selectedFilter - 1];
         }
         try {
-            render(store_.listProjects(search_->text().trimmed().toUtf8().toStdString(), status));
+            render(store_.listProjects(search_->text().trimmed().toUtf8().toStdString(), status, archivedView()));
         } catch (const std::exception& error) {
             showError(this, QStringLiteral("无法刷新项目清单"), error);
         }
@@ -301,6 +316,8 @@ private:
         selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
         target_->setEnabled(false);
         apply_->setEnabled(false);
+        archiveAction_->setText(archivedView() ? QStringLiteral("恢复所选项目") : QStringLiteral("归档所选项目"));
+        archiveAction_->setEnabled(false);
         if (rows.isEmpty()) {
             details_->setText(QStringLiteral("选择项目查看摘要。按 Ctrl 或 Shift 可选择多项。"));
             return;
@@ -331,8 +348,9 @@ private:
         } else if (rows.size() > 500) {
             details.append(QStringLiteral("一次最多更新 500 项。"));
         } else if (!searchTimer_.isActive()) {
-            target_->setEnabled(store_.canEdit());
-            apply_->setEnabled(store_.canEdit());
+            target_->setEnabled(store_.canEdit() && !archivedView());
+            apply_->setEnabled(store_.canEdit() && !archivedView());
+            archiveAction_->setEnabled(store_.canEdit());
         }
         details_->setText(details.join(u'\n'));
     }
@@ -340,7 +358,7 @@ private:
     void applyStatus()
     {
         const auto rows = table_->selectionModel()->selectedRows();
-        if (!store_.canEdit() || searchTimer_.isActive() || rows.isEmpty() || rows.size() > 500) {
+        if (!store_.canEdit() || archivedView() || searchTimer_.isActive() || rows.isEmpty() || rows.size() > 500) {
             return;
         }
         const auto target = statuses[target_->currentIndex()];
@@ -380,10 +398,39 @@ private:
             .arg(selectedIds.size()).arg(statusName(target)));
     }
 
+    void applyArchive()
+    {
+        if (!archiveAction_->isEnabled() || !store_.canEdit() || searchTimer_.isActive()) {
+            return;
+        }
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.isEmpty() || rows.size() > 500) {
+            return;
+        }
+        std::vector<std::int64_t> ids;
+        ids.reserve(rows.size());
+        for (const auto& index : rows) {
+            const auto* project = model_->projectAt(index.row());
+            if (!project || project->blocked) return;
+            ids.push_back(project->id);
+        }
+        const bool archive = !archivedView();
+        try {
+            store_.setProjectArchived(ids, archive);
+        } catch (const std::exception& error) {
+            showError(this, QStringLiteral("未能更新归档状态"), error);
+            return;
+        }
+        reload();
+        message_->setText(archive ? QStringLiteral("已在本窗口归档 %1 个项目。").arg(ids.size())
+                                  : QStringLiteral("已在本窗口恢复 %1 个项目。").arg(ids.size()));
+    }
+
     ProjectStore store_;
     QTimer searchTimer_;
     QLineEdit* search_{};
     QComboBox* filter_{};
+    QComboBox* archiveFilter_{};
     QLabel* counts_{};
     QTableView* table_{};
     ProjectModel* model_{};
@@ -391,6 +438,7 @@ private:
     QLabel* details_{};
     QComboBox* target_{};
     QPushButton* apply_{};
+    QPushButton* archiveAction_{};
     QLabel* message_{};
 };
 }

@@ -23,7 +23,7 @@ constexpr const char* listingSql = R"sql(
     LEFT JOIN project_deletions x ON x.project_id=p.id
     LEFT JOIN project_change_blocks pb ON pb.project_id=p.id
     CROSS JOIN search
-    WHERE d.archived_at IS NULL AND x.deleted_at IS NULL
+    WHERE (d.archived_at IS NOT NULL) = ? AND x.deleted_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=p.id)
         AND (search.term=''
             OR instr(lower(p.name),search.term)>0
@@ -282,13 +282,15 @@ std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& n
     return final;
 }
 
-ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status) const {
+ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
+                                         bool archivedOnly) const {
     search = trimSearch(search);
     if (search.size() > 4000) {
         throw std::invalid_argument("搜索文字过长。");
     }
     Statement statement(connection_.get(), listingSql);
     statement.bind(1, search);
+    statement.bind(2, static_cast<std::int64_t>(archivedOnly));
     ProjectListing result;
     while (statement.next()) {
         const auto state = parseStatus(statement.text(2));
