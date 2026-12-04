@@ -41,7 +41,11 @@ def test_daily_navigation_and_advanced_tools_remain_reachable(panel):
     assert captions == {'工作与规则', '工作设置…', '这是家自动登录…', '交付联动', '归档分类', '核对与记录', '名单核对',
                         'ZIP 归档库', '待核对', '收录记录', '监视详情', '应用', '外观', '使用指南', '检查更新'}
     assert action(panel, '外观').menu() is panel.appearance_button.menu()
-    assert set(panel.theme_actions.values()) == set(action(panel, '外观').menu().actions())
+    appearance = action(panel, '外观').menu()
+    assert set(panel.theme_actions.values()) == {
+        entry for entry in appearance.actions() if not entry.isSeparator() and entry.menu() is None
+    }
+    assert next(entry.menu() for entry in appearance.actions() if entry.text() == '界面字号') is panel.font_scale_menu
     action(panel, 'ZIP 归档库').trigger()
     assert panel.tabs.currentIndex() == 1 and panel.page_title.text() == 'ZIP 归档'
     action(panel, '待核对').trigger()
