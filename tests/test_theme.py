@@ -278,6 +278,40 @@ def test_font_scale_updates_existing_windows_and_lists_without_losing_selection(
         dialog.deleteLater()
 
 
+def test_font_scale_remeasures_populated_wrapped_table_without_column_change(theme, qapp):
+    from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
+    from workbox.desktop.fluent_views import WorkbenchTableWidget
+
+    theme.install_theme(Settings())
+    table = WorkbenchTableWidget(2, 2)
+    table.resize(440, 240)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
+    table.setColumnWidth(0, 137)
+    long_name = '仓库设备运行状态监控系统操作手册与项目材料归档核对记录20261204.docx'
+    table.setItem(0, 0, QTableWidgetItem(long_name))
+    table.setItem(1, 0, QTableWidgetItem('验收记录'))
+    table.setWrapColumns({0})
+    table.setCurrentCell(0, 0)
+    try:
+        table.show()
+        qapp.processEvents()
+        for scale in (110, 85):
+            # Emulate a row whose old interactive size is still fixed when the font changes.
+            table.setRowHeight(0, table.verticalHeader().minimumSectionSize())
+            theme.set_font_scale(scale)
+            qapp.processEvents()
+            observed = table.rowHeight(0)
+            table.resizeRowsToContents()
+            expected = table.rowHeight(0)
+            assert expected > table.verticalHeader().minimumSectionSize()
+            assert observed == expected
+            assert table.columnWidth(0) == 137
+            assert table.currentRow() == 0 and table.item(0, 0).text() == long_name
+    finally:
+        table.close()
+        table.deleteLater()
+
+
 def test_failed_font_preference_save_keeps_style_and_emits_no_signal(theme, qapp):
     store = Settings()
     theme.install_theme(store)
