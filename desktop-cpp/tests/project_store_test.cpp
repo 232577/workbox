@@ -45,7 +45,8 @@ void expectUnreadable(const std::filesystem::path& source) {
 }
 
 int run(const std::filesystem::path& source, const std::filesystem::path& incompatible,
-        const std::filesystem::path& legacy, const std::filesystem::path& broken) {
+        const std::filesystem::path& legacy, const std::filesystem::path& broken,
+        const std::filesystem::path& unversioned, const std::filesystem::path& future) {
     ProjectStore store(source);
     const auto projects = store.listProjects();
     check(projectIds(projects) == std::vector<Id>{2, 3, 1, 8, 4},
@@ -130,6 +131,22 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     check(refusedBrokenLink && !std::filesystem::exists(brokenOutput / "workbox-trial.db"),
           "A checkpoint with a broken association must not be published.");
 
+    ProjectStore readOnly(unversioned);
+    check(!readOnly.canEdit() && projectIds(readOnly.listProjects()) == projectIds(projects),
+          "A supported unversioned schema must allow inspection but not edits.");
+    expectRejected(readOnly, std::array<Id, 1>{1}, Status::ready);
+    const auto readOnlyOutput = source.parent_path() / "native-trial-read-only";
+    bool refusedUnversioned = false;
+    try {
+        readOnly.saveTrialCopy(readOnlyOutput);
+    } catch (const std::invalid_argument&) {
+        refusedUnversioned = true;
+    }
+    check(refusedUnversioned && !std::filesystem::exists(readOnlyOutput),
+          "Unversioned data must not gain a writable checkpoint or create its folder.");
+    expectUnreadable(future);
+    check(store.canEdit(), "The current-format prototype remains editable.");
+
     const ProjectStore reopened(source);
     check(projectIds(reopened.listProjects({}, Status::delivered)) == std::vector<Id>{4},
           "Changes must never be written back to the source.");
@@ -148,10 +165,10 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
     try {
-        if (argc != 5) {
-            throw std::runtime_error("Pass the anonymous, incompatible, legacy, and broken-association databases.");
+        if (argc != 7) {
+            throw std::runtime_error("Pass the current, invalid, legacy-view, broken-link, unversioned, and future fixtures.");
         }
-        return run(argv[1], argv[2], argv[3], argv[4]);
+        return run(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -127,9 +127,18 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool) ->
                     copy.execute("UPDATE projects SET batch_id=912345 WHERE id=1")
                 assert copy.execute("PRAGMA quick_check").fetchone()[0] == "ok"
                 assert copy.execute("PRAGMA foreign_key_check").fetchone() is not None
-            arguments.append(str(broken))
+            v0 = source.with_name("unversioned-readable.db")
+            future = source.with_name("future-version.db")
+            for db_path, version in ((v0, 0), (future, 2)):
+                with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(db_path)) as copy:
+                    original.backup(copy)
+                    copy.execute(f"PRAGMA user_version={version}")
+            arguments.extend(map(str, (broken, v0, future)))
         before = sha256(source.read_bytes()).digest()
+        guarded = {path: sha256(path.read_bytes()).digest() for path in (v0, future)} if verify_native_save else {}
         subprocess.run(arguments, check=True)
+        if any(sha256(path.read_bytes()).digest() != digest for path, digest in guarded.items()):
+            raise AssertionError("The prototype modified a read-only compatibility fixture.")
         if sha256(source.read_bytes()).digest() != before:
             raise AssertionError("The prototype modified its input database.")
         if verify_native_save:

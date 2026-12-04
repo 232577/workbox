@@ -42,6 +42,7 @@ struct ProjectListing {
 class ProjectStore {
 public:
     explicit ProjectStore(const std::filesystem::path& source);
+    bool canEdit() const noexcept { return editable_; }
 
     // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
     std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;
@@ -56,6 +57,7 @@ private:
         void operator()(sqlite3* connection) const noexcept;
     };
     std::unique_ptr<sqlite3, CloseDatabase> connection_;
+    bool editable_ = false;
     std::unordered_map<std::int64_t, OriginalSiteBinding> originalSiteBindings_;
 };
 

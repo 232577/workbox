@@ -195,7 +195,9 @@ public:
         splitter->setCollapsible(1, false);
         layout->addWidget(splitter, 1);
 
-        message_ = new QLabel(QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。"));
+        message_ = new QLabel(store_.canEdit()
+            ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
+            : QStringLiteral("此数据库未标记版本，暂仅浏览；不会修改原文件。"));
         message_->setWordWrap(true);
         layout->addWidget(message_);
 
@@ -329,8 +331,8 @@ private:
         } else if (rows.size() > 500) {
             details.append(QStringLiteral("一次最多更新 500 项。"));
         } else if (!searchTimer_.isActive()) {
-            target_->setEnabled(true);
-            apply_->setEnabled(true);
+            target_->setEnabled(store_.canEdit());
+            apply_->setEnabled(store_.canEdit());
         }
         details_->setText(details.join(u'\n'));
     }
@@ -338,7 +340,7 @@ private:
     void applyStatus()
     {
         const auto rows = table_->selectionModel()->selectedRows();
-        if (searchTimer_.isActive() || rows.isEmpty() || rows.size() > 500) {
+        if (!store_.canEdit() || searchTimer_.isActive() || rows.isEmpty() || rows.size() > 500) {
             return;
         }
         const auto target = statuses[target_->currentIndex()];

@@ -207,12 +207,15 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
     copyDatabase(snapshot, original);
     execute(snapshot, "PRAGMA foreign_keys=ON");
     Statement version(snapshot, "PRAGMA user_version");
-    if (!version.next() || version.integer(0) != 1) {
+    if (!version.next() || (version.integer(0) != 0 && version.integer(0) != 1)) {
         throw std::runtime_error("此数据库版本尚未在 C++ 原型中验证。");
     }
+    editable_ = version.integer(0) == 1;
     const Statement schema(snapshot, listingSql);
-    const Statement statusFields(snapshot,
-                                 "SELECT delivered_at, delivered_zip_id, updated_at FROM projects LIMIT 0");
+    if (editable_) {
+        const Statement statusFields(snapshot,
+                                     "SELECT delivered_at, delivered_zip_id, updated_at FROM projects LIMIT 0");
+    }
     Statement bindingView(snapshot, R"sql(
         SELECT 1 FROM sqlite_master WHERE type='view' AND name='original_site_active_projects'
     )sql");
@@ -230,6 +233,9 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
 }
 
 std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& newDirectory) const {
+    if (!canEdit()) {
+        throw std::invalid_argument("未标记版本的数据库仅可浏览，不可保存试用副本。");
+    }
     if (newDirectory.empty() || !std::filesystem::create_directory(newDirectory)) {
         throw std::invalid_argument("请选择一个尚未存在的试用副本目录。");
     }
@@ -290,6 +296,9 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
 
 void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status target,
                                     std::span<const std::int64_t> confirmedDelivered) {
+    if (!canEdit()) {
+        throw std::invalid_argument("未标记版本的数据库仅可浏览，不可修改状态。");
+    }
     if (ids.empty() || ids.size() > 500) {
         throw std::invalid_argument("请选择 1 至 500 个不同的项目。");
     }
