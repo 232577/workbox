@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QContextMenuEvent
+from PySide6.QtGui import QAccessible, QContextMenuEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMenu, QMessageBox, QPlainTextEdit
 
 from workbox.desktop.compact_ui import CompactPanel
@@ -51,15 +52,32 @@ def test_right_side_has_documents_and_no_retained_project_operation_widgets(pane
 def test_standard_menu_contains_all_project_actions(panel):
     menu = panel.project_context_menu(1)
     assert isinstance(menu, QMenu)
-    for text in ('建工作目录', '开发状态', '待开发', '开发中', '待交付', '加急',
+    for text in ('建工作目录', '待开发', '开发中', '待交付', '加急',
                  '备注与日期…', '改项目名…', '看原文', '归档项目', '确认交付…', 'ZIP 位置'):
         assert action(menu, text)
     assert action(menu, '待开发').isChecked()
     assert action(menu, '确认交付…').isEnabled() is False
 
 
-def test_menu_keeps_other_actions_on_clicked_project_and_applies_urgency_to_selection(panel):
-    panel.bulk_mode.setChecked(True)
+def test_development_statuses_are_direct_and_current_state_is_accessible(panel):
+    panel.service.set_status(1, '开发中')
+    menu = panel.project_context_menu(1)
+    statuses = ('待开发', '开发中', '待交付')
+    root_actions = menu.actions()
+    assert '开发状态' not in [item.text() for item in root_actions]
+    choices = [item for item in root_actions if item.text() in statuses]
+    assert [item.text() for item in choices] == list(statuses)
+    assert all(item.isCheckable() and item.menu() is None for item in choices)
+    assert [item.text() for item in choices if item.isChecked()] == ['开发中']
+    accessible = QAccessible.queryAccessibleInterface(menu)
+    child_interfaces = (accessible.child(index) for index in range(accessible.childCount()))
+    states = {child.text(QAccessible.Name): child.state() for child in child_interfaces if child}
+    assert all(states[status].checkable for status in statuses)
+    assert [status for status in statuses if states[status].checked] == ['开发中']
+    assert '已交付' not in [item.text() for item in root_actions]
+
+
+def test_menu_applies_states_and_urgency_to_selection_and_keeps_the_clicked_workspace(panel):
     panel.project_list.selectAll()
     changed, urgent, folders, batches = [], [], [], []
     panel.state_requested.connect(lambda *args: changed.append(args))
@@ -67,13 +85,67 @@ def test_menu_keeps_other_actions_on_clicked_project_and_applies_urgency_to_sele
     panel.workspace_requested.connect(folders.append)
     panel.bulk_requested.connect(lambda ids, options: batches.append((set(ids), options)))
     menu = panel.project_context_menu(2)
-    action(menu, '开发中').trigger()
+    assert not any(item.text() == '开发中' for item in menu.actions())
+    action(menu, '批量设为开发中').trigger()
     action(menu, '标记加急').trigger()
     action(menu, '建工作目录').trigger()
-    assert changed == [(2, '开发中')]
+    assert changed == []
     assert urgent == []
-    assert batches == [({1, 2}, {'urgent': True})]
+    assert batches == [({1, 2}, {'status': '开发中'}), ({1, 2}, {'urgent': True})]
     assert folders == [2]
+
+
+def test_batch_menu_disables_actions_if_a_selected_project_needs_recovery(panel):
+    with panel.service.db.connect() as connection:
+        connection.execute('INSERT INTO project_change_blocks(project_id,operation_id,reason) VALUES (?,?,?)',
+                           (1, 'anonymous-recovery', '目录恢复待处理'))
+    panel.refresh()
+    panel.project_list.selectAll()
+    menu = panel.project_context_menu(2)
+    assert not action(menu, '批量设为开发中').isEnabled()
+    assert not action(menu, '批量删除（2 项）…').isEnabled()
+
+
+def test_multi_project_menu_confirms_the_whole_pending_selection(panel, monkeypatch):
+    entries = panel.service.db.create_capture('丙系统', '其他批次', [('丙系统', False)])
+    project_ids = {1, 2, entries['project_ids'][0]}
+    for project_id in project_ids:
+        panel.service.set_status(project_id, '待交付')
+    panel.refresh()
+    panel.project_list.selectAll()
+    confirmed, single, questions = [], [], []
+    panel.bulk_delivery_requested.connect(lambda ids: confirmed.append(set(ids)))
+    panel.delivery_requested.connect(lambda *args: single.append(args))
+
+    def answer(*args):
+        questions.append(args)
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(QMessageBox, 'question', answer)
+    menu = panel.project_context_menu(2)
+    texts = [item.text() for item in menu.actions()]
+    bulk_text = '批量确认交付（3 项）…'
+    assert texts.index('所选 3 个项目') < texts.index(bulk_text) < texts.index('当前项目：乙系统')
+    assert '确认交付…' not in texts
+    assert action(menu, '仅确认当前项目交付…').isEnabled()
+    action(menu, bulk_text).trigger()
+    assert confirmed == [project_ids] and single == []
+    assert '3 个待交付项目' in questions[0][2]
+    assert questions[0][-1] == QMessageBox.No
+
+
+def test_batch_menu_disables_delivery_for_a_mixed_status_selection(panel):
+    panel.service.set_status(1, '待交付')
+    panel.service.set_status(2, '开发中')
+    panel.refresh()
+    panel.project_list.selectAll()
+    menu = panel.project_context_menu(1)
+    assert not action(menu, '批量确认交付（2 项）…').isEnabled()
+    assert action(menu, '仅确认当前项目交付…').isEnabled()
+
+    panel.project_list.clearSelection()
+    panel.project_list.item(0).setSelected(True)
+    assert action(panel.project_context_menu(1), '确认交付…').isEnabled()
 
 
 def test_mouse_menu_resolves_item_at_position_and_blank_does_nothing(panel):
@@ -105,13 +177,20 @@ def test_keyboard_menu_uses_focused_row(panel, monkeypatch):
 def test_archived_and_busy_menu_guards(panel):
     panel.service.db.bulk_update_projects([1], archived=True)
     menu = panel.project_context_menu(1)
-    for text in ('开发状态', '加急', '改项目名…', '确认交付…', '建工作目录'):
+    for text in ('待开发', '开发中', '待交付', '加急', '改项目名…', '确认交付…', '建工作目录'):
         assert not action(menu, text).isEnabled()
     assert action(menu, '恢复项目').isEnabled()
     assert action(menu, '查看备注与日期…').isEnabled()
     panel.set_busy(True)
     menu = panel.project_context_menu(2)
     assert all(not item.isEnabled() for item in menu.actions() if not item.isSeparator())
+
+
+def test_deleted_project_cannot_change_development_state(panel):
+    panel.service.delete_project(1, confirmed=True)
+    menu = panel.project_context_menu(1)
+    assert all(not action(menu, state).isEnabled() for state in ('待开发', '开发中', '待交付'))
+    assert action(menu, '恢复已删除项目').isEnabled()
 
 
 def test_action_rechecks_busy_and_archival_after_menu_created(panel):
@@ -146,13 +225,53 @@ def test_delivery_dialog_supports_explicit_material_choice_and_guards_review(pan
     project['zips'] = [dict(id=7, filename='甲系统.zip', path='D:/isolated/甲系统.zip',
                             sha256='0' * 64, bundle_state='needs-review')]
     dialog = ProjectDeliveryDialog(project, panel)
-    assert dialog.version_box.findData(None) >= 0
-    dialog.version_box.setCurrentIndex(dialog.version_box.findData(7))
-    assert not dialog.confirm_button.isEnabled()
-    dialog.version_box.setCurrentIndex(dialog.version_box.findData(None))
-    assert dialog.confirm_button.isEnabled()
-    assert '保留原件' in dialog.explanation.text()
-    assert dialog.cancel_button.isDefault()
+    assert dialog.version_box.currentData() is None
+    dialog.show()
+    try:
+        dialog.version_box.setCurrentIndex(dialog.version_box.findData(7))
+        dialog.version_box.setFocus()
+        assert not dialog.confirm_button.isEnabled()
+        QTest.keyClick(dialog.version_box, Qt.Key_Return)
+        assert dialog.isVisible(), '待核对的 ZIP 不能由回车确认或关闭弹窗'
+        dialog.version_box.setCurrentIndex(dialog.version_box.findData(None))
+        assert dialog.confirm_button.isEnabled()
+        assert '保留原件' in dialog.explanation.text()
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize('key', [Qt.Key_Return, Qt.Key_Enter])
+def test_delivery_dialog_starts_on_confirm_and_accepts_enter(panel, qapp, key):
+    from workbox.desktop.compact_ui import ProjectDeliveryDialog
+    dialog = ProjectDeliveryDialog(panel.service.get_project(1), panel)
+    dialog.open()
+    qapp.processEvents()
+    try:
+        assert dialog.focusWidget() is dialog.confirm_button
+        assert dialog.confirm_button.isDefault()
+        QTest.keyClick(dialog.focusWidget(), key)
+        assert dialog.result() == QDialog.Accepted
+        assert not dialog.isVisible()
+    finally:
+        dialog.close()
+
+
+def test_delivery_dialog_escape_and_focused_cancel_reject(panel, qapp):
+    from workbox.desktop.compact_ui import ProjectDeliveryDialog
+    dialog = ProjectDeliveryDialog(panel.service.get_project(1), panel)
+    dialog.open()
+    qapp.processEvents()
+    QTest.keyClick(dialog.focusWidget(), Qt.Key_Escape)
+    assert dialog.result() == QDialog.Rejected and not dialog.isVisible()
+
+    dialog.open()
+    dialog.cancel_button.setFocus()
+    qapp.processEvents()
+    try:
+        QTest.keyClick(dialog.cancel_button, Qt.Key_Return)
+        assert dialog.result() == QDialog.Rejected and not dialog.isVisible()
+    finally:
+        dialog.close()
 
 
 def test_invalid_id_has_no_menu_and_double_click_still_emits_clicked_id(panel):
@@ -171,7 +290,8 @@ def test_real_menu_route_keeps_actual_clicked_id(panel, monkeypatch):
         menu = factory(project_id)
         def activate():
             try:
-                action(menu, '开发中').trigger()
+                menu.setActiveAction(action(menu, '开发中'))
+                QTest.keyClick(menu, Qt.Key_Return)
             finally:
                 menu.close()
         QTimer.singleShot(0, activate)

@@ -11,6 +11,7 @@ import hashlib
 import os
 import stat
 from concurrent.futures import CancelledError
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -50,6 +51,13 @@ def _windows_path(path: str | Path) -> str:
     return '\\\\?\\' + value
 
 
+def named_data_stream_path(path: Path, name: str) -> str:
+    """Build a path for a stream enumerated on an already validated file."""
+    if not name or any(character in name for character in ':\\/\x00'):
+        raise ValueError('命名数据流名称无效，无法安全复制。')
+    return _windows_path(path) + f':{name}:$DATA'
+
+
 def path_is_within(path: str | Path, root: str | Path) -> bool:
     """按路径及现存目录标识核对边界，识别同一目录的UNC/映射盘别名。"""
     path = Path(os.path.abspath(Path(path).expanduser()))
@@ -79,6 +87,46 @@ def path_is_within(path: str | Path, root: str | Path) -> bool:
 
 def identity(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def hash_stream(stream, *, cancel_event=None, progress=None, copy_to=None):
+    before = os.fstat(stream.fileno())
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError('请选择本机普通文件。')
+    stream.seek(0)
+    digest, size = hashlib.sha256(), 0
+    while True:
+        cancelled(cancel_event)
+        block = stream.read(1024 * 1024)
+        if not block:
+            break
+        if copy_to is not None:
+            copy_to.write(block)
+        digest.update(block)
+        size += len(block)
+        if progress:
+            progress(size, before.st_size)
+    cancelled(cancel_event)
+    if size != before.st_size or identity(before) != identity(os.fstat(stream.fileno())):
+        raise RuntimeError('读取期间文件发生变化，未完成收录。')
+    return digest.hexdigest(), size
+
+
+def hash_named_streams(lease, leases, *, cancel_event=None, copy_to=None):
+    streams = leases.enter_context(lease.named_streams())
+    manifest = {}
+    for name, stream in streams.items():
+        if copy_to is None:
+            digest, size = hash_stream(stream, cancel_event=cancel_event)
+        else:
+            with open(named_data_stream_path(copy_to, name), 'xb') as output:
+                digest, size = hash_stream(stream, cancel_event=cancel_event, copy_to=output)
+                output.flush()
+                os.fsync(output.fileno())
+        manifest[name] = dict(size=size, sha256=digest)
+    if list(streams) != lease.named_stream_names():
+        raise RuntimeError('命名数据流在复制或校验期间变化，副本未核验。')
+    return manifest
 
 
 def _api():
@@ -117,9 +165,10 @@ def _volume_supports_named_streams(path: Path, api) -> bool | None:
 
 
 class ZipLease:
-    def __init__(self, path, *, movable=True):
-        self.path = plain_path(path, allow_network=not movable)
+    def __init__(self, path, *, movable=True, allow_network_move=False):
+        self.path = plain_path(path, allow_network=not movable or allow_network_move)
         self.movable = movable
+        self.allow_network_move = allow_network_move
         self.stream = None
         self.api = _api()
 
@@ -174,7 +223,7 @@ class ZipLease:
     def rename_to(self, target):
         if not self.movable:
             raise ValueError('只读校验句柄不能移动文件。')
-        target = plain_path(target)
+        target = plain_path(target, allow_network=self.allow_network_move)
         if target.exists():
             raise FileExistsError('目标已存在；不覆盖旧文件。')
         from ctypes import wintypes as w
@@ -199,9 +248,7 @@ class ZipLease:
         if not self.api.SetFileInformationByHandle(self.handle, 4, ctypes.byref(disposition), 1):
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def zone_metadata(self):
-        """Preserve Mark-of-the-Web on a cross-volume move; refuse unknown streams."""
-        import msvcrt
+    def _stream_names(self):
         from ctypes import wintypes as w
         class StreamData(ctypes.Structure):
             _fields_ = [('StreamSize', ctypes.c_longlong), ('StreamName', w.WCHAR * 296)]
@@ -216,9 +263,9 @@ class ZipLease:
         if finder == ctypes.c_void_p(-1).value:
             error = ctypes.get_last_error()
             if error in (1, 38):  # no stream support / no stream found
-                return None
+                return []
             if error in (50, 87) and _volume_supports_named_streams(self.path, self.api) is False:
-                return None
+                return []
             raise ctypes.WinError(error)
         names = []
         try:
@@ -231,11 +278,22 @@ class ZipLease:
                     break
         finally:
             self.api.FindClose(finder)
-        if any(name not in ('::$DATA', ':Zone.Identifier:$DATA') for name in names):
-            raise ValueError('文件包含额外命名数据流；为避免丢失元数据，未执行跨盘移动或去重。')
-        if ':Zone.Identifier:$DATA' not in names:
-            return None
-        handle = self.api.CreateFileW(_windows_path(self.path) + ':Zone.Identifier', 0x80000000, 5, None, 3, 0x08000000, None)
+        return names
+
+    def named_stream_names(self):
+        result = []
+        for suffix in self._stream_names():
+            if suffix == '::$DATA':
+                continue
+            if not suffix.startswith(':') or not suffix.endswith(':$DATA'):
+                raise ValueError('存在无法安全复制的命名数据流类型。')
+            result.append(suffix[1:-len(':$DATA')])
+        return sorted(result)
+
+    def _open_named_stream(self, name, share_mode):
+        import msvcrt
+        handle = self.api.CreateFileW(named_data_stream_path(self.path, name),
+                                      0x80000000, share_mode, None, 3, 0x08000000, None)
         if handle == ctypes.c_void_p(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -243,7 +301,25 @@ class ZipLease:
         except BaseException:
             self.api.CloseHandle(handle)
             raise
-        with os.fdopen(fd, 'rb') as stream:
+        return os.fdopen(fd, 'rb')
+
+    @contextmanager
+    def named_streams(self):
+        # NTFS share access is per data stream. Protect named streams explicitly.
+        # A verified temporary copy has a movable base handle and must permit rename.
+        share_mode = 5 if self.movable else 1
+        with ExitStack() as leases:
+            yield {name: leases.enter_context(self._open_named_stream(name, share_mode))
+                   for name in self.named_stream_names()}
+
+    def zone_metadata(self):
+        """Preserve Mark-of-the-Web on a cross-volume move; refuse unknown streams."""
+        names = self._stream_names()
+        if any(name not in ('::$DATA', ':Zone.Identifier:$DATA') for name in names):
+            raise ValueError('文件包含额外命名数据流；为避免丢失元数据，未执行跨盘移动或去重。')
+        if ':Zone.Identifier:$DATA' not in names:
+            return None
+        with self._open_named_stream('Zone.Identifier', 5) as stream:
             value = stream.read(65537)
         if len(value) > 65536:
             raise ValueError('安全来源标记异常过大；保留原文件。')

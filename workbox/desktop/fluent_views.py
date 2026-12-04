@@ -45,12 +45,13 @@ def _batch_progress_counts(marker):
     return None
 
 
-def batch_progress_summary(marker):
+def batch_progress_summary(marker, *, include_total=True):
     counts = _batch_progress_counts(marker)
     if counts is None:
         return ''
     total, _, _, remaining = counts
-    return f'待完成{remaining}，共{total}'
+    pending = f'待完成{remaining}'
+    return f'{pending}，共{total}' if include_total else pending
 
 
 def batch_progress_details(marker):

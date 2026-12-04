@@ -1,8 +1,8 @@
 # WorkBox 工作箱
 
-Windows 上的个人项目工作箱：收材料、找文件、核对交付。数据保存在本机，无需账号。
+WorkBox 是 Windows 上的项目工作箱。个人项目、材料和交付记录保存在本机，个人工作台无需账号。
 
-[下载 Windows 安装版](https://workbox.ltxiangzi.dpdns.org/#download) · [使用指南](https://workbox.ltxiangzi.dpdns.org/guide.html) · [更新记录](https://workbox.ltxiangzi.dpdns.org/releases.html)
+[下载 Windows 安装版](https://github.com/232577/workbox/releases/latest) · [使用指南](https://workbox.ltxiangzi.dpdns.org/guide.html) · [更新记录](https://workbox.ltxiangzi.dpdns.org/releases.html)
 
 ![WorkBox 项目工作台，匿名示例](docs/images/project-table-export-20261112/workbench-light.png)
 
@@ -10,24 +10,24 @@ Windows 上的个人项目工作箱：收材料、找文件、核对交付。数
 
 - **收好材料**：拖入消息、文件或文件夹，复制校验后归入项目，保留原件。
 - **找到当前文件**：按状态、类型、日期和批次筛选；旧稿单独保留。
-- **核对交付**：查看整批进度与交付记录，导出筛选结果或勾选项目。
+- **核对交付**：查看项目进度，归档交付材料并导出记录。
 
 ## 安装与更新
 
-支持 Windows 10 1809+ / Windows 11 x64，自带运行环境，未做商业代码签名。当前版本 **1.0.0**，正式构建 **2026-11-16 r1**。
+支持 Windows 10 1809+ / Windows 11 x64，自带运行环境，未做商业代码签名。产品版本 **1.0.0**。各正式构建的安装包、来源及校验值见 [GitHub Releases](https://github.com/232577/workbox/releases/latest)。
 
-升级前备份 data、工作目录、归档目录及全部已登记历史文稿目录，再从“高级设置 → 检查更新”操作。[安装指南](https://workbox.ltxiangzi.dpdns.org/guide.html#installation) · [更新恢复](docs/UPDATE-RECOVERY.md)
+升级前备份 data、工作目录、归档目录及已登记的历史文稿目录。可在「高级设置 → 检查更新」获取新版；无法内置更新时，参照[安装指南](https://workbox.ltxiangzi.dpdns.org/guide.html#installation)使用完整安装包。[更新恢复](docs/UPDATE-RECOVERY.md)
 
 <details>
-<summary>当前安装包与校验信息</summary>
+<summary>2026-12-01 r1 安装包与校验信息</summary>
 
-[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261116.1)
+[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261201.1)
 
-- 文件：`WorkBox-1.0.0-Setup-x64-20261116-r1.exe`
-- 大小：47,442,596 字节
-- SHA-256：`fcc0ba390b4d057be8f42eb4cb9b0516fc7d694a4051777f1e90b18dc73e0694`
-- 来源提交：`afe99d53107346a24751bb923fffa7692f385ada`
-- 来源信息见该 Release 的 `PUBLIC_BUILD_INFO.json`；最终安装与原生验证范围见发布说明及所列 CI。
+- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261201-r1.exe`，135,460,542 字节。
+- 本次更新提供完整安装包，不提供增量包。 原站页面加载失败或显示异常时，可在 WorkBox 窗口重新加载，不必退出工作箱。
+- SHA-256 `172cdde615dbc03a3848f7221817535b3229ed3188c3851a2a7115fa16f10db4`
+- 来源提交 `0a125c91b6b91dfb44fe63182f2f24c41e86b8d6`
+- 来源及载荷校验信息见该 Release 的 `BUILD_PROVENANCE.json` 与 `PACKAGE_CONTENTS.sha256`。构建验证范围见发布说明。
 
 </details>
 
@@ -48,4 +48,4 @@ node --test website/*.test.mjs
 
 </details>
 
-软件不读取聊天、不监听剪贴板、不上传项目数据。[GPL-3.0-only 许可](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)
+个人工作台在本机归档。团队交件会将你选定的文件发送到已配置的办公室服务。软件不读取聊天或监听剪贴板。[GPL-3.0-only 许可](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)

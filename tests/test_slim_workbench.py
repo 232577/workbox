@@ -32,13 +32,13 @@ def test_daily_navigation_and_advanced_tools_remain_reachable(panel):
     assert isinstance(panel.advanced_menu, QMenu)
     assert panel.settings_button.menu() is panel.advanced_menu
     assert [control.accessibleName() for control, _ in panel.nav_controls
-            if control.isVisible()] == ['项目', '今日工作量', '高级设置']
+            if control.isVisible()] == ['项目', '今日工作量', '团队交件', '高级设置']
     assert panel.update_button.isHidden() and panel.advanced_actions['update'].isEnabled()
     for control in (panel.nav_zip, panel.appearance_button, panel.help_button,
                     panel.material_check_button, panel.intake_log_button):
         assert control.isHidden()
     captions = {item.text() for item in panel.advanced_menu.actions() if not item.isSeparator()}
-    assert captions == {'工作与规则', '工作设置…', '归档分类', '核对与记录', '名单核对',
+    assert captions == {'工作与规则', '工作设置…', '这是家自动登录…', '交付联动', '归档分类', '核对与记录', '名单核对',
                         'ZIP 归档库', '待核对', '收录记录', '监视详情', '应用', '外观', '使用指南', '检查更新'}
     assert action(panel, '外观').menu() is panel.appearance_button.menu()
     assert set(panel.theme_actions.values()) == set(action(panel, '外观').menu().actions())

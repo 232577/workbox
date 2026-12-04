@@ -1,6 +1,7 @@
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from workbox.desktop.compact_ui import CompactPanel
 from workbox.desktop.desktop_controller import FloatingController
 from workbox.desktop.desktop_service import DesktopService
 
@@ -10,6 +11,25 @@ def qapp():
     application = QApplication.instance() or QApplication([])
     application.setQuitOnLastWindowClosed(False)
     return application
+
+
+def test_startup_builds_project_views_only_once(qapp, tmp_path, monkeypatch):
+    service = DesktopService(tmp_path / 'data/workbox.db')
+    controller = FloatingController(service, tray_enabled=False, project_board_default=True)
+    original = CompactPanel.refresh
+    calls = []
+
+    def observe(panel, *args, **kwargs):
+        calls.append(panel)
+        return original(panel, *args, **kwargs)
+
+    monkeypatch.setattr(CompactPanel, 'refresh', observe)
+    try:
+        assert controller.start()
+        assert calls == [controller.panel]
+    finally:
+        controller.shutdown()
+        controller.dispose_ui()
 
 
 def test_setup_holds_session_lock_before_any_intake_or_monitor(qapp, tmp_path):

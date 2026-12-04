@@ -12,6 +12,7 @@ from pathlib import Path
 
 from workbox.app import WorkBox
 from workbox.projects.database import Database, DELIVERY_TIMEZONE, STATUSES
+from workbox.projects.project_urgency import board_urgency
 from workbox.storage.managed_archive import ManagedArchive
 from workbox.projects.parser import (
     MAX_MESSAGE_LENGTH,
@@ -21,16 +22,18 @@ from workbox.projects.parser import (
     TITLE_END,
     ParsedProject,
     parse_message,
+    split_project_lines,
 )
-from workbox.storage.workspace_manager import WorkspaceManager, _path, _zip_structure
+from workbox.storage.workspace_manager import MAX_PROJECTS_PER_WORKSPACE_CALL, WorkspaceManager, _path, _zip_structure
 from workbox.storage.snapshot_manager import SnapshotManager
 from workbox.storage.native_files import ZipLease, cancelled, plain_path, path_is_within
 from workbox.storage.zip_manager import match_projects
 from workbox.storage.file_matcher import match_work_file_projects, new_file_project_name
 from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
-from workbox.projects.text_intake import TextProjectConflict, resolve_text_projects
-from workbox.projects.project_names import project_name_key
+from workbox.projects.site_task_import import import_site_tasks
+from workbox.projects.text_intake import TextProjectConflict, create_intake_message, resolve_text_projects
+from workbox.projects.project_names import OriginalSiteNameMatch, original_site_name_match, project_name_key, versionless_project_key
 from functools import wraps
 
 EXTENSIONS = '''
@@ -59,7 +62,7 @@ def classify_text(raw: str) -> tuple[list[ParsedProject], str]:
         return [], str(error)
     if re.search(r'https?://|(?:^|\s)[A-Za-z]:[\\/]|\.zip\b', raw, re.IGNORECASE):
         return candidates, '收到的是网址或文件名文字，不是实体 ZIP。请核对项目名，或拖入本地 ZIP 文件。'
-    lines = [line.strip() for line in re.split(r'[\r\n；;]+', cleaned) if line.strip()]
+    lines, _ = split_project_lines(cleaned)
     declared = []
     unclear = []
     titles = []
@@ -107,6 +110,31 @@ def _project_added_on(value):
         return None
 
 
+def _read_original_batch_progress(connection):
+    # 沿用看板的原站绑定口径。统计本机已同步的项目，归档仍计入，删除不计入。
+    rows = connection.execute('''
+        SELECT o.source_batch_id AS batch_id, MAX(NULLIF(TRIM(o.source_batch_name), '')) AS label,
+            SUM(d.deleted_at IS NULL) AS total_count,
+            SUM(d.deleted_at IS NULL AND p.status='已交付') AS delivered_count,
+            SUM(d.deleted_at IS NULL AND p.status='待交付') AS pending_delivery_count
+        FROM original_site_active_projects o
+        JOIN projects p ON p.id=o.active_project_id
+        LEFT JOIN project_deletions d ON d.project_id=p.id
+        WHERE o.source_batch_id!=''
+        GROUP BY o.source_batch_id
+    ''')
+    return {
+        row['batch_id']: dict(
+            label=row['label'] or f"原站批次 {row['batch_id']}",
+            total_count=row['total_count'],
+            delivered_count=row['delivered_count'],
+            pending_delivery_count=row['pending_delivery_count'],
+            remaining_count=row['total_count'] - row['delivered_count'],
+        )
+        for row in rows
+    }
+
+
 def _read_project_added_dates(connection, *, archived, deleted):
     # 日期选择只随可见域变化，不受搜索、状态或当前日期选择缩小。
     clauses = ['NOT EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id=p.id)']
@@ -150,6 +178,8 @@ class DesktopService(WorkBox):
         self.task_groups = TaskGroups(self)
         from workbox.projects.archive_classification import ArchiveClassification
         self.archive_classification = ArchiveClassification(self.db)
+        from workbox.storage.delivery_linkage import DeliveryLinkage
+        self.delivery_linkage = DeliveryLinkage(self)
 
     def recover_project_changes(self):
         with self.archive._lock:
@@ -189,8 +219,9 @@ class DesktopService(WorkBox):
 
     def project_workbench_snapshot(self, query='', status=None, batch_key=None, urgent_only=False,
                                    *, archived=False, due_filter=None, today=None, deleted=False,
-                                   type_id=None, added_on=None, added_from=None, added_to=None):
-        """项目、批次和别名取自同一读取事务，沿用项目列表原排序与筛选。"""
+                                   type_id=None, added_on=None, added_from=None, added_to=None,
+                                   use_board_urgency=False):
+        """项目、批次和别名取自同一读取事务，保留项目排序并按当前视图筛选紧急度。"""
         from workbox.projects.project_batches import read_project_batch_index
         if not isinstance(query, str) or len(query) > 1000:
             raise ValueError('搜索文字过长。')
@@ -217,12 +248,14 @@ class DesktopService(WorkBox):
             except (ValueError, TypeError):
                 raise ValueError('新增日期筛选必须为 YYYY-MM-DD、日期未知或全部。') from None
         # 状态汇总与当前列表共用日期和其他条件，选中的状态仅决定显示哪些项目。
-        filters = dict(status=None, urgent_only=urgent_only, archived=archived,
+        filter_board_urgency = urgent_only and use_board_urgency
+        filters = dict(status=None, urgent_only=urgent_only and not use_board_urgency, archived=archived,
                        due_filter=due_filter, today=today, deleted=deleted, type_id=type_id)
         with self.db.connect() as connection:
             connection.execute('BEGIN')
             projects = self.db.list_projects(connection=connection, **filters)
             index = read_project_batch_index(connection)
+            original_batch_progress = _read_original_batch_progress(connection)
             added_dates, date_choices = _read_project_added_dates(connection, archived=archived, deleted=deleted)
             aliases, merged_ids = {}, {}
             for row in connection.execute('''SELECT DISTINCT c.canonical_id AS project_id,a.name AS alias_name
@@ -238,6 +271,8 @@ class DesktopService(WorkBox):
             result = []
             status_counts = Counter(dict.fromkeys(STATUSES, 0))
             for project in projects:
+                if filter_board_urgency and not board_urgency(project):
+                    continue
                 pid = project['id']
                 project['added_on'] = added_dates.get(pid)
                 project['added_on_label'] = project['added_on'] or '日期未知'
@@ -264,7 +299,7 @@ class DesktopService(WorkBox):
                 result.append(project)
         return dict(projects=result, batch_options=index['options'], added_date_choices=date_choices,
                     warnings=index['warnings'], status_counts=dict(status_counts),
-                    total_count=sum(status_counts.values()))
+                    total_count=sum(status_counts.values()), original_batch_progress=original_batch_progress)
 
     @staticmethod
     def _receipt(row, *, duplicate=False):
@@ -279,15 +314,9 @@ class DesktopService(WorkBox):
     def _commit_text(connection, receipt, projects):
         # Resolve every name before creating any batch/project. The caller owns
         # the write transaction, including review confirmation and queued intake.
-        planned = resolve_text_projects(connection, projects)
-        batch_name = receipt['batch_name']
-        suffix = 1
-        while connection.execute('SELECT 1 FROM batches WHERE name=?', (batch_name,)).fetchone():
-            suffix += 1
-            batch_name = receipt['batch_name'] + f' ({suffix})'
-        batch_id = connection.execute('INSERT INTO batches(name) VALUES (?)', (batch_name,)).lastrowid
+        planned = resolve_text_projects(connection, projects, raw_text=receipt['raw_text'])
+        batch_id, batch_name, message_id = create_intake_message(connection, receipt['batch_name'], receipt['raw_text'])
         connection.execute('UPDATE intake_receipts SET batch_name=? WHERE id=?', (batch_name, receipt['id']))
-        message_id = connection.execute('INSERT INTO messages(batch_id,raw_text) VALUES (?,?)', (batch_id, receipt['raw_text'])).lastrowid
         ids, created, reused = [], [], []
         for project, existing_id in planned:
             if existing_id is None:
@@ -341,6 +370,16 @@ class DesktopService(WorkBox):
         return self._attach_workspaces(result)
 
     @_serialized_storage
+    def sync_site_tasks(self, tasks, *, cancel_event=None):
+        """Import the verified original-site tasks selected by the desktop workflow."""
+        cancelled(cancel_event)
+        with self.db.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            result = import_site_tasks(connection, tasks)
+            cancelled(cancel_event)
+        return self._attach_workspaces(result)
+
+    @_serialized_storage
     def receive_task_text(self, text, *, group_id=None, new_round=False, request_id=None):
         return self.task_groups.receive(text, group_id=group_id, new_round=new_round,
                                         request_id=request_id)
@@ -353,7 +392,12 @@ class DesktopService(WorkBox):
                 result['project_ids'] = list(dict.fromkeys(self.db.canonical_project_id(pid) for pid in original))
                 if result['project_ids'] != original:
                     result['original_project_ids'] = original
-                result['workspaces'] = self.workspaces.ensure_projects(result['project_ids'])
+                workspaces = []
+                project_ids = result['project_ids']
+                for start in range(0, len(project_ids), MAX_PROJECTS_PER_WORKSPACE_CALL):
+                    workspaces.extend(self.workspaces.ensure_projects(
+                        project_ids[start:start + MAX_PROJECTS_PER_WORKSPACE_CALL]))
+                result['workspaces'] = workspaces
             except (OSError, ValueError, RuntimeError) as error:
                 result['workspace_error'] = str(error)
         return result
@@ -373,6 +417,19 @@ class DesktopService(WorkBox):
                 WHERE p.batch_id=? AND d.archived_at IS NULL AND x.deleted_at IS NULL
                 AND NOT EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id=p.id) ORDER BY p.id''', (project['batch_id'],))]
         return self.workspaces.ensure_projects(ids)
+
+    @_serialized_storage
+    def sync_personal_site_snapshot(self, snapshot):
+        from workbox.projects.original_site import OriginalSiteProjects
+        return OriginalSiteProjects(self.db, self.workspaces).sync(snapshot.account, snapshot.tasks)
+
+    @_serialized_storage
+    def bind_personal_site_task(self, account, task, project_id):
+        from workbox.projects.original_site import OriginalSiteProjects
+        projects = OriginalSiteProjects(self.db, self.workspaces)
+        if project_id is None:
+            return projects.create_for_selected(account, task, confirmed=True)
+        return projects.bind_existing(account, task, project_id, confirmed=True)
 
     def get_project(self, project_id):
         result = super().get_project(project_id)
@@ -450,21 +507,28 @@ class DesktopService(WorkBox):
     def file_candidates(self, path):
         return self.file_routing(path)['candidates']
 
-    def file_routing(self, path):
+    def file_routing(self, path, *, personal_account=None):
         source = plain_path(path, allow_network=True)
         all_projects = {row['id']: row for row in self.list_projects(archived=None, deleted=None)}
+        registered = [row for row in self.workspaces.list_workspaces(include_archived=True)
+                      if path_is_within(source, row['path'])]
+        registered_paths = [Path(row['path']) for row in registered]
         with self.db.connect() as connection:
             retired = [dict(row) for row in connection.execute('''SELECT w.path,c.canonical_id
                 FROM project_workspaces w JOIN project_merges m ON m.source_id=w.project_id
                 JOIN project_canonical c ON c.project_id=w.project_id''')]
-        retained_ids = {row['canonical_id'] for row in retired if path_is_within(source, row['path'])}
+        retained_ids = set()
+        for row in retired:
+            root = Path(row['path'])
+            # 旧布局有活动项目登记在保留目录下，归属以其独立登记边界为准。
+            if path_is_within(source, root) and not any(
+                    directory != root and directory.is_relative_to(root) for directory in registered_paths):
+                retained_ids.add(row['canonical_id'])
         if retained_ids:
             return dict(candidates=[row for pid, row in all_projects.items() if pid in retained_ids
                                     and not row.get('archived_at') and not row.get('deleted_at')],
                         basis='来源位于已合并项目的保留备份目录，请明确选择保留项目后再收录。', requires_choice=True)
-        registered = self.workspaces.list_workspaces(include_archived=True)
-        protected = [all_projects.get(row['project_id'], {}) for row in registered
-                     if path_is_within(source, row['path'])]
+        protected = [all_projects.get(row['project_id'], {}) for row in registered]
         if any(row.get('deleted_at') for row in protected):
             return dict(candidates=[], basis='来源位于已删除项目工作目录，请恢复项目或人工选择', requires_choice=True)
         if any(row.get('archived_at') for row in protected):
@@ -472,8 +536,7 @@ class DesktopService(WorkBox):
         retained = [row for row in all_projects.values() if not row.get('deleted_at')]
         active = self.list_projects()
         by_id = {row['id']: row for row in active}
-        inside = [by_id[row['project_id']] for row in self.workspaces.list_workspaces()
-                  if row['project_id'] in by_id and path_is_within(source, row['path'])]
+        inside = [by_id[row['project_id']] for row in registered if row['project_id'] in by_id]
         if source.suffix.casefold() == '.zip':
             named = match_projects(source.name, retained, include_annotations=False)
             if not named:
@@ -486,10 +549,40 @@ class DesktopService(WorkBox):
         if not named['candidates']:
             # 明确材料规则仍可纠正已删除的误建名称；开放附注则必须先比较所有长名。
             named = match_work_file_projects(source.name, list(all_projects.values()))
+        if source.suffix.casefold() == '.docx':
+            file_base = versionless_project_key(source.stem)
+            ranked = [(original_site_name_match(source.stem, row['original_task_title']), row)
+                      for row in all_projects.values() if row.get('original_task_title')]
+            best = max((rank for rank, _ in ranked), default=OriginalSiteNameMatch.NONE)
+            original = {row['id']: row for rank, row in ranked if rank and rank == best}
+            if original:
+                basis = {
+                    OriginalSiteNameMatch.FULL: '文件名匹配已关联的原站任务全名',
+                    OriginalSiteNameMatch.FORMATTED_NUMBER: '文件名与已关联原站任务的列表编号格式不同',
+                    OriginalSiteNameMatch.OMITTED_NUMBER: '文件名与已关联原站任务仅有列表编号差异',
+                    OriginalSiteNameMatch.OMITTED_VERSION: '文件名省略已关联原站任务的版本号',
+                }[best]
+                fallback = best != OriginalSiteNameMatch.FULL
+                candidates = {row['id']: row for row in named['candidates']}
+                candidates.update(original)
+                named = dict(candidates=list(candidates.values()), basis=basis)
+                if fallback and len(original) > 1:
+                    named['requires_choice'] = True
+                if fallback and personal_account and any(
+                        row['original_account_username'] != personal_account for row in original.values()):
+                    named.update(requires_choice=True,
+                                 basis=basis + '，涉及其他原站账号的项目，请明确选择')
+            if file_base is not None:
+                candidates = {row['id']: row for row in named['candidates'] + inside}
+                if any(not original_site_name_match(source.stem, row['original_task_title'])
+                       and original_site_name_match(file_base, row['original_task_title']) == OriginalSiteNameMatch.OMITTED_VERSION
+                       for row in candidates.values()):
+                    named = dict(candidates=list(candidates.values()), requires_choice=True,
+                                 basis='文件名与已关联的原站任务版本不同，请明确选择')
         if any(row.get('archived_at') or row.get('deleted_at') for row in named['candidates']):
             return dict(candidates=[row for row in named['candidates'] if not row.get('archived_at') and not row.get('deleted_at')],
                 basis=named['basis'] + '，涉及已归档或已删除项目，请恢复项目或人工选择', requires_choice=True)
-        if not inside:
+        if not inside or named.get('requires_choice'):
             return named
         if not named['candidates']:
             return dict(candidates=inside, basis='已登记的项目工作目录')
@@ -593,9 +686,11 @@ class DesktopService(WorkBox):
             return metadata
 
     @_serialized_storage
-    def receive_path(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None, folder_items=None):
+    def receive_path(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None,
+                     folder_items=None, personal_account=None):
         """在后台判断文件/目录与归属；需要人工选择时返回事实，界面线程再提问。"""
         routing = {}
+        account_options = {'personal_account': personal_account} if personal_account else {}
         try:
             if folder_items is not None:
                 if manual is not True or project_id is None:
@@ -609,11 +704,11 @@ class DesktopService(WorkBox):
             if source.is_dir():
                 from workbox.storage.folder_intake import FolderIntake
                 result = FolderIntake(self).receive(source, project_id, cancel_event=cancel_event,
-                    progress=progress, manual=manual)
+                    progress=progress, manual=manual, **account_options)
                 result['manual_choice_attempted'] = manual is True
                 return result
             if project_id is None and not self.is_bundle_candidate(source.name):
-                routing = self.file_routing(source)
+                routing = self.file_routing(source, **account_options)
                 candidates = routing['candidates']
                 if routing.get('requires_choice') or len(candidates) > 1:
                     self.record_file_decision(source, 'needs-choice', routing)
@@ -628,12 +723,14 @@ class DesktopService(WorkBox):
             self.record_file_decision(path, 'cancelled' if isinstance(error, CancelledError) else 'failed',
                 routing, project_id=project_id, manual=manual, message=str(error))
             raise
-        return self.receive_file(source, project_id, cancel_event=cancel_event, progress=progress, manual=manual)
+        return self.receive_file(source, project_id, cancel_event=cancel_event, progress=progress, manual=manual,
+                                 **account_options)
 
     @_serialized_storage
-    def receive_file(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None):
+    def receive_file(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None, personal_account=None):
         ordinary = Path(path).suffix.casefold() != '.zip'
         routing, failure_status, created = {}, 'failed', {}
+        account_options = {'personal_account': personal_account} if personal_account else {}
         try:
             source = _path(path, allow_network=True)
             cancelled(cancel_event)
@@ -646,7 +743,7 @@ class DesktopService(WorkBox):
             with ZipLease(source, movable=False) as lease:
                 if not ordinary:
                     _zip_structure(lease.stream, cancel_event)
-            routing = self.file_routing(source)
+            routing = self.file_routing(source, **account_options)
             if routing.get('requires_choice') and (project_id is None or manual is False):
                 failure_status = 'needs-choice'
                 raise ValueError('文件归属未确定，请恢复已归档项目或选择文件对应的项目。')
@@ -689,7 +786,7 @@ class DesktopService(WorkBox):
                     if not name or len(name) > 200:
                         raise ValueError('项目名称需要 1 至 200 个字符，请调整文件名。')
                     created = self._capture_file_projects(source, [name])
-                    routing = self.file_routing(source)
+                    routing = self.file_routing(source, **account_options)
                     choices = routing['candidates']
                     if len(choices) != 1 or routing.get('requires_choice') or not created['project_ids']:
                         failure_status = 'needs-choice'
@@ -744,6 +841,13 @@ class DesktopService(WorkBox):
                 cancel_event=cancel_event, progress=progress)
         from workbox.storage.delivery_archive import ProjectDeliveryArchive
         return ProjectDeliveryArchive(self, self.workspaces).confirm(project_id, confirmed=confirmed,
+            cancel_event=cancel_event, progress=progress)
+
+    @_serialized_storage
+    def confirm_project_deliveries(self, project_ids, *, confirmed=False, cancel_event=None, progress=None) -> dict:
+        """Copy and verify each project's work files before recording all deliveries."""
+        from workbox.storage.delivery_archive import ProjectDeliveryArchive
+        return ProjectDeliveryArchive(self, self.workspaces).confirm_many(project_ids, confirmed=confirmed,
             cancel_event=cancel_event, progress=progress)
 
     def preview_project_rename(self, project_id, name, merge_target_id=None, *, cancel_event=None, progress=None):

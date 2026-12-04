@@ -30,7 +30,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 
 `scripts/build.ps1` 使用当前克隆的 `.venv`，Inno Setup 6 在发布机单独安装。不要以更新日期为由重建或重新安装一个字节相同的正式版本。
 
+发布机的 Windows 回归环境无法执行完整构建时，可在已评审的 `main` 上手动运行
+`WorkBox frozen release candidate`，输入该分支当前完整提交 SHA。该工作流调用同一
+`scripts/build.ps1`，完整测试和构建标识检查通过后才提供冻结程序、源提交和运行载荷摘要。
+下载产物后核对提交与摘要，再用发布机的 Inno Setup 编译和验收安装包。该工作流只读仓库，
+不创建标签、公开发行或部署官网。
+
 新标签使用附注标签，并仅在核验后通过一次性 `WORKBOX_RELEASE_TAGS=1` 允许本地 hook 创建；该变量不允许覆盖或删除已有标签。服务器端标签规则仍然生效。推送后核对远端标签目标，不使用 `--force` 或资产 `--clobber`。
+
+本地无法推送已验证的标签时，仓库所有者可在主线手动运行安装验收并勾选 `annotate_tag`。默认关闭。只有本轮安装验收成功且草稿安装包摘要仍相同，独立任务才创建指向已核验提交的附注标签。发行保持草稿，已有标签只核对。
 
 网站部署凭据由发布者本机登录或受保护的 CI environment 提供，不复制个人 OAuth 到源码或 PR。当前 CI **只检查，不自动部署，也不自动公开安装包**。执行部署时，应直接针对已核验的干净克隆 `website/wrangler.jsonc`，保存 SHA 和部署 ID；不得改其他站点或重置 Durable Object。
 
@@ -47,6 +55,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 验收覆盖上一版全新安装、匿名数据库及材料保护、候选原目录升级、逐文件摘要、运行时构建标识
 及卸载后匿名数据保留。存在任何既有 WorkBox 安装注册信息时直接拒绝测试；不在工作电脑上
 临时覆盖卸载注册项。通过前不得公开候选，也不得把云端虚拟机称为第二台物理设备。
+
+## 随正式版提供增量更新
+
+每个支持的来源构建分别保留对应正式版的干净安装载荷及清单。候选目标使用与本次完整安装包同一构建的载荷。
+运行 `python -m scripts.build_incremental_update --base <来源载荷> --target <目标载荷> --output <增量包文件> --from-tag <来源标签> --to-tag <目标标签>`。
+记录实际文件名、大小和 SHA-256，只在增量包小于本次完整安装包时发布该资产。
+
+草稿保留完整安装包，同步上传对应 `.wbdelta` 并核对资产摘要。对每个支持的来源构建运行 `WorkBox installer acceptance`，填写 `previous_tag` 和该增量包的 `delta_sha256`。验收核对来源版本的更新助手实际应用增量包、最终运行时和匿名数据。只有对应验收和完整安装包验收都通过，才公开新版本并在官网更新清单加入该增量资产。未匹配来源构建的客户端继续可用完整安装包。
+应用重启可初始化表或触发 SQLite 检查点。重启后的数据库验收检查完整性和已写入的匿名记录，并核对材料字节。
+
+官网上线验收核对 `/updates/stable.json` 与 GitHub Release，并验证每个已列出的增量包可匿名完整下载、支持范围读取且校验一致。
+增量格式、客户端选择和失败恢复见 [文件级增量更新协议](INCREMENTAL-UPDATES.md)。
 
 ## 失败与回退
 

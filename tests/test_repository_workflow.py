@@ -254,3 +254,39 @@ def test_ci_shard_keeps_reports_and_fixtures_in_selected_directory(tmp_path, mon
         'files': [str(Path('tests/test_b.py')), str(Path('tests/test_e.py'))],
     }
     assert default_output.exists() == (path_kind == 'default')
+
+
+def test_frozen_release_workflow_builds_only_exact_main_without_publication():
+    workflow = (ROOT / '.github/workflows/frozen-release-candidate.yml').read_text(encoding='utf-8')
+    assert "workflow_dispatch:" in workflow
+    assert "github.ref == 'refs/heads/main'" in workflow
+    assert 'github.sha == inputs.source_sha' in workflow
+    assert 'permissions:\n  contents: read' in workflow
+    assert 'contents: write' not in workflow
+    assert '& ./scripts/build.ps1 -Workstation' in workflow
+    assert "-LiteralPath 'dist/workstation/WorkBox'" in workflow
+    assert 'dist/workstation/WorkBox/' in workflow
+    assert '.local/workstation-freeze/final-tests.xml' in workflow
+    assert '.local/workstation-freeze/FREEZE_PROVENANCE.json' in workflow
+    assert '.local/workstation-freeze/qt-engine-files.json' in workflow
+    assert 'workstation_payload --frozen' in workflow
+    assert 'gh release' not in workflow
+
+
+def test_installer_acceptance_annotates_only_an_explicit_verified_draft():
+    workflow = (ROOT / '.github/workflows/installer-acceptance.yml').read_text(encoding='utf-8')
+    original_jobs, annotation = workflow.split('\n  annotate_tag:\n', 1)
+    tag_input = original_jobs.split('      annotate_tag:\n', 1)[1].split('\npermissions:', 1)[0]
+    assert 'type: boolean' in tag_input and 'default: false' in tag_input
+    assert 'needs: [download, verify]' in annotation and "needs.verify.result == 'success'" in annotation
+    assert 'inputs.annotate_tag' in annotation
+    assert "github.repository == '232577/workbox'" in annotation
+    assert "github.ref == 'refs/heads/main'" in annotation and "github.actor == '232577'" in annotation
+    assert 'runs-on: ubuntu-latest' in annotation and 'contents: write' in annotation
+    assert 'draft == true' in annotation and '--arg digest "sha256:$INSTALLER_SHA"' in annotation
+    assert '.target_commitish == $source' in annotation
+    assert 'DELTA_NAME: ${{ needs.download.outputs.delta_name }}' in annotation
+    assert '--arg delta_digest "sha256:$DELTA_SHA"' in annotation
+    assert 'git/matching-refs/tags/' in annotation
+    assert annotation.count('gh api --method POST') == 2
+    assert 'gh release' not in annotation and 'scripts.verify_installer_windows' not in annotation

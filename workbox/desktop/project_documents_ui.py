@@ -1,22 +1,26 @@
 """项目已有文档的只读异步列表，未变化时保持条目、选择和滚动。"""
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QUrl, QSize, Signal
-from PySide6.QtGui import QColor, QDesktopServices
-from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QHeaderView, QMenu, QTableWidgetItem, QVBoxLayout, QWidget, QSizePolicy, QMessageBox
+from PySide6.QtCore import QMimeData, QSize, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QDrag, QKeySequence
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QHBoxLayout, QHeaderView,
+                               QMenu, QMessageBox, QSizePolicy, QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import FluentIcon
 
+from workbox.desktop.floating import DOCUMENT_DRAG_MIME
 from workbox.desktop.fluent_views import ITEM_TEXT_TONE_ROLE, WorkbenchTableWidget
-from workbox.storage.native_files import plain_path
-from workbox.storage.project_documents import list_project_documents
 from workbox.desktop.theme import theme_signal, tokens
 from workbox.desktop.ui import FileJob, human_size, label, local_timestamp
 from workbox.desktop.ui_components import button
+from workbox.storage.native_files import plain_path
+from workbox.storage.project_documents import list_project_documents
 
 
 DOCUMENT_EXTENSIONS = {'.txt', '.md', '.pdf', '.doc', '.docx', '.rtf', '.odt',
     '.xls', '.xlsx', '.csv', '.ppt', '.pptx', '.png', '.jpg', '.jpeg', '.gif',
     '.bmp', '.webp', '.zip', '.7z', '.rar', '.json', '.xml', '.yaml', '.yml', '.log'}
+FILE_PATH_ROLE = int(Qt.UserRole) + 1
+PREFERRED_DROP_EFFECT = 'application/x-qt-windows-mime;value="Preferred DropEffect"'
 
 
 class DocumentTable(WorkbenchTableWidget):
@@ -25,7 +29,44 @@ class DocumentTable(WorkbenchTableWidget):
     width_about_to_change = Signal()
     width_changed = Signal()
 
+    def selected_file_path(self) -> str | None:
+        rows = self.selectionModel().selectedRows(0)
+        return rows[0].data(FILE_PATH_ROLE) if rows else None
+
+    def _file_mime_data(self) -> QMimeData | None:
+        selected_path = self.selected_file_path()
+        if not selected_path:
+            return None
+        try:
+            path = plain_path(selected_path)
+            if not path.is_file():
+                return None
+        except (OSError, ValueError):
+            return None
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path))])
+        return mime
+
+    def copy_selected_file(self) -> None:
+        mime = self._file_mime_data()
+        if mime is not None:
+            # Windows Shell DROPEFFECT_COPY is a little-endian DWORD.
+            mime.setData(PREFERRED_DROP_EFFECT, b'\x01\x00\x00\x00')
+            QApplication.clipboard().setMimeData(mime)
+
+    def startDrag(self, _supported_actions):
+        mime = self._file_mime_data()
+        if mime is not None:
+            mime.setData(DOCUMENT_DRAG_MIME, b'1')
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            drag.exec(Qt.CopyAction, Qt.CopyAction)
+
     def keyPressEvent(self, event):
+        if event.matches(QKeySequence.Copy):
+            event.accept()
+            self.copy_selected_file()
+            return
         if (event.key() in (Qt.Key_Return, Qt.Key_Enter)
                 and event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier)):
             event.accept()
@@ -46,11 +87,13 @@ class DocumentTable(WorkbenchTableWidget):
 class ProjectDocumentsPane(QWidget):
     folder_requested = Signal(str)
     history_archive_requested = Signal(dict)
+    team_requested = Signal(str)
 
     def __init__(self, service, parent=None):
         super().__init__(parent)
         self.service = service
         self.project_id = None
+        self._preview_only = False
         self.worker = None
         self.documents = []
         self._generation = 0
@@ -81,11 +124,17 @@ class ProjectDocumentsPane(QWidget):
         self.file_menu_button = button('文件操作')
         self.file_menu_button.setObjectName('documentActionsButton')
         self.file_menu_button.setAccessibleName('更多文件操作')
-        self.file_menu_button.setToolTip('定位所选文件、查看历史文稿或刷新列表。')
+        self.file_menu_button.setToolTip('复制或定位所选文件、查看历史文稿或刷新列表。')
         self.file_menu = QMenu(self.file_menu_button)
         self.file_menu.setToolTipsVisible(True)
         self.file_menu_button.setMenu(self.file_menu)
+        self.copy_action = self.file_menu.addAction('复制文件')
+        self.copy_action.setEnabled(False)
+        self.copy_action.setToolTip('复制文件（Ctrl+C），可粘贴到资源管理器。')
         self.folder_action = self.file_menu.addAction('所在目录', self.open_selected_folder)
+        self.team_action = self.file_menu.addAction('用此手册交件', self.request_team_delivery)
+        self.team_action.setObjectName('sendToTeam')
+        self.team_action.setEnabled(False)
         self.folder_action.setToolTip('打开所选文件或归档的上一级目录。')
         self.file_menu.addAction('刷新文档', self.request_refresh)
         self.file_menu.addSeparator()
@@ -121,6 +170,8 @@ class ProjectDocumentsPane(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setDragDropMode(QAbstractItemView.DragOnly)
+        self.copy_action.triggered.connect(self.table.copy_selected_file)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -194,8 +245,12 @@ class ProjectDocumentsPane(QWidget):
             finally:
                 self._fitting_columns = False
 
-    def set_project(self, project_id):
+    def set_project(self, project_id, *, preview_only=False):
+        preview_changed = self._preview_only != preview_only
+        self._preview_only = preview_only
         if project_id == self.project_id:
+            if preview_changed:
+                self.update_actions()
             self.request_refresh()
             return
         self.project_id = project_id
@@ -330,6 +385,10 @@ class ProjectDocumentsPane(QWidget):
                 self.table.setRowCount(len(self.documents))
             for row_index, record in enumerate(self.documents):
                 name=record['relative_path']
+                file_path = record['path'] if record['exists'] and not record.get('is_directory') else None
+                flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+                if file_path:
+                    flags |= Qt.ItemIsDragEnabled
                 if record.get('is_directory') and record['kind']=='材料归档':
                     name='交付材料 · '+local_timestamp(record.get('archived_at') or record.get('modified_at'))
                 elif record['kind']=='ZIP归档':
@@ -350,15 +409,17 @@ class ProjectDocumentsPane(QWidget):
                     item = self.table.item(row_index, column)
                     if item is None:
                         item = QTableWidgetItem()
-                        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                         if column == 2:
                             item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                         self.table.setItem(row_index, column, item)
+                    if item.flags() != flags:
+                        item.setFlags(flags)
                     if item.text() != value:
                         item.setText(value)
                     item.setToolTip(tooltip)
                     if column == 0:
                         item.setData(Qt.UserRole, record['id'])
+                        item.setData(FILE_PATH_ROLE, file_path)
                         item.setIcon(icons[bool(record.get('is_directory'))])
                     elif column == 1:
                         item.setData(ITEM_TEXT_TONE_ROLE, None if record['exists'] else 'error')
@@ -478,6 +539,8 @@ class ProjectDocumentsPane(QWidget):
 
     def update_actions(self):
         record = self.current_document()
+        self.copy_action.setEnabled(bool(self.table.selected_file_path()))
+        self.team_action.setEnabled(bool(self._team_document(record)))
         self.history_action.setEnabled(self.project_id is not None)
         self.archive_history_action.setEnabled(self._can_archive_history(record))
         self.open_button.setVisible(record is not None)
@@ -496,8 +559,19 @@ class ProjectDocumentsPane(QWidget):
         self.open_button.setToolTip(tooltip if not record or record['exists'] else
                                     '文件已移动或删除。可查看所在目录或刷新文档。')
 
+    def _team_document(self, record):
+        if (self._preview_only or self._show_history or not record or not record['exists'] or record.get('is_directory')
+                or record['kind'] != '工作文件' or Path(record['path']).suffix.lower() != '.docx'):
+            return None
+        return record['path']
+
+    def request_team_delivery(self):
+        path = self._team_document(self.current_document())
+        if path:
+            self.team_requested.emit(str(path))
+
     def _can_archive_history(self, record):
-        return bool(not self._show_history and record and record['exists']
+        return bool(not self._preview_only and not self._show_history and record and record['exists']
                     and record['kind'] == '工作文件' and type(record.get('work_file_id')) is int
                     and record['work_file_id'] > 0)
 
