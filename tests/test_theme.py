@@ -417,3 +417,65 @@ def test_settings_font_slider_persists_in_sqlite_without_refreshing_projects(the
         panel.document_pane.shutdown()
         panel.close()
         panel.deleteLater()
+
+
+def test_project_scrollbar_gutter_and_thumb_are_consistent(theme, qapp):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QListWidgetItem, QStyle, QStyleOptionSlider
+    from PySide6.QtTest import QTest
+    from workbox.desktop.compact_ui import ProjectList, standard_list_scrolling
+    from workbox.desktop.fluent_views import WorkbenchTableWidget
+    from workbox.desktop.toolbox_board import ProjectBoard
+
+    board, project_list, table = ProjectBoard(), ProjectList(), WorkbenchTableWidget(100, 2)
+    standard_list_scrolling(project_list)
+    standard_list_scrolling(project_list)  # Existing Qt bar, repeatable.
+    statuses = ('待开发', '待交付', '已交付')
+    rows = [dict(id=1000*j+i, name=f'Anonymous project {j}-{i}', status=status)
+            for j, status in enumerate(statuses) for i in range(100)]
+    board.resize(1060, 450)
+    for i in range(100):
+        project_list.addItem(QListWidgetItem(f'Anonymous project {i}'))
+    for widget in (project_list, table):
+        widget.resize(260, 310)
+        widget.show()
+    board.show()
+    lanes = list(board.lanes.values())
+    areas = [x.scroll for x in lanes] + [project_list, table]
+
+    def rects(bar):
+        opt = QStyleOptionSlider()
+        bar.initStyleOption(opt)
+        return [bar.style().subControlRect(QStyle.CC_ScrollBar, opt, control, bar)
+                for control in (QStyle.SC_ScrollBarSlider, QStyle.SC_ScrollBarGroove)]
+
+    try:
+        for mode, scale in (('light', 100), ('dark', 85), ('light', 110)):
+            theme.set_theme(mode, persist=False)
+            theme.set_font_scale(scale, persist=False)
+            board.update_projects(rows)
+            qapp.processEvents()
+            bars = [view.verticalScrollBar() for view in areas]
+            assert all(bar.isVisible() and bar.isEnabled() for bar in bars)
+            assert {bar.width() for bar in bars} == {16}
+            assert {rects(bar)[0].width() for bar in bars} == {16}
+            assert all(32 <= rects(bar)[0].height() < rects(bar)[1].height() for bar in bars)
+            widths = [lane.scroll.viewport().width() for lane in lanes]
+            board.update_projects([])
+            qapp.processEvents()
+            assert [lane.scroll.viewport().width() for lane in lanes] == widths
+            assert all(lane.scroll.verticalScrollBar().isVisible() and
+                       not lane.scroll.verticalScrollBar().isEnabled() for lane in lanes)
+        board.update_projects(rows)
+        qapp.processEvents()
+        bar = lanes[-1].scroll.verticalScrollBar()
+        handle = rects(bar)[0].center()
+        QTest.mousePress(bar, Qt.LeftButton, pos=handle)
+        QTest.mouseMove(bar, handle + QPoint(0, 65))
+        QTest.mouseRelease(bar, Qt.LeftButton, pos=handle + QPoint(0, 65))
+        assert bar.value() > 0 and bar.width() == 16
+    finally:
+        for widget in (board, project_list, table):
+            widget.hide()
+            widget.deleteLater()
+        qapp.processEvents()

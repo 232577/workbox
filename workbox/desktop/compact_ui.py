@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import FluentIcon, setCustomStyleSheet
 
 from workbox.desktop.theme import (
-    MAX_FONT_SCALE, MIN_FONT_SCALE, apply_to, apply_scrollbar, current_font_scale, current_mode,
+    MAX_FONT_SCALE, MIN_FONT_SCALE, apply_to, apply_scrollbar, configure_project_vertical_scroll, current_font_scale, current_mode,
     font_scale_signal, scaled_font_px, set_font_scale, set_theme, theme_signal,
 )
 from workbox.desktop.dialog_lifecycle import transient_dialog
@@ -206,7 +206,6 @@ def standard_list_scrolling(widget):
         for bar in (widget.verticalScrollBar(), widget.horizontalScrollBar()):
             apply_scrollbar(bar)
             bar.setTracking(True)
-        widget.verticalScrollBar().setMinimumWidth(16)
         widget.verticalScrollBar().setAccessibleName((widget.accessibleName() or '列表') + '滚动条')
         return
     widget.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -218,12 +217,9 @@ def standard_list_scrolling(widget):
     widget._scrollbar_style = style
     bar = QScrollBar(Qt.Vertical, widget)
     bar.setStyle(style)
-    bar.setMinimumWidth(18)
     bar.setAccessibleName((widget.accessibleName() or '列表') + '滚动条')
-    apply_scrollbar(bar)
-    bar.setTracking(True)
     widget.setVerticalScrollBar(bar)
-    widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    configure_project_vertical_scroll(widget)
 
 
 def populate(widget, rows, caption, *, clear_selection=False):
