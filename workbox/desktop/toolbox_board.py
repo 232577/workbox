@@ -2,13 +2,14 @@
 
 from collections import Counter
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from workbox.desktop.completed_lane_geometry import CompletedLaneGeometry, ReadingAnchor
 from workbox.desktop.fluent_views import batch_progress_details, batch_progress_summary
 from workbox.desktop.theme import (
     DEFAULT_FONT_SCALE, configure_project_vertical_scroll, current_font_scale, font_scale_signal, scale_font_sizes,
@@ -23,6 +24,7 @@ _LANES = (
     ('已完成', ('已交付',)),
 )
 _SELECTION_MODIFIERS = Qt.ControlModifier | Qt.ShiftModifier
+_COMPLETED_WINDOW_THRESHOLD = 250
 
 
 def _label(text, name):
@@ -173,6 +175,15 @@ class ProjectLane(QFrame):
         self._reading_anchor = None
         self._resize_anchor = None
         self._scroll_input_epoch = 0
+        self._can_window = title == '已完成'
+        self._window_geometry = None
+        self._window_entries = {}
+        self._window_board = None
+        self._window_reflow = QTimer(self)
+        self._window_reflow.setSingleShot(True)
+        self._window_reflow.timeout.connect(self._reflow_completed)
+        if self._can_window:
+            font_scale_signal().connect(self._schedule_completed_reflow)
         section = QVBoxLayout(self)
         section.setContentsMargins(7, 7, 7, 7)
         section.setSpacing(6)
@@ -192,8 +203,147 @@ class ProjectLane(QFrame):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         configure_project_vertical_scroll(self.scroll)
         self.scroll.verticalScrollBar().valueChanged.connect(self._remember_scroll_anchor)
+        if self._can_window:
+            self.scroll.verticalScrollBar().valueChanged.connect(self._paint_completed_window)
         self.scroll.verticalScrollBar().actionTriggered.connect(self._scroll_action)
         section.addWidget(self.scroll, 1)
+
+    def project_ids(self):
+        return self._window_geometry.ids if self._window_geometry is not None else self.rows
+
+    def _schedule_completed_reflow(self, *_):
+        if self._window_geometry is not None:
+            self._window_reflow.start(0)
+
+    def _open_completed_window(self, entries, board):
+        bar = self.scroll.verticalScrollBar()
+        fallback = bar.value()
+        previous = self._window_geometry
+        anchor = previous.anchor(fallback) if previous else None
+        if previous is None:
+            old_anchor = self._scroll_anchor()
+            if old_anchor is not None:
+                anchor = ReadingAnchor(old_anchor[0], -old_anchor[1])
+            content = QWidget()
+            content.setObjectName('projectBoardContent')
+            self.rows = {}
+            self.scroll.setWidget(content)
+        self._window_board = board
+        before = self._window_entries
+        self._window_entries = {entry[0]: entry for entry in entries}
+        for pid in tuple(self.rows):
+            if self._window_entries.get(pid) != before.get(pid):
+                self._remove_window_row(pid)
+        self.count.setText(str(len(entries)))
+        self.setAccessibleDescription(f'{len(entries)} 个项目')
+        self._reflow_completed(anchor=anchor, previous=previous, fallback=fallback)
+
+    def _reflow_completed(self, *, anchor=None, previous=None, fallback=None):
+        if not self._window_entries or self._window_board is None:
+            return
+        bar = self.scroll.verticalScrollBar()
+        if fallback is None:
+            fallback = bar.value()
+        if previous is None:
+            previous = self._window_geometry
+        if anchor is None and previous is not None:
+            anchor = previous.anchor(fallback)
+        viewport = self.scroll.viewport()
+        self._window_geometry = self._measure_completed(max(viewport.width(), 48))
+        self.scroll.widget().setFixedHeight(self._window_geometry.height)
+        if not bar.isSliderDown():
+            bar.setValue(self._window_geometry.scroll_to_anchor(anchor, viewport.height(),
+                                                               previous=previous, fallback=fallback))
+        self._paint_completed_window()
+
+    def _measure_completed(self, width):
+        # Reuse the actual Qt card layout for each badge style. Font-metric
+        # estimates wrap Chinese and mixed-language titles differently.
+        holder = QWidget(self.scroll.widget())
+        holder.hide()
+        prototypes = {}
+        view = []
+        try:
+            for pid, entry in self._window_entries.items():
+                name, urgency = entry[1:3]
+                if urgency not in prototypes:
+                    probe = ProjectTitle(0, '', urgency, draggable=False)
+                    probe.setParent(holder)
+                    probe.show()
+                    label = probe.findChild(QLabel, 'projectBoardName')
+                    probe.ensurePolished()
+                    label.ensurePolished()
+                    prototypes[urgency] = (probe, label)
+                probe, label = prototypes[urgency]
+                label.setText(name)
+                layout = probe.layout()
+                layout.invalidate()
+                height = layout.totalHeightForWidth(max(10, width - 1))
+                view.append((pid, max(probe.minimumHeight(), height)))
+        finally:
+            holder.deleteLater()
+        return CompletedLaneGeometry(view, spacing=5, padding=1)
+
+    def _remove_window_row(self, pid):
+        title = self.rows.pop(pid)
+        title.hide()
+        title.deleteLater()
+
+    def _paint_completed_window(self, *_):
+        geom = self._window_geometry
+        if geom is None:
+            return
+        viewport = self.scroll.viewport()
+        bar = self.scroll.verticalScrollBar()
+        current = geom.visible_rows(bar.value(), viewport.height())
+        visible = {pid for pid, _, _ in current}
+        focus = QApplication.focusWidget()
+        if focus in self.rows.values():
+            # Keep the focused widget alive while navigating with the keyboard.
+            visible.update(pid for pid, title in self.rows.items() if title is focus)
+        for pid in tuple(self.rows):
+            if pid not in visible or pid not in self._window_entries:
+                self._remove_window_row(pid)
+        content = self.scroll.widget()
+        selected = set(self._window_board.selected_ids)
+        for pid, top, height in current:
+            title = self.rows.get(pid)
+            if title is None:
+                title = self._project_title(self._window_entries[pid], self._window_board, selected)
+                title.setParent(content)
+                title.installEventFilter(self)
+                self.rows[pid] = title
+            title.setGeometry(0, top, max(10, viewport.width()-1), height)
+            title.show()
+
+    def eventFilter(self, watched, event):
+        geom = self._window_geometry
+        if (geom is not None and event.type() == QEvent.KeyPress
+                and event.key() in (Qt.Key_Tab, Qt.Key_Backtab)
+                and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
+            current = next((pid for pid, row in self.rows.items() if row is watched), None)
+            if current in geom.by_id:
+                reverse = event.key() == Qt.Key_Backtab or bool(event.modifiers() & Qt.ShiftModifier)
+                target = geom.by_id[current] + (-1 if reverse else 1)
+                if 0 <= target < len(geom.ids):
+                    title = self.ensure_project_materialized(geom.ids[target])
+                    if title is not None:
+                        title.setFocus(Qt.BacktabFocusReason if reverse else Qt.TabFocusReason)
+                        self._paint_completed_window()
+                        return True
+        return super().eventFilter(watched, event)
+
+    def ensure_project_materialized(self, project_id):
+        geom = self._window_geometry
+        if geom is not None and project_id in geom.by_id:
+            bar = self.scroll.verticalScrollBar()
+            bounds = geom.by_id[project_id]
+            if (geom.tops[bounds] < bar.value() or
+                    geom.bottoms[bounds] > bar.value() + self.scroll.viewport().height()):
+                bar.setValue(geom.scroll_to_anchor(ReadingAnchor(project_id, 0),
+                                                  self.scroll.viewport().height()))
+            self._paint_completed_window()
+        return self.rows.get(project_id)
 
     def _scroll_action(self, *_):
         self._scroll_input_epoch += 1
@@ -221,6 +371,10 @@ class ProjectLane(QFrame):
         self._remember_scroll_anchor()
 
     def resizeEvent(self, event):
+        if self._window_geometry is not None:
+            super().resizeEvent(event)
+            self._schedule_completed_reflow()
+            return
         if self._resize_anchor is None and event.size().width() != event.oldSize().width():
             # Qt reflows the scroll area's rows before delivering the frame's resize event.
             self._resize_anchor = self._reading_anchor
@@ -317,6 +471,19 @@ class ProjectLane(QFrame):
         signature = tuple(entries)
         if signature == self._signature:
             return
+        # Keep the windowed layout when filtering a large lane to a smaller nonempty list.
+        # Rebuilding hundreds of widgets at the threshold would bring the pause back.
+        if (self._can_window and batch_info is None and signature
+                and (len(signature) >= _COMPLETED_WINDOW_THRESHOLD or self._window_geometry is not None)):
+            self._signature = signature
+            self._open_completed_window(signature, board)
+            return
+        if self._window_geometry is not None:
+            self._window_reflow.stop()
+            self._window_geometry = None
+            self._window_entries.clear()
+            self._window_board = None
+            self._signature = None
         if batch_info is None and self._patch_plain_rows(signature, board):
             self._signature = signature
             return
@@ -586,7 +753,7 @@ class ProjectBoard(QWidget):
                 for row in rows
             }
             self.lanes[name].update_projects(rows, duplicates, self, batch_info=batch_info)
-        visible_ids = tuple(pid for lane in self.lanes.values() for pid in lane.rows)
+        visible_ids = tuple(pid for lane in self.lanes.values() for pid in lane.project_ids())
         previous_selection = set(self.selected_ids)
         selected_ids = tuple(pid for pid in visible_ids if pid in previous_selection)
         self._set_selection(selected_ids[:1] if single_selection else selected_ids)
@@ -599,7 +766,7 @@ class ProjectBoard(QWidget):
         widget.hide()
 
     def set_detail_project(self, project_id):
-        lane = next((lane for lane in self.lanes.values() if project_id in lane.rows), None)
+        lane = next((lane for lane in self.lanes.values() if project_id in lane.project_ids()), None)
         if lane is self._detail_lane:
             return False
         self._detail_lane = lane
@@ -613,18 +780,18 @@ class ProjectBoard(QWidget):
         self._detail_widget.setVisible(lane is not None)
         self.columns.activate()
         if lane is not None:
-            self._set_selection(tuple(pid for pid in self.selected_ids if pid in lane.rows))
+            self._set_selection(tuple(pid for pid in self.selected_ids if pid in lane.project_ids()))
         return True
 
     def _displayed_lanes(self):
         return (self._detail_lane,) if self._detail_lane is not None else self.lanes.values()
 
     def _visible_ids(self):
-        return tuple(pid for lane in self._displayed_lanes() for pid in lane.rows)
+        return tuple(pid for lane in self._displayed_lanes() for pid in lane.project_ids())
 
     @property
     def visible_project_count(self):
-        return sum(len(lane.rows) for lane in self._displayed_lanes())
+        return sum(len(lane.project_ids()) for lane in self._displayed_lanes())
 
     def project_has_focus(self, project_id):
         focus = self.window().focusWidget()
@@ -681,7 +848,7 @@ class ProjectBoard(QWidget):
 
     def focus_project(self, project_id, *, select=True):
         for lane in self._displayed_lanes():
-            title = lane.rows.get(project_id)
+            title = lane.ensure_project_materialized(project_id)
             if title is not None:
                 if select and project_id not in self.selected_ids:
                     self._selection_anchor = project_id

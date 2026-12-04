@@ -120,3 +120,90 @@ def test_compact_font_scales_existing_board_cards_without_rebuilding():
         board.close()
         board.deleteLater()
         app.processEvents()
+
+
+def test_large_completed_lane_keeps_scroll_focus_selection_and_actions():
+    app = QApplication.instance() or QApplication([])
+    board = ProjectBoard()
+    board.resize(1040, 490)
+    lane = board.lanes['已完成']
+    statuses = [dict(id=i, name='匿名已完成项目 ' + str(i) + ' 历史复核归档' * (i % 3),
+                     status='已交付')
+                for i in range(1, 877)]
+    previous = current_font_scale()
+    from PySide6.QtGui import QContextMenuEvent
+    opened, contexts = [], []
+    board.project_requested.connect(opened.append)
+    board.context_requested.connect(lambda pid, _pos: contexts.append(pid))
+    try:
+        board.update_projects(statuses)
+        board.show()
+        app.processEvents()
+        assert board.visible_project_count == 876
+        assert 0 < len(lane.rows) < 30
+        assert board.focus_project(690)
+        bar = lane.scroll.verticalScrollBar()
+        assert bar.value() > 0 and bar.width() == 16
+        assert board.project_has_focus(690)
+        assert board.selected_ids == (690,)
+        QTest.keyClick(lane.rows[690], Qt.Key_Return)
+        assert opened == [690]
+        QTest.keyClick(lane.rows[690], Qt.Key_Tab)
+        assert board.project_has_focus(691) and board.selected_ids == (690,)
+        QTest.keyClick(lane.rows[691], Qt.Key_Backtab, Qt.ShiftModifier)
+        assert board.project_has_focus(690)
+        board.select(699, Qt.ControlModifier)
+        assert board.selected_ids == (690, 699)
+        anchor = lane._window_geometry.anchor(bar.value())
+        set_font_scale(110, persist=False)
+        app.processEvents()
+        QTest.qWait(50)
+        assert lane._window_geometry.anchor(bar.value()).project_id == anchor.project_id
+        assert board.visible_project_count == 876
+        assert board.selected_ids == (690, 699)
+        assert len(lane.rows) < 30
+        board.select_all()
+        assert len(board.selected_ids) == 876
+        board.update_projects([item for item in statuses if item['id'] != 698])
+        app.processEvents()
+        assert board.visible_project_count == 875 and 698 not in board.selected_ids
+        assert board.focus_project(875)
+        assert board.project_has_focus(875)
+        title = lane.rows[875]
+        pos = title.rect().center()
+        menu = QContextMenuEvent(QContextMenuEvent.Mouse, pos, title.mapToGlobal(pos))
+        QApplication.sendEvent(title, menu)
+        assert contexts == [875]
+    finally:
+        board.close()
+        board.deleteLater()
+        set_font_scale(previous, persist=False)
+        app.processEvents()
+
+
+def test_windowed_completed_titles_keep_all_wrapped_lines(monkeypatch):
+    import workbox.desktop.toolbox_board as board_module
+
+    monkeypatch.setattr(board_module, '_COMPLETED_WINDOW_THRESHOLD', 6)
+    app = QApplication.instance() or QApplication([])
+    previous = current_font_scale()
+    board = ProjectBoard()
+    board.resize(720, 500)
+    rows = [dict(id=i, name=f'{i} 匿名归档交付项目 工程设计施工管理数据复核 '
+                             '路面参数检测与分析 匿名验收记录 ' * 3,
+                 status='已交付') for i in range(1, 7)]
+    try:
+        board.update_projects(rows)
+        board.show()
+        for scale in (85, 100, 110):
+            set_font_scale(scale, persist=False)
+            QTest.qWait(15)
+            assert board.focus_project(3)
+            card = board.lanes['已完成'].rows[3]
+            label = card.findChild(QLabel, 'projectBoardName')
+            assert label.height() >= label.heightForWidth(label.width())
+    finally:
+        board.close()
+        board.deleteLater()
+        set_font_scale(previous, persist=False)
+        app.processEvents()
