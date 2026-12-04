@@ -415,9 +415,12 @@ def test_real_delivery_worker_preserves_scrolled_board_in_compact_mode(tmp_path,
     tasks = [Task(str(i), name, account.id, Stage.READY, str(i),
                   original_batch_id='test-tall', original_batch_name=long_batch)
              for i, name in enumerate(names, 1)]
-    assert service.sync_personal_site_snapshot(Snapshot(account, tuple(tasks))) == len(names)
-    second_id, = service.receive_text('匿名第二批交付项目')['project_ids']
-    ids = [row['id'] for row in service.list_projects() if row['original_batch_id'] == 'test-tall']
+    tasks.append(Task('25', '匿名第二批交付管理系统', account.id, Stage.READY, '25',
+                      original_batch_id='test-singleton', original_batch_name='匿名交付批次'))
+    assert service.sync_personal_site_snapshot(Snapshot(account, tuple(tasks))) == len(tasks)
+    projects = service.list_projects()
+    second_id, = [row['id'] for row in projects if row['original_batch_id'] == 'test-singleton']
+    ids = [row['id'] for row in projects if row['original_batch_id'] == 'test-tall']
     for pid in (*ids, second_id):
         service.db.set_status(pid, '待交付')
     for pid in (ids[9], ids[8], second_id):
