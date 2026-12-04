@@ -205,7 +205,7 @@ def test_system_color_changes_only_follow_in_system_mode(theme, qapp):
     finally:
         theme.manager().changed.disconnect(events.append)
 
-@pytest.mark.parametrize('invalid', [True, 85.0, '85', None, 90, [-1]])
+@pytest.mark.parametrize('invalid', [True, 85.0, '85', None, 84, 111, [-1]])
 def test_invalid_font_preference_does_not_write_or_change_display(theme, invalid):
     store = Settings('dark')
     store.values['appearance_font_scale'] = invalid
@@ -336,7 +336,7 @@ def test_font_css_scaling_does_not_change_geometry_or_colors(theme):
     assert theme.scale_font_sizes(css, 85) == css.replace('font-size: 14px', 'font-size: 12px')
 
 
-def test_settings_font_action_persists_in_sqlite_without_refreshing_projects(theme, qapp, tmp_path, monkeypatch):
+def test_settings_font_slider_persists_in_sqlite_without_refreshing_projects(theme, qapp, tmp_path, monkeypatch):
     from workbox.desktop.compact_ui import CompactPanel
     from workbox.desktop.desktop_service import DesktopService
 
@@ -345,26 +345,74 @@ def test_settings_font_action_persists_in_sqlite_without_refreshing_projects(the
     theme.install_theme(service)
     panel = CompactPanel(service)
     try:
-        assert panel.font_scale_actions[100].isChecked()
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QStyle, QStyleOptionSlider
+
         refresh_calls = []
         monkeypatch.setattr(panel, 'refresh', lambda *args, **kwargs: refresh_calls.append(True))
+        writes = []
+        original = service.set_setting
+        def record_write(key, value):
+            writes.append((key, value))
+            return original(key, value)
+        monkeypatch.setattr(service, 'set_setting', record_write)
         appearance = next(a.menu() for a in panel.advanced_menu.actions() if a.text() == '外观')
         font_menu = next(a.menu() for a in appearance.actions() if a.text() == '界面字号')
-        assert [a.text() for a in font_menu.actions()] == ['紧凑（85%）', '默认（100%）', '大字号（110%）']
-        font_menu.actions()[0].trigger()
+        slider = panel.font_scale_slider
+        panel.project_board.update_projects([
+            {'id': i, 'name': f'字号验收项目 {i:03}', 'status': '已交付'}
+            for i in range(1, 121)
+        ])
+        lane = panel.project_board.lanes['已完成']
+        cards = lane.rows.copy()
+        assert len(cards) == 120
+        assert slider.value() == 100
+        assert font_menu.actions()[0].defaultWidget() is slider.parent()
+        assert (slider.minimum(), slider.maximum(), slider.singleStep()) == (85, 110, 1)
+        font_menu.popup(QPoint(100, 100))
         qapp.processEvents()
-        assert panel.font_scale_actions[85].isChecked()
+        slider.setFocus()
+        option = QStyleOptionSlider()
+        slider.initStyleOption(option)
+        handle = slider.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, slider).center()
+        QTest.mousePress(slider, Qt.LeftButton, pos=handle)
+        assert slider.isSliderDown()
+        css_before = qapp.styleSheet()
+        for x in range(handle.x() - 20, handle.x() + 61, 4):
+            QTest.mouseMove(slider, QPoint(x, handle.y()))
+        qapp.processEvents()
+        target = slider.value()
+        assert 100 < target < 110
+        assert panel.font_scale_sample.text().endswith(f'{target}%')
+        assert theme.current_font_scale() == 100 and writes == []
+        assert qapp.styleSheet() == css_before
+        QTest.mouseRelease(slider, Qt.LeftButton, pos=QPoint(handle.x() + 60, handle.y()))
+        assert font_menu.isVisible()
+        assert theme.current_font_scale() == target
+        assert writes == [('appearance_font_scale', target)]
+        # Keyboard adjustments stay responsive and collapse to a single write.
+        QTest.keyClick(slider, Qt.Key_Left)
+        QTest.keyClick(slider, Qt.Key_Left)
+        assert len(writes) == 1
+        QTest.qWait(150)
+        assert theme.current_font_scale() == target - 2
+        assert writes[-1] == ('appearance_font_scale', target - 2)
+        assert len(writes) == 2
+        assert lane.rows.keys() == cards.keys()
+        assert all(lane.rows[i] is widget for i, widget in cards.items())
+        font_menu.hide()
         assert not refresh_calls
         reopened = DesktopService(db_path)
-        assert reopened.get_setting('appearance_font_scale') == 85
+        assert reopened.get_setting('appearance_font_scale') == target - 2
         theme.install_theme()
         assert theme.current_font_scale() == 100
         theme.install_theme(reopened)
-        assert theme.current_font_scale() == 85
+        assert theme.current_font_scale() == target - 2
         assert reopened.db.counts() == {'projects': 0, 'batches': 0, 'zips': 0}
         with pytest.raises(ValueError, match='字号'):
             reopened.set_setting('appearance_font_scale', True)
-        assert reopened.get_setting('appearance_font_scale') == 85
+        assert reopened.get_setting('appearance_font_scale') == target - 2
     finally:
         panel.document_pane.shutdown()
         panel.close()
