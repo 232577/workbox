@@ -221,6 +221,77 @@ class ProjectLane(QFrame):
         self._restore_scroll(self._resize_anchor, self.scroll.verticalScrollBar().value())
         self._resize_anchor = None
 
+    @staticmethod
+    def _project_title(entry, board, selected_ids):
+        pid, name, urgency, status, archived, _ = entry
+        title = ProjectTitle(pid, name, urgency, progress='开发中' if status == '开发中' else '',
+                             draggable=status != '待开发' and not archived)
+        title.setChecked(pid in selected_ids)
+        title.selection_requested.connect(board.select_title)
+        title.detail_requested.connect(board.open_project)
+        title.select_all_requested.connect(board.select_all)
+        title.copy_requested.connect(board.copy_requested)
+        title.context_requested.connect(board.open_context)
+        title.drag_requested.connect(board.file_drag_requested)
+        return title
+
+    def _patch_plain_rows(self, entries, board):
+        previous = self._signature
+        content = self.scroll.widget()
+        if not previous or not entries or self.actions or content is None:
+            return False
+        if any(row[-1] is not None for row in previous):
+            return False
+        before = {entry[0]: entry for entry in previous}
+        after = {entry[0]: entry for entry in entries}
+        retained = {pid for pid, entry in after.items() if before.get(pid) == entry}
+        if not retained or tuple(pid for pid in before if pid in retained) != tuple(
+                pid for pid in after if pid in retained):
+            return False
+        fallback = self.scroll.verticalScrollBar().value()
+        anchor = self._scroll_anchor()
+        layout = content.layout()
+        focus = QApplication.focusWidget()
+        focused_id = None
+        for pid, title in self.rows.items():
+            if pid in retained:
+                continue
+            if focus is title:
+                focused_id = pid
+            layout.removeWidget(title)
+            title.hide()
+            title.deleteLater()
+        selected = set(board.selected_ids)
+        rows = {}
+        for index, entry in enumerate(entries):
+            pid = entry[0]
+            if pid in retained:
+                rows[pid] = self.rows[pid]
+            else:
+                rows[pid] = self._project_title(entry, board, selected)
+                layout.insertWidget(index, rows[pid])
+                rows[pid].show()
+        self.rows = rows
+        self.count.setText(str(len(entries)))
+        self.setAccessibleDescription(f'{len(entries)} 个项目')
+        if focused_id in rows:
+            rows[focused_id].setFocus(Qt.OtherFocusReason)
+        layout.activate()
+        self._restore_scroll(anchor, fallback)
+        if anchor is not None:
+            bar = self.scroll.verticalScrollBar()
+            initial = bar.value()
+
+            def settle_anchor():
+                # QScrollArea can reflow once more when the added/removed child is laid out.
+                # Never restore an old request over a later change or an active scroll.
+                if (self._signature is entries and bar.value() == initial
+                        and not bar.isSliderDown()):
+                    self._restore_scroll(anchor, fallback)
+
+            QTimer.singleShot(0, self, settle_anchor)
+        return True
+
     def update_projects(self, projects, duplicates, board, *, batch_info=None):
         entries = []
         for project in projects:
@@ -234,6 +305,9 @@ class ProjectLane(QFrame):
                             batch_info[pid] if batch_info is not None else None))
         signature = tuple(entries)
         if signature == self._signature:
+            return
+        if batch_info is None and self._patch_plain_rows(signature, board):
+            self._signature = signature
             return
         self._signature = signature
         bar = self.scroll.verticalScrollBar()
@@ -281,16 +355,9 @@ class ProjectLane(QFrame):
                 group_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
                 target.addWidget(group_title)
                 layout.addWidget(batch_frame)
-            for pid, name, urgency, status, archived, _ in group:
-                title = ProjectTitle(pid, name, urgency, progress='开发中' if status == '开发中' else '',
-                                     draggable=status != '待开发' and not archived)
-                title.setChecked(pid in selected_ids)
-                title.selection_requested.connect(board.select_title)
-                title.detail_requested.connect(board.open_project)
-                title.select_all_requested.connect(board.select_all)
-                title.copy_requested.connect(board.copy_requested)
-                title.context_requested.connect(board.open_context)
-                title.drag_requested.connect(board.file_drag_requested)
+            for entry in group:
+                pid, name, _, status, archived, _ = entry
+                title = self._project_title(entry, board, selected_ids)
                 self.rows[pid] = title
                 if status == '待交付' and not archived:
                     row = QHBoxLayout()
