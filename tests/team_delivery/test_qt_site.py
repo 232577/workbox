@@ -7,11 +7,11 @@ from threading import Thread
 from time import monotonic, sleep
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWebEngineCore import QWebEngineScript
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from workbox.team_delivery.contracts import ActionUncertain, GatewayError, Stage
 from workbox.team_delivery.qt_site import QtSiteGateway, QtSiteSession
@@ -477,12 +477,60 @@ def test_original_window_reopen_reloads_terminated_renderer_without_resetting_pr
     assert not writes(site[5])
 
 
+def test_original_site_toolbar_does_not_take_webpage_space():
+    app = QApplication.instance() or QApplication([])
+    window = QWidget()
+    window.resize(1060, 720)
+    session = QtSiteSession('https://zheshijia.dpdns.org', window)
+    layout = QVBoxLayout(window)
+    layout.setContentsMargins(0, 0, 0, 0)
+    session._add_original_site_toolbar(window, layout)
+    layout.addWidget(QWidget(window))  # Stand-in for the expanding web view.
+    session.window = window
+    try:
+        session._show_load_status('')
+        window.show()
+        app.processEvents()
+        bar = window.findChild(QWidget, 'originalSiteStatusBar')
+        assert bar.height() <= bar.sizeHint().height() + 2
+    finally:
+        session.close()
+
+
+def test_original_site_manual_reload_reports_recovery_for_immediate_sync():
+    app = QApplication.instance() or QApplication([])
+
+    class Page(QObject):
+        loadFinished = Signal(bool)
+
+        def load(self, url):
+            self.loaded = url
+
+        def url(self):
+            return self.loaded
+
+    session = QtSiteSession('https://zheshijia.dpdns.org', app)
+    page = Page()
+    session.page = page
+    signal = QSignalSpy(session.restored)
+    try:
+        session._reload_original_home()
+        assert page.loaded == QUrl(session.origin + '/')
+        page.loadFinished.emit(True)
+        assert signal.count() == 1 and signal.at(0) == [True]
+    finally:
+        session.page = None
+        session.close()
+
+
 def test_original_window_can_reload_when_browser_reports_success(site):
     session, _, _ = open_site(site)
     page = session.page
     button = session.window.findChild(QPushButton, 'originalSiteRetry')
     until(lambda: button is not None and button.isVisible() and button.isEnabled())
     assert button.text() == '重新加载'
+    bar = session.window.findChild(QWidget, 'originalSiteStatusBar')
+    assert bar.height() <= bar.sizeHint().height() + 2
     button.click()
     until(lambda: len([entry for entry in site[5] if entry[1] == '/']) == 2 and button.isEnabled())
     assert session.page is page
