@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import ctypes
 import weakref
 from functools import lru_cache
@@ -19,6 +20,9 @@ from qdarkstyle.light.palette import LightPalette
 
 
 _MODES = ('light', 'dark', 'system')
+DEFAULT_FONT_SCALE = 100
+FONT_SCALES = (85, DEFAULT_FONT_SCALE, 110)
+_FONT_SIZE = re.compile(r'(\bfont(?:-size)?\s*:\s*(?:(?:normal|bold|[1-9]00)\s+)?)(\d+(?:\.\d+)?)(px|pt)\b')
 _UI_FONT_FAMILIES = (
     'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC',
     'Noto Sans CJK SC', 'Source Han Sans SC', 'SimHei', 'WenQuanYi Micro Hei',
@@ -82,6 +86,33 @@ def current_mode():
     return _manager.mode if _manager is not None and shiboken6.isValid(_manager) else 'light'
 
 
+def validate_font_scale(scale):
+    if type(scale) is not int or scale not in FONT_SCALES:
+        raise ValueError('请选择紧凑、默认或大字号。')
+    return scale
+
+
+def current_font_scale():
+    if _manager is not None and shiboken6.isValid(_manager):
+        return _manager.font_scale
+    return DEFAULT_FONT_SCALE
+
+
+def scaled_font_px(size, scale=None):
+    scale = current_font_scale() if scale is None else scale
+    return max(1, int(size * scale / 100 + 0.5))
+
+
+def scale_font_sizes(qss, scale=None):
+    """只缩放字体声明，不改变边框、图标、间距或各控件的颜色。"""
+    scale = current_font_scale() if scale is None else scale
+    if scale == DEFAULT_FONT_SCALE:
+        return qss
+    return _FONT_SIZE.sub(
+        lambda token: f'{token[1]}{scaled_font_px(float(token[2]), scale)}{token[3]}', qss,
+    )
+
+
 def resolved_mode():
     """当前实际绘制的 light / dark。"""
     return _manager.resolved if _manager is not None and shiboken6.isValid(_manager) else 'light'
@@ -123,7 +154,7 @@ def _base_stylesheet(mode):
     return qdarkstyle.load_stylesheet(qt_api='pyside6', palette=palette)
 
 
-def stylesheet(mode=None, role='window'):
+def stylesheet(mode=None, role='window', *, font_scale=None):
     """成熟标准控件主题之后追加 WorkBox 语义样式。"""
     actual = _resolve(mode)
     c = tokens(actual)
@@ -150,6 +181,7 @@ QLabel, QCheckBox, QRadioButton { background: transparent; }
 QFrame#dialogActions { background: transparent; border: none; border-top: 1px solid %(border)s; }
 QFrame#dialogSection { background: %(surface)s; border: 1px solid %(border)s; border-radius: 10px; }
 QLabel#pendingSettings { color: %(muted)s; font-size: 12px; }
+QLabel#deliveryTypeTotal, QLabel#deliverySectionTitle { font-weight: 700; }
 QLabel#settingsNoResults { color: %(muted)s; background: %(subtle_surface)s; border-radius: 8px; padding: 18px; }
 QLabel#heading, QLabel#pageTitle { font-size: 20px; font-weight: 600; }
 QLabel#title, QLabel#sectionTitle { font-size: 15px; font-weight: 600; }
@@ -487,7 +519,7 @@ QWidget#manager[dense="true"] QFrame#workbenchHeader QLabel#pageTitle { font-siz
 """ % c
     base = _base_stylesheet(actual) if QApplication.instance() is not None else ''
     from workbox.desktop.studio_design import chrome
-    return base + '\n/* WorkBox semantic appearance */\n' + rules + chrome(c)
+    return scale_font_sizes(base + '\n/* WorkBox semantic appearance */\n' + rules + chrome(c), font_scale)
 
 
 def _palette(mode):
@@ -514,6 +546,7 @@ def _palette(mode):
 
 class ThemeManager(QObject):
     changed = Signal(str)
+    font_scale_changed = Signal(int)
 
     def __init__(self, app):
         super().__init__(app)
@@ -521,18 +554,13 @@ class ThemeManager(QObject):
         self.service = None
         self.mode = 'light'
         self.resolved = 'light'
+        self.font_scale = DEFAULT_FONT_SCALE
         self.system_scheme = app.styleHints().colorScheme()
         self._widgets = weakref.WeakKeyDictionary()
         self._scrollbars = weakref.WeakSet()
         app.styleHints().colorSchemeChanged.connect(self._on_system_color_scheme_changed)
         app.installEventFilter(self)
         app.setStyle('Fusion')
-        app_font = QFont()
-        app_font.setFamilies(ui_font_families())
-        app_font.setPointSize(10)
-        app_font.setStyleHint(QFont.SansSerif)
-        app_font.setStyleStrategy(QFont.PreferAntialias)
-        app.setFont(app_font)
         self._apply()
 
     def _style_native_window(self, widget):
@@ -599,9 +627,18 @@ class ThemeManager(QObject):
             weekend.setForeground(QColor(colors['muted']))
             calendar.setWeekdayTextFormat(day, weekend)
 
+    def _apply_typography(self):
+        app_font = QFont()
+        app_font.setFamilies(ui_font_families())
+        app_font.setPointSizeF(10 * self.font_scale / 100)
+        app_font.setStyleHint(QFont.SansSerif)
+        app_font.setStyleStrategy(QFont.PreferAntialias)
+        self.app.setFont(app_font)
+        self.app.setStyleSheet(stylesheet(self.resolved, font_scale=self.font_scale))
+
     def _apply(self):
         # 设置应用级样式与 palette，使无父级菜单、系统提示也得到同一主题。
-        self.app.setStyleSheet(stylesheet(self.resolved))
+        self._apply_typography()
         self.app.setPalette(_palette(self.resolved))
         from workbox.desktop.ui_components import init_fluent_theme
         init_fluent_theme(self.resolved, tokens(self.resolved)['accent'])
@@ -640,6 +677,20 @@ class ThemeManager(QObject):
             self.changed.emit(self.resolved)
         return True
 
+    def set_font_scale(self, scale, service=None, persist=True):
+        scale = validate_font_scale(scale)
+        target_service = self.service if service is None else service
+        if persist and target_service is not None:
+            if target_service.set_setting('appearance_font_scale', scale) is False:
+                raise RuntimeError('字号设置未能保存。')
+        if service is not None:
+            self.service = service
+        if self.font_scale != scale:
+            self.font_scale = scale
+            self._apply_typography()
+            self.font_scale_changed.emit(scale)
+        return True
+
 
 def manager():
     global _manager
@@ -658,11 +709,25 @@ def install_theme(service=None):
     instance = manager()
     instance.service = service
     instance.set_theme(mode, persist=False)
+    scale = service.get_setting('appearance_font_scale', DEFAULT_FONT_SCALE) if service is not None else DEFAULT_FONT_SCALE
+    try:
+        scale = validate_font_scale(scale)
+    except ValueError:
+        scale = DEFAULT_FONT_SCALE
+    instance.set_font_scale(scale, persist=False)
     return instance
 
 
 def set_theme(mode, service=None, persist=True):
     return manager().set_theme(mode, service, persist)
+
+
+def set_font_scale(scale, service=None, persist=True):
+    return manager().set_font_scale(scale, service, persist)
+
+
+def font_scale_signal():
+    return manager().font_scale_changed
 
 
 def apply_to(widget, role='window'):

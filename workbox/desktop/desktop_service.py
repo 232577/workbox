@@ -486,6 +486,9 @@ class DesktopService(WorkBox):
         elif key == 'appearance_theme':
             if type(value) is not str or value not in ('light', 'dark', 'system'):
                 raise ValueError('外观只支持浅色、深色或跟随系统。')
+        elif key == 'appearance_font_scale':
+            from workbox.desktop.theme import validate_font_scale
+            value = validate_font_scale(value)
         elif key == 'delivery_panel_sizes':
             if not isinstance(value, list) or len(value) != 2 or not all(
                     type(size) is int and 0 < size <= 100000 for size in value):

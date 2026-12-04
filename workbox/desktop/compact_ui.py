@@ -17,7 +17,10 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import FluentIcon, setCustomStyleSheet
 
-from workbox.desktop.theme import apply_to, apply_scrollbar, current_mode, set_theme, theme_signal
+from workbox.desktop.theme import (
+    FONT_SCALES, apply_to, apply_scrollbar, current_font_scale, current_mode,
+    font_scale_signal, set_font_scale, set_theme, theme_signal,
+)
 from workbox.desktop.dialog_lifecycle import transient_dialog
 from workbox.desktop.ui_components import (
     CheckBox as QCheckBox,
@@ -487,7 +490,7 @@ class CompactPanel(DropSurface, QWidget):
         self.appearance_button = button('外观', 'nav-menu')
         self.appearance_button.setCheckable(False)
         self.appearance_button.setAccessibleName('外观主题')
-        self.appearance_button.setToolTip('切换浅色、深色或跟随系统，只改变界面外观。')
+        self.appearance_button.setToolTip('切换主题或字号，只改变界面外观。')
         theme_menu = QMenu(self.appearance_button)
         self.theme_actions = {}
         theme_group = QActionGroup(theme_menu)
@@ -499,9 +502,22 @@ class CompactPanel(DropSurface, QWidget):
             theme_group.addAction(action)
             action.triggered.connect(lambda _checked=False, mode=key: self.change_theme(mode))
             self.theme_actions[key] = action
+        theme_menu.addSeparator()
+        font_menu = self.font_scale_menu = QMenu('界面字号', theme_menu)
+        theme_menu.addMenu(font_menu)
+        self.font_scale_actions = {}
+        font_group = QActionGroup(font_menu)
+        font_group.setExclusive(True)
+        for scale, caption in zip(FONT_SCALES, ('紧凑', '默认', '大字号'), strict=True):
+            action = font_menu.addAction(f'{caption}（{scale}%）')
+            action.setCheckable(True)
+            font_group.addAction(action)
+            action.triggered.connect(lambda _checked=False, value=scale: self.change_font_scale(value))
+            self.font_scale_actions[scale] = action
         self.appearance_button.setMenu(theme_menu)
         theme_menu.aboutToShow.connect(self.sync_theme_menu)
         theme_signal().connect(self.sync_theme_menu)
+        font_scale_signal().connect(self.sync_theme_menu)
         self.sync_theme_menu()
         top.addStretch()
         top.addWidget(self.paste_button)
@@ -2650,6 +2666,16 @@ class CompactPanel(DropSurface, QWidget):
     def sync_theme_menu(self, *_):
         for mode, action in self.theme_actions.items():
             action.setChecked(mode == current_mode())
+        for scale, action in self.font_scale_actions.items():
+            action.setChecked(scale == current_font_scale())
+
+    def change_font_scale(self, scale):
+        if scale != current_font_scale():
+            try:
+                set_font_scale(scale, self.service)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                self.show_notice('字号未保存，原大小保留：' + str(error))
+        self.sync_theme_menu()
 
     def change_theme(self, mode):
         try:
@@ -3150,6 +3176,7 @@ class DirectorySettingsDialog(QDialog):
         super().__init__(parent)
         from qfluentwidgets import SettingCard, SettingCardGroup, CardWidget, FluentIcon
         from workbox.desktop.dialog_chrome import add_header, add_actions, InlineError, FilterEdit
+        from workbox.desktop.ui_components import set_scalable_fluent_style
         self.service = service
         self.types_changed = False
         self.open_classification = False
@@ -3203,6 +3230,8 @@ class DirectorySettingsDialog(QDialog):
 
         def add_card(section, card):
             section.addSettingCard(card)
+            if isinstance(card, SettingCard):
+                set_scalable_fluent_style(card, 'QLabel { font-size: 14px; } QLabel#contentLabel { font-size: 11px; }')
             next(cards for existing, cards in self._setting_groups if existing is section).append(card)
             return card
 

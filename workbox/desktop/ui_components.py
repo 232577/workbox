@@ -1,7 +1,7 @@
 """基础 Fluent 控件适配；业务模型、原生窗口和滚动仍由原有 Qt 层负责。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import QEvent, QObject, Qt, QSize
 from PySide6.QtGui import QColor, QIcon, QPainter
 from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QPushButton, QToolButton, QVBoxLayout, QWidget, QFrame, QHBoxLayout, QSizePolicy
 from qfluentwidgets.common.icon import FluentIconBase, FluentIconEngine, toQIcon
@@ -28,6 +28,27 @@ __all__ = ['button', 'LineEdit', 'CheckBox', 'SpinBox', 'ComboBox', 'init_fluent
            'StatusBanner', 'DialogHeader', 'MetricStrip']
 
 
+class _ScalableFluentStyle(QObject):
+    def __init__(self, widget):
+        super().__init__(widget)
+        from workbox.desktop.theme import font_scale_signal
+        font_scale_signal().connect(self.apply)
+
+    def apply(self, *_):
+        from workbox.desktop.theme import scale_font_sizes
+        setCustomStyleSheet(self.parent(), scale_font_sizes(self.light), scale_font_sizes(self.dark))
+
+
+def set_scalable_fluent_style(widget, light, dark=None):
+    """让 Fluent 局部样式跟随字号，始终从原始规则重算，避免累乘。"""
+    style = getattr(widget, '_workbox_scalable_style', None)
+    if style is None:
+        style = widget._workbox_scalable_style = _ScalableFluentStyle(widget)
+    style.light = light
+    style.dark = light if dark is None else dark
+    style.apply()
+
+
 class ElidedLabel(QLabel):
     """One-line context retains complete plain text in its tooltip and a11y name."""
     def __init__(self, text='', parent=None):
@@ -49,6 +70,11 @@ class ElidedLabel(QLabel):
     def resizeEvent(self, event):
         self._elide()
         super().resizeEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.FontChange and hasattr(self, 'fullText'):
+            self._elide()
 
 
 class StatusBanner(QLabel):
@@ -242,7 +268,7 @@ class CheckBox(_FluentCheckBox):
                     'CheckBox::indicator:unchecked, CheckBox::indicator:indeterminate '
                     '{ image: none; border: none; background: transparent; width: 17px; height: 17px; }'
                     ) % tokens(mode)
-        setCustomStyleSheet(self, chrome('light'), chrome('dark'))
+        set_scalable_fluent_style(self, chrome('light'), chrome('dark'))
 
     def _checkedFill(self, colors):
         if not self.isEnabled():
@@ -458,7 +484,10 @@ def button(text: str, primary: bool | str = False):
                       f'image: url({nav_arrow}); }}'
                       'QToolButton#nav[compactNav="true"]::menu-indicator { image: none; width: 0px; height: 0px; }')
         return rules
-    setCustomStyleSheet(widget, native_menu_arrow(Theme.LIGHT), native_menu_arrow(Theme.DARK))
+    # 原生导航按钮也挂了 Fluent 基础 QSS，局部字号要盖过库里的 14px。
+    typography = 'QPushButton, QToolButton { font-size: 14px; }' if role in ('nav', 'nav-menu') else ''
+    set_scalable_fluent_style(widget, typography + native_menu_arrow(Theme.LIGHT),
+                              typography + native_menu_arrow(Theme.DARK))
     return widget
 
 
