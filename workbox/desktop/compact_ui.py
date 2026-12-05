@@ -3209,7 +3209,7 @@ class FileIntakeLogDialog(QDialog):
 
 
 class DirectorySettingsDialog(QDialog):
-    def __init__(self, service, parent=None):
+    def __init__(self, service, parent=None, *, login_startup=None):
         super().__init__(parent)
         from qfluentwidgets import SettingCard, SettingCardGroup, CardWidget, FluentIcon
         from workbox.desktop.dialog_chrome import add_header, add_actions, InlineError, FilterEdit
@@ -3225,7 +3225,7 @@ class DirectorySettingsDialog(QDialog):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 18, 20, 16)
         outer.setSpacing(12)
-        add_header(outer, '工作设置', '目录与规则需保存；快捷键和类型管理单独应用。',
+        add_header(outer, '工作设置', '目录与规则需保存；自启、快捷键和类型管理单独应用。',
                    icon=FluentIcon.SETTING, eyebrow='WORKBOX / 设置中心')
         tools = QHBoxLayout()
         self.settings_search = FilterEdit()
@@ -3381,6 +3381,24 @@ class DirectorySettingsDialog(QDialog):
         self.shortcut_settings = ShortcutSettings(service, getattr(parent, 'window_shortcut', None))
         shortcut_body.addWidget(self.shortcut_settings)
         self.shortcut_settings.layout_changed.connect(self._queue_setting_card_layout)
+        from workbox.desktop.login_startup import LoginStartup
+        self.login_startup = LoginStartup.installed() if login_startup is None else login_startup
+        if self.login_startup is not None:
+            startup = group('Windows 启动')
+            startup_body = body_card(startup)
+            self.login_startup_checkbox = QCheckBox('登录 Windows 后启动 WorkBox')
+            startup_body.addWidget(self.login_startup_checkbox)
+            startup_body.addWidget(label(
+                '仅对当前用户生效。点击“应用自启”后立即保存，不受本窗口的取消影响。'
+                '如果 Windows 已禁用此启动项，请在系统的“设置 → 应用 → 启动”中启用。',
+                'subtle', True))
+            self.login_startup_status = label('', 'subtle', True)
+            startup_body.addWidget(self.login_startup_status)
+            self.login_startup_apply = button('应用自启')
+            self.login_startup_apply.setAutoDefault(False)
+            self.login_startup_apply.clicked.connect(self._apply_login_startup)
+            startup_body.addWidget(self.login_startup_apply, 0, Qt.AlignLeft)
+            self._load_login_startup()
         layout.addStretch()
         self.error = InlineError()
         outer.addWidget(self.error)
@@ -3442,6 +3460,30 @@ class DirectorySettingsDialog(QDialog):
             return
         self.open_classification = True
         self.reject()
+
+    def _load_login_startup(self):
+        try:
+            enabled = self.login_startup.is_enabled()
+        except (OSError, ValueError) as error:
+            self.login_startup_status.setText('无法读取启动项：' + str(error))
+            self.login_startup_checkbox.setEnabled(False)
+            self.login_startup_apply.setEnabled(False)
+            return
+        self.login_startup_checkbox.setChecked(enabled)
+        self.login_startup_status.setText('已加入 Windows 启动列表。' if enabled else '未加入 Windows 启动列表。')
+
+    def _apply_login_startup(self):
+        requested = self.login_startup_checkbox.isChecked()
+        try:
+            self.login_startup.set_enabled(requested)
+            if self.login_startup.is_enabled() != requested:
+                raise OSError('Windows 启动列表未反映此次修改。')
+        except (OSError, ValueError) as error:
+            self._load_login_startup()
+            self.login_startup_status.setText('未能应用自启：' + str(error))
+        else:
+            self._load_login_startup()
+        self._queue_setting_card_layout()
 
     def _filter_settings(self, *_):
         terms = self.settings_search.text().casefold().split()

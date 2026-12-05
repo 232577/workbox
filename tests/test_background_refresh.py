@@ -79,6 +79,44 @@ def test_repeated_real_timer_polls_do_not_toggle_controls_or_refresh(controller,
     assert controller.monitor_timer.isActive()
 
 
+def test_idle_scan_backs_off_but_detected_zip_restores_fast_checks(controller, tmp_path):
+    controller.monitor_timer.timeout.emit()
+    wait_until(lambda: not controller.busy)
+    assert controller.monitor_timer.interval() == 8000
+
+    package = tmp_path / '客户档案系统.zip'
+    with ZipFile(package, 'w') as stream:
+        stream.writestr('说明.txt', '隔离来源')
+    controller.service.receive_file(package)
+    controller.monitor_timer.timeout.emit()
+    wait_until(lambda: not controller.busy)
+    assert controller.monitor_timer.interval() == 2000
+
+
+def test_hidden_launch_restores_saved_site_session_without_opening_panel(qapp, tmp_path, monkeypatch):
+    from workbox.team_delivery.application import IntakeController
+    from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
+
+    restored = []
+    monkeypatch.setattr(IntakeController, 'resume_original_session', lambda controller: restored.append(controller))
+    (tmp_path / 'data' / '团队交件' / ORIGINAL_PROFILE_NAME).mkdir(parents=True)
+    controller = FloatingController(DesktopService(tmp_path / 'data' / 'workbox.db'), tray_enabled=False)
+    try:
+        assert controller.start()
+        assert controller.orb.isVisible() and not controller.panel.isVisible()
+        qapp.processEvents()
+        assert restored == [controller.panel.team_controller]
+        assert not controller.panel.isVisible()
+        assert controller.monitor_timer.isActive()
+        assert controller.show_panel()
+        assert controller.show_panel()
+        qapp.processEvents()
+        assert restored == [controller.panel.team_controller]
+    finally:
+        controller.shutdown()
+        controller.dispose_ui()
+
+
 def test_user_action_during_silent_scan_is_queued_and_applied(controller, monkeypatch):
     entered, finish = Event(), Event()
     original = controller.service.scan_archives
