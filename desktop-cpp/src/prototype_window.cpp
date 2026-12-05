@@ -4,6 +4,7 @@
 
 #include <QAbstractTableModel>
 #include <QComboBox>
+#include <QFontMetrics>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QItemSelectionModel>
@@ -12,14 +13,18 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QSettings>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QSplitter>
 #include <QStringList>
 #include <QTableView>
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <exception>
 #include <numeric>
 #include <unordered_set>
@@ -30,6 +35,20 @@ using namespace workbox::prototype;
 
 constexpr std::array statuses{Status::pending, Status::active, Status::ready, Status::delivered};
 constexpr int editableStatusCount = 3;
+constexpr int minFontScale = 85;
+constexpr int maxFontScale = 110;
+constexpr int defaultFontScale = 100;
+constexpr auto fontScaleKey = "appearance/fontScale";
+
+QFont scaledFont(QFont font, int percent)
+{
+    if (font.pointSizeF() > 0) {
+        font.setPointSizeF(font.pointSizeF() * percent / 100.0);
+    } else if (font.pixelSize() > 0) {
+        font.setPixelSize(std::max(1, static_cast<int>(std::lround(font.pixelSize() * percent / 100.0))));
+    }
+    return font;
+}
 
 QString statusName(Status status)
 {
@@ -151,6 +170,24 @@ public:
         filters->addWidget(archiveFilter_);
         layout->addLayout(filters);
 
+        auto* appearance = new QHBoxLayout;
+        auto* scaleLabel = new QLabel(QStringLiteral("界面字号"));
+        scale_ = new QSlider(Qt::Horizontal);
+        scale_->setAccessibleName(scaleLabel->text());
+        scale_->setRange(minFontScale, maxFontScale);
+        scale_->setSingleStep(1);
+        scale_->setPageStep(5);
+        scale_->setMaximumWidth(160);
+        scaleLabel->setBuddy(scale_);
+        scalePreview_ = new QLabel;
+        scalePreview_->setAccessibleName(QStringLiteral("字号预览"));
+        scalePreview_->setFixedWidth(112);
+        appearance->addWidget(scaleLabel);
+        appearance->addWidget(scale_);
+        appearance->addWidget(scalePreview_);
+        appearance->addStretch();
+        layout->addLayout(appearance);
+
         counts_ = new QLabel;
         layout->addWidget(counts_);
 
@@ -171,6 +208,9 @@ public:
         table_->setColumnWidth(3, 104);
         table_->setColumnWidth(4, 56);
         table_->verticalHeader()->hide();
+        baseRowHeight_ = table_->verticalHeader()->defaultSectionSize();
+        table_->verticalHeader()->setMinimumSectionSize(1);
+        table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
         splitter->addWidget(table_);
 
         auto* side = new QWidget;
@@ -229,10 +269,58 @@ public:
         });
         connect(archiveAction_, &QPushButton::clicked, this, [this] { applyArchive(); });
 
+        baseFont_ = font();
+        scaleTimer_.setSingleShot(true);
+        scaleTimer_.setInterval(100);
+        connect(&scaleTimer_, &QTimer::timeout, this, [this] { applyFontScale(scale_->value(), true); });
+        connect(scale_, &QSlider::sliderPressed, &scaleTimer_, &QTimer::stop);
+        connect(scale_, &QSlider::sliderReleased, this, [this] {
+            scaleTimer_.stop();
+            applyFontScale(scale_->value(), true);
+        });
+        connect(scale_, &QSlider::valueChanged, this, [this](int value) {
+            previewFontScale(value);
+            if (!scale_->isSliderDown()) scaleTimer_.start();
+        });
+        bool valid = false;
+        const int saved = settings_.value(QLatin1String(fontScaleKey), defaultFontScale).toInt(&valid);
+        const int initial = valid && saved >= minFontScale && saved <= maxFontScale ? saved : defaultFontScale;
+        {
+            const QSignalBlocker blockScale(scale_);
+            scale_->setValue(initial);
+        }
+        previewFontScale(initial);
+        applyFontScale(initial, false);
         render(store_.listProjects());
     }
 
 private:
+    void previewFontScale(int percent)
+    {
+        scalePreview_->setFont(scaledFont(baseFont_, percent));
+        scalePreview_->setText(QStringLiteral("预览 %1%").arg(percent));
+    }
+
+    void applyFontScale(int percent, bool persist)
+    {
+        if (percent == activeScale_) return;
+        const int anchor = table_->rowAt(0);
+        const int offset = anchor < 0 ? 0 : table_->rowViewportPosition(anchor);
+        const auto changed = scaledFont(baseFont_, percent);
+        setFont(changed);
+        table_->verticalHeader()->setDefaultSectionSize(
+            std::max(QFontMetrics(changed).height() + 6, baseRowHeight_ * percent / 100));
+        if (anchor >= 0) {
+            table_->scrollTo(model_->index(anchor, 0), QAbstractItemView::PositionAtTop);
+            const int delta = table_->rowViewportPosition(anchor) - offset;
+            const int clip = std::max(0, -offset);
+            const int correction = std::max(0, clip - table_->rowHeight(anchor) + 1);
+            table_->verticalScrollBar()->setValue(table_->verticalScrollBar()->value() + delta - correction);
+        }
+        activeScale_ = percent;
+        if (persist) settings_.setValue(QLatin1String(fontScaleKey), percent);
+    }
+
     bool archivedView() const { return archiveFilter_->currentIndex() == 1; }
 
     void reload()
@@ -428,6 +516,14 @@ private:
 
     ProjectStore store_;
     QTimer searchTimer_;
+    QSettings settings_{QSettings::IniFormat, QSettings::UserScope,
+                        QStringLiteral("WorkBox"), QStringLiteral("CppPrototype")};
+    QTimer scaleTimer_;
+    QFont baseFont_;
+    int baseRowHeight_{};
+    int activeScale_{defaultFontScale};
+    QSlider* scale_{};
+    QLabel* scalePreview_{};
     QLineEdit* search_{};
     QComboBox* filter_{};
     QComboBox* archiveFilter_{};

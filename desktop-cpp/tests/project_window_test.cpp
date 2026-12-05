@@ -8,8 +8,12 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QSettings>
+#include <QSlider>
 #include <QTableView>
 #include <QTest>
+#include <QTemporaryDir>
 
 #include <algorithm>
 #include <array>
@@ -175,6 +179,83 @@ void testWindow(const std::filesystem::path& source)
               << (samples[2] + samples[3]) / 2 << " ms\n";
 }
 
+int fullyVisibleFrom(const QTableView& table, int first)
+{
+    int count = 0;
+    for (int row = first; row < table.model()->rowCount(); ++row) {
+        const auto top = table.rowViewportPosition(row);
+        if (top >= table.viewport()->height()) break;
+        if (top >= 0 && top + table.rowHeight(row) <= table.viewport()->height()) ++count;
+    }
+    return count;
+}
+
+void testFontScale(const std::filesystem::path& source)
+{
+    auto settings = [] {
+        return QSettings(QSettings::IniFormat, QSettings::UserScope,
+                         QStringLiteral("WorkBox"), QStringLiteral("CppPrototype"));
+    };
+    const auto key = QStringLiteral("appearance/fontScale");
+    {
+        auto invalid = settings();
+        invalid.setValue(key, QStringLiteral("not-a-scale"));
+        invalid.sync();
+    }
+    auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    QApplication::processEvents();
+    auto& scale = control<QSlider>(*window, QStringLiteral("界面字号"));
+    auto& preview = control<QLabel>(*window, QStringLiteral("字号预览"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    check(scale.minimum() == 85 && scale.maximum() == 110 && scale.singleStep() == 1
+              && scale.value() == 100,
+          "The continuous slider did not recover from an invalid saved value.");
+    auto* model = table.model();
+    table.selectRow(230);
+    table.scrollTo(model->index(220, 0), QAbstractItemView::PositionAtTop);
+    table.verticalScrollBar()->setValue(table.verticalScrollBar()->value() + 2);
+    const auto top = table.rowAt(0);
+    const auto offset = table.rowViewportPosition(top);
+    const auto previousHeight = table.rowHeight(top);
+    const auto visible = fullyVisibleFrom(table, top);
+    const auto baseFont = table.font();
+    check(top >= 0 && offset <= 0 && visible > 0, "Anonymous scroll anchor was not available.");
+
+    scale.setSliderDown(true);
+    scale.setValue(97);
+    scale.setValue(91);
+    scale.setValue(85);
+    QTest::qWait(160);
+    check(preview.text() == QStringLiteral("预览 85%"), "Dragging did not preview the final percentage.");
+    check(table.font() == baseFont && table.rowHeight(top) == previousHeight,
+          "Dragging restyled the full project table before release.");
+    check(settings().value(key).toString() == QStringLiteral("not-a-scale"),
+          "While held, the slider must not persist transient values.");
+    scale.setSliderDown(false);
+    QApplication::processEvents();
+    check(settings().value(key).toInt() == 85, "Slider release did not save the final size.");
+    check(table.rowHeight(top) < previousHeight && fullyVisibleFrom(table, top) > visible,
+          "Compact mode did not fully expose more rows in the same window.");
+    check(table.rowAt(0) == top && table.rowViewportPosition(top) == offset,
+          "Font reflow did not preserve the reading position.");
+    check(table.selectionModel()->selectedRows().size() == 1 &&
+          table.selectionModel()->selectedRows().first().row() == 230,
+          "Changing density disturbed project selection.");
+
+    QTest::keyClick(&scale, Qt::Key_End);
+    QTest::qWait(160);
+    check(settings().value(key).toInt() == 110, "The keyboard change did not persist.");
+    QTest::keyClick(&scale, Qt::Key_Left);
+    QTest::keyClick(&scale, Qt::Key_Left);
+    QTest::qWait(160);
+    check(settings().value(key).toInt() == 108, "Single-step keyboard adjustments were lost.");
+    window.reset();
+    window = workbox::prototype::createPrototypeWindow(source);
+    check(control<QSlider>(*window, QStringLiteral("界面字号")).value() == 108,
+          "Reopening the prototype did not restore the saved percentage.");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -182,13 +263,18 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     try {
         check(app.arguments().size() >= 2, "Specify an anonymous fixture database.");
+        const QTemporaryDir preferenceRoot;
+        check(preferenceRoot.isValid(), "Cannot create private test preferences.");
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
         const auto fontPath = qEnvironmentVariable("WORKBOX_CPP_TEST_FONT");
         if (!fontPath.isEmpty()) {
             const auto font = QFontDatabase::addApplicationFont(fontPath);
             check(font >= 0, "Unable to load the capture font.");
             QApplication::setFont(QFont(QFontDatabase::applicationFontFamilies(font).first(), 9));
         }
-        testWindow(nativePath(app.arguments().at(1)));
+        const auto source = nativePath(app.arguments().at(1));
+        testWindow(source);
+        testFontScale(source);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
