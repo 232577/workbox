@@ -14,6 +14,7 @@ from zipfile import ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from workbox.app import WorkBox
+from workbox.desktop.desktop_service import DesktopService
 from workbox.storage.zip_manager import inspect_zip
 
 marker_name = "anonymous-trial.id"
@@ -25,7 +26,9 @@ def zipped(path: Path, content: bytes) -> None:
 
 
 def test_snapshot(root: Path) -> tuple[WorkBox, dict[int, int]]:
-    box = WorkBox(root / "fixture.sqlite3")
+    # A desktop fixture must include desktop-owned tables (no active workspace
+    # is configured). Keep the worker on the narrowly scoped ZIP transaction.
+    box = DesktopService(root / "fixture.sqlite3")
     with box.db.connect() as conn:
         conn.execute("INSERT INTO batches(id,name) VALUES (1,'Anonymous reference batch')")
         conn.execute("INSERT INTO messages(id,batch_id,raw_text) VALUES (1,1,'Anonymous reference')")
@@ -118,7 +121,7 @@ def exercise(executable: Path, *, ui: bool = False) -> None:
             arguments.append("--ui")
         completed=subprocess.run(arguments,
                                  capture_output=True,text=True,timeout=40)
-        assert completed.returncode==0, (completed.stdout,completed.stderr)
+        assert completed.returncode==0, (completed.returncode, completed.stdout, completed.stderr)
         with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
             rows=conn.execute("SELECT id,status,delivered_zip_id FROM projects ORDER BY id").fetchall()
             target_2 = (2, "已交付", ids[2]) if ui else (2, "待交付", None)
