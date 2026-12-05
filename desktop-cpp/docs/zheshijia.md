@@ -38,3 +38,7 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 不要仅把配置交给 Qt 的对象解析器再做字段白名单：此时已经无法可靠区分重复对象键。下一实现候选使用 [nlohmann/json 的解析回调](https://json.nlohmann.me/features/parsing/parser_callbacks/) 在对象构建前拒绝重复键，同时检验 UTF-8、整数版本、文件上限、各角色使用的独立 ID；依赖须固定版本、校验来源及许可证，不给整个原站引入新的脚本执行能力。未接入前保持自动操作关闭，不把配置读取当作已接通网站。
 
 验收先复用 Python 候选的字段及失败样本，在 Windows 匿名测试页验证：换过 ID 的控件仍能读取本人清单；重复控件、账号无效、材料归属变化或未知页面不返回可用待办。随后核对原站当前页面无被抢占、同一任务读取无重复。真实登录、状态回写、回读和发布验收必须独立，不用试点读操作代替。
+
+已在 Windows 用 MSVC C++20 编译独立的 `experiments/original_site_profile_probe.cpp`（不接浏览器、不执行动作）。使用 nlohmann/json 3.12.0（MIT），[固定源码](https://github.com/nlohmann/json/tree/55f93686c01528224f448c19128836e7df245f72) 的 `single_include/nlohmann/json.hpp` 与官方发布附件一致，SHA-256 为 `aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63`。构建试验时，将经核验的头文件放在隔离目录的 `include/nlohmann/json.hpp`，给编译器指定该 `include` 目录；不纳入默认构建、不随客户端分发。
+
+编译后运行 `python desktop-cpp/experiments/test_original_site_profile_parity.py <probe.exe> <含 Python 对照提交的仓库>`。用 #178 固定提交对照，151 条输入的接收、拒绝及归一化字段均一致（10 条接收，141 条拒绝）；其中含转义重复键、重复控件 ID、带或不带 BOM、非法 UTF-8、8 KiB 边界和尾随 NUL。这个探针仅验证配置内容，还未验证文件缺失、读取失败或浏览器中的定位和读取。
