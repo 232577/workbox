@@ -173,7 +173,9 @@ public:
             if (role == Qt::ToolTipRole) return QStringLiteral("批次总数不随当前筛选变化。");
             return {};
         }
-        return source_.index(entry.sourceRow, 0).data(role);
+        if (role == Qt::DisplayRole) return entry.title;
+        if (role == Qt::ToolTipRole) return QStringLiteral("<qt>%1</qt>").arg(entry.title.toHtmlEscaped());
+        return {};
     }
 
     Qt::ItemFlags flags(const QModelIndex& index) const override
@@ -199,21 +201,68 @@ public:
     }
 
 private:
-    struct Entry { int sourceRow; QString title; };
-    struct Group { QString title; std::vector<int> sources; };
+    struct Entry {
+        int sourceRow;
+        QString title;
+        std::int64_t projectId{};
+        std::string groupId;
+
+        bool sameIdentity(const Entry& other) const
+        {
+            return projectId == other.projectId && groupId == other.groupId;
+        }
+    };
+    struct Group { QString title; std::string identity; std::vector<int> sources; };
+
+    void applyEntries(std::vector<Entry> next, std::vector<int> mapping)
+    {
+        const auto oldSize = entries_.size();
+        const auto newSize = next.size();
+        const auto shared = std::min(oldSize, newSize);
+        std::size_t front = 0, back = 0;
+        while (front < shared && entries_[front].sameIdentity(next[front])) ++front;
+        while (front + back < shared &&
+                entries_[oldSize - 1 - back].sameIdentity(next[newSize - 1 - back])) ++back;
+        const auto removed = oldSize - front - back;
+        const auto inserted = newSize - front - back;
+        if (removed && inserted) {
+            beginResetModel();
+            entries_ = std::move(next);
+            rowMapping_ = std::move(mapping);
+            endResetModel();
+            return;
+        }
+        std::vector<int> changed;
+        for (std::size_t i = 0; i < front; ++i) {
+            if (entries_[i].title != next[i].title) changed.push_back(static_cast<int>(i));
+        }
+        for (std::size_t i = 0; i < back; ++i) {
+            const auto oldRow = oldSize - back + i;
+            const auto newRow = newSize - back + i;
+            if (entries_[oldRow].title != next[newRow].title) changed.push_back(static_cast<int>(newRow));
+        }
+        if (removed) beginRemoveRows({}, static_cast<int>(front), static_cast<int>(front + removed - 1));
+        if (inserted) beginInsertRows({}, static_cast<int>(front), static_cast<int>(front + inserted - 1));
+        entries_ = std::move(next);
+        rowMapping_ = std::move(mapping);
+        if (removed) endRemoveRows();
+        if (inserted) endInsertRows();
+        for (const auto row : changed) emit dataChanged(index(row, 0), index(row, 0),
+            {Qt::DisplayRole, Qt::AccessibleTextRole, Qt::ToolTipRole});
+    }
 
     void rebuild()
     {
-        beginResetModel();
-        entries_.clear();
-        rowMapping_.assign(source_.rowCount(), -1);
+        std::vector<Entry> next;
+        std::vector<int> mapping(source_.rowCount(), -1);
         projectCount_ = 0;
         enum class BatchSource { creation, receipt, original };
         std::map<std::pair<BatchSource, std::string>, std::size_t> groupPositions;
         std::vector<Group> groups;
-        const auto appendProject = [this](int sourceRow) {
-            rowMapping_[sourceRow] = static_cast<int>(entries_.size());
-            entries_.push_back({sourceRow, {}});
+        const auto appendProject = [this, &mapping, &next](int sourceRow) {
+            const auto& project = *source_.projectAt(sourceRow);
+            mapping[sourceRow] = static_cast<int>(next.size());
+            next.push_back({sourceRow, decode(project.name), project.id, {}});
         };
         for (int i = 0; i < source_.rowCount(); ++i) {
             const auto& p = *source_.projectAt(i);
@@ -236,15 +285,16 @@ private:
                     : receipt ? decode(receipt->label) : decode(p.batchName);
                 const auto total = site ? p.originalSiteBatch->total : receipt ? receipt->total : p.intakeBatchTotal;
                 groups.push_back({name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
-                    + QStringLiteral(" 项"), {}});
+                    + QStringLiteral(" 项"),
+                    std::to_string(static_cast<int>(key.first)) + ":" + key.second, {}});
             }
             groups[position->second].sources.push_back(i);
         }
         for (const auto& group : groups) {
-            entries_.push_back({-1, group.title});
+            next.push_back({-1, group.title, 0, group.identity});
             for (const auto row : group.sources) appendProject(row);
         }
-        endResetModel();
+        applyEntries(std::move(next), std::move(mapping));
     }
 
     ProjectModel& source_;

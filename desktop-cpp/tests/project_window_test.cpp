@@ -8,9 +8,11 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
+#include <QPersistentModelIndex>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
+#include <QSignalSpy>
 #include <QSlider>
 #include <QStringList>
 #include <QTableView>
@@ -331,6 +333,50 @@ void testBoardLanes(const std::filesystem::path& source)
           "Switching back to the table did not preserve the selected record.");
 }
 
+void testLaneCompaction(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    control<QComboBox>(*window, QStringLiteral("项目视图")).setCurrentIndex(1);
+    QTest::qWait(180);
+    auto& pending = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& completed = control<QListView>(*window, QStringLiteral("已完成列"));
+    auto* pendingModel = pending.model();
+    const QPersistentModelIndex above(pendingModel->index(2, 0));
+    const QPersistentModelIndex below(pendingModel->index(4, 0));
+    const auto moved = pendingModel->index(3, 0);
+    const auto movedTitle = moved.data().toString();
+    const auto aboveRect = pending.visualRect(above);
+    const auto belowRect = pending.visualRect(below);
+    check(!aboveRect.isEmpty() && !belowRect.isEmpty() && moved.flags().testFlag(Qt::ItemIsSelectable),
+          "Expected a visible project with a row on either side.");
+    const auto movedRect = pending.visualRect(moved);
+    QSignalSpy pendingReset(pendingModel, &QAbstractItemModel::modelReset);
+    QSignalSpy readyReset(ready.model(), &QAbstractItemModel::modelReset);
+    QSignalSpy completedReset(completed.model(), &QAbstractItemModel::modelReset);
+    QSignalSpy removed(pendingModel, &QAbstractItemModel::rowsRemoved);
+    QSignalSpy inserted(ready.model(), &QAbstractItemModel::rowsInserted);
+    QTest::mouseClick(pending.viewport(), Qt::LeftButton, Qt::NoModifier, movedRect.center());
+    control<QComboBox>(*window, QStringLiteral("设置选中项目的状态")).setCurrentIndex(2);
+    QPushButton* apply = nullptr;
+    for (auto* button : window->findChildren<QPushButton*>()) {
+        if (button->text() == QStringLiteral("更新所选项目")) apply = button;
+    }
+    check(apply && apply->isEnabled(), "The chosen project's status should be editable.");
+    QTest::mouseClick(apply, Qt::LeftButton);
+    QTest::qWait(180);
+    check(pendingReset.isEmpty() && readyReset.isEmpty() && completedReset.isEmpty() &&
+              removed.size() == 1 && inserted.size() == 1,
+          "A single project move must not reset the board or reconstruct untouched rows.");
+    check(above.isValid() && below.isValid() && above.row() == 2 && below.row() == 3 &&
+              pending.visualRect(above) == aboveRect &&
+              pending.visualRect(below).top() == movedRect.top(),
+          "The upper row must not move; the next row must close the gap.");
+    check(ready.currentIndex().isValid() && ready.currentIndex().data().toString() == movedTitle,
+          "The project must land in the destination lane with the correct identity selected.");
+}
+
 void testOriginalLaneGroups(const std::filesystem::path& source)
 {
     const auto window = workbox::prototype::createPrototypeWindow(source);
@@ -420,6 +466,7 @@ int main(int argc, char* argv[])
         testWindow(source);
         testFontScale(source);
         testBoardLanes(source);
+        testLaneCompaction(source);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
