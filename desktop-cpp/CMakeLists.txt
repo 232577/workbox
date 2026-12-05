@@ -47,6 +47,12 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    if(WORKBOX_CPP_LIBARCHIVE_PROBE)
+        add_test(NAME cpp_optional_libarchive_zip_probe
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_libarchive_zip_probe.py"
+                    "$<TARGET_FILE:workbox_libarchive_probe>")
+        set_tests_properties(cpp_optional_libarchive_zip_probe PROPERTIES TIMEOUT 60)
+    endif()
     find_package(Threads REQUIRED)
     add_executable(delivery_queue_test tests/delivery_queue_test.cpp src/delivery_queue.cpp)
     target_include_directories(delivery_queue_test PRIVATE src)
