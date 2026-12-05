@@ -569,6 +569,27 @@ void testCollaborationState(const std::filesystem::path& source, const QString& 
             displayed = displayed || label->text().split(u'\n').contains(pair.second);
         check(displayed == (status == pair.first), "The collaboration detail states were not separated.");
     }
+    const bool held = status == QStringLiteral("pending") || status == QStringLiteral("review");
+    const auto* statusButton = window->findChild<QPushButton*>();
+    check(statusButton && statusButton->isEnabled() == !held, "Unverified collaboration must inhibit status changes.");
+    if (held) {
+        workbox::prototype::ProjectStore store(source);
+        constexpr std::array<std::int64_t, 2> ids{3, 4};
+        constexpr std::array<std::int64_t, 1> confirmed{4};
+        bool rejected = false;
+        try {
+            store.setProjectStatus(ids, workbox::prototype::Status::pending, confirmed);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "A batch must not override a still unverified collaboration delivery.");
+        const auto after = store.listProjects();
+        const auto unaffected = std::find_if(after.projects.begin(), after.projects.end(), [](const auto& row) {
+            return row.id == 3;
+        });
+        check(unaffected != after.projects.end() && unaffected->status == workbox::prototype::Status::ready,
+              "The rejected mixed batch changed another project.");
+    }
     QApplication::processEvents();
     check(window->grab().save(screenshot), "Unable to capture actual collaboration detail.");
 }

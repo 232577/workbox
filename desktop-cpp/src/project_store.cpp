@@ -655,6 +655,13 @@ void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status ta
         throw std::invalid_argument("未标记版本的数据库仅可浏览，不可修改状态。");
     }
     validateProjectIds(ids);
+    for (const auto project : ids) {
+        const auto item = collaborationByProject_.find(project);
+        if (item != collaborationByProject_.end() &&
+            (item->second == SyncState::pending || item->second == SyncState::review)) {
+            throw std::invalid_argument("所选项目含未确认的协作交付，请先核对后再改状态。");
+        }
+    }
     const auto targetName = editableStatusName(target);
     const std::unordered_set<std::int64_t> permitted(confirmedDelivered.begin(), confirmedDelivered.end());
     const auto inClause = placeholders(ids.size());

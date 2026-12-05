@@ -781,16 +781,20 @@ private:
         }
 
         bool blocked = false;
+        bool unresolvedDelivery = false;
         for (const auto& index : rows) {
-            blocked = blocked || model_->projectAt(index.row())->blocked;
+            const auto& row = *model_->projectAt(index.row());
+            blocked = blocked || row.blocked;
+            unresolvedDelivery = unresolvedDelivery || row.collaboration == SyncState::pending ||
+                                 row.collaboration == SyncState::review;
         }
         if (blocked) {
             details.append(QStringLiteral("所选项目中有工作目录需要恢复的项目。"));
         } else if (rows.size() > 500) {
             details.append(QStringLiteral("一次最多更新 500 项。"));
         } else if (!searchTimer_.isActive()) {
-            target_->setEnabled(store_.canEdit() && !archivedView());
-            apply_->setEnabled(store_.canEdit() && !archivedView());
+            target_->setEnabled(store_.canEdit() && !archivedView() && !unresolvedDelivery);
+            apply_->setEnabled(store_.canEdit() && !archivedView() && !unresolvedDelivery);
             archiveAction_->setEnabled(store_.canEdit());
         }
         details_->setText(details.join(u'\n'));
