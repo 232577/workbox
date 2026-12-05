@@ -2,8 +2,10 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 
 
@@ -48,6 +50,50 @@ def run(executable):
         assert request == dict(request='00000000-0000-0000-0000-000000000001',
                                project='00000000-0000-0000-0000-000000000002', revision=4, digest='a'*64)
     print('Native QtNetwork delivery contract verified on loopback; wrong receipt, redirect and scope refused.')
+
+    requests = []
+    events = {}
+
+    class ReplayHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            item = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path != '/v1/deliveries' or self.headers.get('Authorization') != 'Bearer anonymous-fixture-token-2026':
+                self.send_error(403)
+                return
+            requests.append(item)
+            record = events.setdefault(item['request'], item)
+            assert item == record
+            receipt = json.dumps(dict(request=item['request'], project=item['project'],
+                                      state='applied', revision=5, event=99)).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(receipt)))
+            self.end_headers()
+            self.wfile.write(receipt[:5] if len(requests) == 1 else receipt)
+            self.close_connection = True
+
+    with TemporaryDirectory(prefix='cpp-replay-journal-') as directory:
+        journal = Path(directory) / 'anonymous-attempts.db'
+        with ThreadingHTTPServer(('127.0.0.1',0), ReplayHandler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for phase in ('first', 'second'):
+                    subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}',
+                                    '--journal-roundtrip', str(journal), phase], timeout=9, check=True)
+            finally:
+                server.shutdown()
+                worker.join(3)
+        assert len(requests) == 2 and requests[0] == requests[1] and len(events) == 1
+        db = sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)
+        try:
+            assert db.execute('SELECT event FROM attempt').fetchall() == [(99,)]
+        finally:
+            db.close()
+    print('Native SQLite journal reopened across two processes and sent the same request after losing a receipt.')
 
 
 if __name__ == '__main__':

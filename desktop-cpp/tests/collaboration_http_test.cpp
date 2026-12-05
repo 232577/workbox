@@ -1,4 +1,5 @@
 #include "collaboration_http.hpp"
+#include "../experiments/delivery_attempt_journal.hpp"
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QNetworkAccessManager>
@@ -11,8 +12,9 @@ using namespace workbox::prototype;
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    if (app.arguments().size() != 2) return 2;
-    const auto destination = QUrl(app.arguments()[1]);
+    const auto args = app.arguments();
+    if (args.size() != 2 && args.size() != 5) return 2;
+    const auto destination = QUrl(args[1]);
     const QByteArray token("anonymous-fixture-token-2026");
     const DeliveryIntent intent{QUuid("00000000-0000-0000-0000-000000000001"),
         QUuid("00000000-0000-0000-0000-000000000002"), 4, QByteArray(64, 'a')};
@@ -22,6 +24,33 @@ int main(int argc, char** argv)
     if (submitDelivery(manager, destination, token, intent, noop) ||
         submitDelivery(manager, QUrl("http://192.0.2.1:7890"), token, intent, noop, true) ||
         submitDelivery(manager, QUrl("https://test.invalid/path"), token, intent, noop, true)) return 3;
+    if (args.size() == 5) {
+        if (args[2] != "--journal-roundtrip") return 2;
+        const auto path = std::filesystem::u8path(args[3].toUtf8().constData());
+        if (path.filename() != "anonymous-attempts.db") return 2;
+        workbox::experiment::Journal journal(path);
+        const workbox::experiment::Attempt key{
+            "00000000-0000-0000-0000-000000000001", "workspace",
+            "00000000-0000-0000-0000-000000000002",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2};
+        const bool first = args[4] == "first";
+        if (!first && args[4] != "second") return 2;
+        if (first) journal.remember(key);
+        if (journal.event(key) != 0) return 8;
+        QEventLoop loop;
+        QTimer::singleShot(6800, &loop, &QEventLoop::quit);
+        std::optional<DeliveryResult> answer;
+        if (!submitDelivery(manager, destination, token, intent, [&](DeliveryResult result) {
+            answer = result;
+            loop.quit();
+        }, true)) return 9;
+        loop.exec();
+        if (!answer) return 10;
+        if (first) return answer->disposition == RemoteDisposition::unverified && journal.event(key) == 0 ? 0 : 11;
+        if (answer->disposition != RemoteDisposition::applied || answer->event != 99 || answer->revision != 5)
+            return 12;
+        return journal.confirm(key, key, *answer->event) && journal.event(key) == 99 ? 0 : 13;
+    }
     for (const auto state : {RemoteDisposition::applied, RemoteDisposition::unverified,
             RemoteDisposition::review, RemoteDisposition::unverified, RemoteDisposition::unverified,
             RemoteDisposition::missing}) {
