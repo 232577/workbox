@@ -23,11 +23,12 @@ DeliveryQueue::Enqueue DeliveryQueue::enqueue(Id project)
     if (project <= 0 || !archive_) return Enqueue::unavailable;
     {
         const std::scoped_lock guard(lock_);
+        if (unverified_.contains(project)) return Enqueue::awaitingVerification;
         if (outstanding_.contains(project) ||
                 std::any_of(results_.begin(), results_.end(), [project](const Result& result) {
                     return result.project == project;
                 })) return Enqueue::duplicate;
-        if (results_.size() + outstanding_.size() >= capacity) return Enqueue::full;
+        if (results_.size() + outstanding_.size() + unverified_.size() >= capacity) return Enqueue::full;
         outstanding_.insert(project);
         try {
             queued_.push_back(project);
@@ -46,6 +47,12 @@ std::vector<DeliveryQueue::Result> DeliveryQueue::takeResults()
     return std::exchange(results_, {});
 }
 
+bool DeliveryQueue::allowRetryAfterVerifiedNoCommit(Id project)
+{
+    const std::scoped_lock guard(lock_);
+    return unverified_.erase(project) != 0;
+}
+
 void DeliveryQueue::run(std::stop_token stop)
 {
     while (!stop.stop_requested()) {
@@ -57,16 +64,20 @@ void DeliveryQueue::run(std::stop_token stop)
             queued_.pop_front();
         }
         std::optional<Id> event;
+        bool receiptUnavailable = false;
         try {
             if (!stop.stop_requested()) event = archive_(project, stop);
+        } catch (const ReceiptUnavailable&) {
+            receiptUnavailable = true;
         } catch (...) {
             // An archive failure is scoped to this item; the following item can proceed.
         }
         if (event && *event <= 0) event.reset();
-        const auto state = event ? Outcome::committed
+        const auto state = event ? Outcome::committed : receiptUnavailable ? Outcome::awaitingVerification
             : stop.stop_requested() ? Outcome::cancelled : Outcome::failed;
         {
             const std::scoped_lock guard(lock_);
+            if (receiptUnavailable) unverified_.insert(project);
             results_.push_back({project, state, event});
             outstanding_.erase(project);
         }

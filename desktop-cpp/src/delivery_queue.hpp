@@ -18,8 +18,10 @@ namespace workbox::prototype {
 class DeliveryQueue final {
 public:
     using Id = std::int64_t;
-    enum class Enqueue { accepted, duplicate, unavailable, full };
-    enum class Outcome { committed, failed, cancelled };
+    enum class Enqueue { accepted, duplicate, unavailable, full, awaitingVerification };
+    enum class Outcome { committed, failed, cancelled, awaitingVerification };
+    // May only be raised when the archive could already have been committed.
+    struct ReceiptUnavailable {};
     struct Result { Id project; Outcome outcome; std::optional<Id> event; };
     using Archive = std::function<std::optional<Id>(Id project, std::stop_token stop)>;
 
@@ -28,6 +30,8 @@ public:
 
     Enqueue enqueue(Id project);
     std::vector<Result> takeResults();
+    // Call only after authoritative verification that there was no commit.
+    bool allowRetryAfterVerifiedNoCommit(Id project);
 
     DeliveryQueue(const DeliveryQueue&) = delete;
     DeliveryQueue& operator=(const DeliveryQueue&) = delete;
@@ -40,6 +44,7 @@ private:
     std::condition_variable_any wake_;
     std::deque<Id> queued_;
     std::unordered_set<Id> outstanding_;
+    std::unordered_set<Id> unverified_;
     std::vector<Result> results_;
     std::jthread worker_;
 };

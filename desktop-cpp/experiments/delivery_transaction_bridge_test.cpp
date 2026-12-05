@@ -32,17 +32,21 @@ int main(int argc, char** argv)
             if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) {
                 process.kill();
                 process.waitForFinished(1000);
-                return std::nullopt;
+                throw DeliveryQueue::ReceiptUnavailable{};
             }
             process.waitForFinished(40);
         }
         if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
             std::cerr << process.readAllStandardError().constData();
-            return std::nullopt;
+            throw DeliveryQueue::ReceiptUnavailable{};
         }
         const auto receipt = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+        if (receipt.value(QStringLiteral("project")).toInteger() != id)
+            throw DeliveryQueue::ReceiptUnavailable{};
+        if (receipt.value(QStringLiteral("event")).isNull()) return std::nullopt;
         const auto event = receipt.value(QStringLiteral("event")).toInteger();
-        if (receipt.value(QStringLiteral("project")).toInteger() != id || event <= 0) return std::nullopt;
+        // The test drops project 3's valid receipt after the actual worker commit.
+        if (event <= 0 || id == 3) throw DeliveryQueue::ReceiptUnavailable{};
         return event;
     };
     DeliveryQueue queue(archive);
@@ -59,7 +63,7 @@ int main(int argc, char** argv)
     }
     if (results.size() != 3 || results[0].project != 1 || results[0].outcome != O::committed ||
             results[1].project != 2 || results[1].outcome != O::failed || results[1].event ||
-            results[2].project != 3 || results[2].outcome != O::committed ||
-            !results[2].event || results[0].event == results[2].event) return 4;
+            results[2].project != 3 || results[2].outcome != O::awaitingVerification ||
+            results[2].event || queue.enqueue(3) != E::awaitingVerification) return 4;
     return 0;
 }

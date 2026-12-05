@@ -64,6 +64,33 @@ void testIndependentFailures()
           "Retry did not return the corresponding result");
 }
 
+void testUncertainCommitDoesNotBlockOtherProjects()
+{
+    int submissions = 0;
+    DeliveryQueue queue([&](auto id, std::stop_token) -> std::optional<DeliveryQueue::Id> {
+        if (id == 1 && submissions++ == 0) throw DeliveryQueue::ReceiptUnavailable{};
+        return 100 + id;
+    });
+    using E = DeliveryQueue::Enqueue;
+    using O = DeliveryQueue::Outcome;
+    check(queue.enqueue(1) == E::accepted && queue.enqueue(2) == E::accepted, "Could not queue projects");
+    std::vector<DeliveryQueue::Result> results;
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (results.size() < 2 && std::chrono::steady_clock::now() < deadline) {
+        auto next = queue.takeResults();
+        results.insert(results.end(), next.begin(), next.end());
+        if (results.size() < 2) std::this_thread::sleep_for(5ms);
+    }
+    check(results.size() == 2 && results[0].project == 1 &&
+          results[0].outcome == O::awaitingVerification && !results[0].event,
+          "Uncertain commit treated as success or retryable failure");
+    check(results[1].project == 2 && results[1].outcome == O::committed,
+          "Uncertain commit blocked another project");
+    check(queue.enqueue(1) == E::awaitingVerification, "Uncertain request can be submitted again");
+    check(!queue.allowRetryAfterVerifiedNoCommit(2) && queue.allowRetryAfterVerifiedNoCommit(1) &&
+          queue.enqueue(1) == E::accepted, "Explicitly verified negative result did not permit retry");
+}
+
 void testShutdown()
 {
     std::promise<void> started;
@@ -92,6 +119,7 @@ int main()
         DeliveryQueue unbound({});
         check(unbound.enqueue(1) == DeliveryQueue::Enqueue::unavailable, "Unbound queue allowed a fake delivery");
         testIndependentFailures();
+        testUncertainCommitDoesNotBlockOtherProjects();
         testShutdown();
         return 0;
     } catch (const std::exception& error) {
