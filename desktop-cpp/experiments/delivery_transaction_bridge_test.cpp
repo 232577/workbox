@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QListView>
 #include <QProcess>
 #include <QPushButton>
@@ -22,8 +23,9 @@ using workbox::prototype::DeliveryQueue;
 using namespace std::chrono_literals;
 
 namespace {
-int exerciseBoard(const QString& path, std::atomic_bool& start, const DeliveryQueue::Archive& archive)
+int exerciseBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive)
 {
+    const auto path = args[3] + QStringLiteral("/fixture.sqlite3");
 #ifdef _WIN32
     const std::filesystem::path source(path.toStdWString());
 #else
@@ -40,7 +42,8 @@ int exerciseBoard(const QString& path, std::atomic_bool& start, const DeliveryQu
     };
     auto* view = find(window->findChildren<QComboBox*>(), QStringLiteral("项目视图"));
     auto* action = window->findChild<QPushButton*>("trialDeliveryAction");
-    if (!view || !action) return 11;
+    const auto* notice = window->findChild<QLabel*>("trialDeliveryResult");
+    if (!view || !action || !notice) return 11;
     view->setCurrentIndex(1);
     QTest::qWait(30);
     auto* ready = find(window->findChildren<QListView*>(), QStringLiteral("待交付列"));
@@ -71,7 +74,22 @@ int exerciseBoard(const QString& path, std::atomic_bool& start, const DeliveryQu
     if (!card(done, 1).isValid() || !card(done, 3).isValid() || !failed.isValid() || card(done, 2).isValid())
         return 17;
     QTest::mouseClick(ready->viewport(), Qt::LeftButton, Qt::NoModifier, ready->visualRect(failed).center());
-    return action->isEnabled() ? 0 : 18;
+    if (!action->isEnabled() || !notice->text().contains(QStringLiteral("已核对 2，失败 1"))) return 18;
+    QProcess restore;
+    restore.setProgram(args[1]);
+    restore.setArguments({args[2], QStringLiteral("--restore-fixture"), args[3], args[4]});
+    restore.setWorkingDirectory(args[3]);
+    restore.start();
+    if (!restore.waitForFinished(5000) || restore.exitStatus() != QProcess::NormalExit || restore.exitCode() != 0) {
+        std::cerr << restore.readAllStandardError().constData();
+        return 19;
+    }
+    QTest::mouseClick(action, Qt::LeftButton);
+    if (action->isEnabled()) return 20;
+    const auto retryDeadline = std::chrono::steady_clock::now() + 10s;
+    while (!card(done, 2).isValid() && std::chrono::steady_clock::now() < retryDeadline) QTest::qWait(20);
+    return card(done, 2).isValid() && !card(ready, 2).isValid() &&
+           notice->text().contains(QStringLiteral("已核对 1，失败 0")) ? 0 : 21;
 }
 }
 
@@ -115,7 +133,7 @@ int main(int argc, char** argv)
         return event;
     };
     if (ui)
-        return exerciseBoard(values[3] + QStringLiteral("/fixture.sqlite3"), start, archive);
+        return exerciseBoard(values, start, archive);
     DeliveryQueue queue(archive);
     using E = DeliveryQueue::Enqueue;
     using O = DeliveryQueue::Outcome;

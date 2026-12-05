@@ -86,12 +86,32 @@ def readback(root: Path, token: str, project: int) -> dict:
     return {"project":project,"event":rows[0][0],"site_pending":rows[0][2]=="pending"}
 
 
+def restore_fixture(root: Path, token: str) -> None:
+    # Restore the one intentionally replaced anonymous input, never a user's file.
+    assert root.name.startswith("wb-native-delivery-oracle-")
+    marker = root / marker_name
+    assert re.fullmatch(r"[0-9a-f]{32}", token) and marker.resolve(strict=True) == marker
+    assert marker.read_text(encoding="ascii") == token
+    db = root / "fixture.sqlite3"
+    original = root / "input-2.zip"
+    assert db.resolve(strict=True) == db and original.resolve(strict=True) == original
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+        assert conn.execute("SELECT project_id FROM delivery_events ORDER BY id").fetchall() == [(1,), (3,)]
+        assert conn.execute("SELECT status FROM projects WHERE id=2").fetchone() == ("待交付",)
+    candidate = root / "verified-original-2.zip"
+    assert not candidate.exists() and not candidate.is_symlink()
+    zipped(candidate, b"before 2")
+    assert candidate.stat().st_size == original.stat().st_size
+    candidate.replace(original)
+
+
 def exercise(executable: Path, *, ui: bool = False) -> None:
     with TemporaryDirectory(prefix="wb-native-delivery-oracle-") as directory:
         root=Path(directory).resolve(strict=True)
         token=uuid4().hex
         (root / marker_name).write_text(token,encoding="ascii")
         box, ids=test_snapshot(root)
+        source_id = box.get_project(2)["zips"][0]["sha256"]
         before={p:sha256(p.read_bytes()).digest() for p in root.glob("*.zip")}
         arguments = [str(executable),sys.executable,str(Path(__file__).resolve()),str(root),token]
         if ui:
@@ -101,14 +121,25 @@ def exercise(executable: Path, *, ui: bool = False) -> None:
         assert completed.returncode==0, (completed.stdout,completed.stderr)
         with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
             rows=conn.execute("SELECT id,status,delivered_zip_id FROM projects ORDER BY id").fetchall()
-            assert rows==[(1,"已交付",ids[1]),(2,"待交付",None),(3,"已交付",ids[3])]
+            target_2 = (2, "已交付", ids[2]) if ui else (2, "待交付", None)
+            assert rows == [(1,"已交付",ids[1]),target_2,(3,"已交付",ids[3])]
             ev=conn.execute("SELECT project_id,kind,zip_id FROM delivery_events ORDER BY id").fetchall()
-            assert ev==[(1,"manual-zip",ids[1]),(3,"manual-zip",ids[3])]
+            expected = [(1,"manual-zip",ids[1]),(3,"manual-zip",ids[3])]
+            if ui:
+                expected.append((2,"manual-zip",ids[2]))
+            assert ev == expected
             sync=conn.execute("SELECT project_id,status FROM original_site_deliveries").fetchall()
             assert sync==[(3,"pending")]
+        if ui:
+            original_2 = root / "input-2.zip"
+            with ZipFile(original_2) as archive:
+                assert archive.read("anonymous.txt") == b"before 2"
+            before[original_2] = bytes.fromhex(source_id)
+            print("The failed board item was retried from its verified original; exactly one event per project.")
+        else:
+            print("Real released ZIP transaction: two completed, replaced ZIP refused, existing source files preserved.")
         assert before=={p:sha256(p.read_bytes()).digest() for p in root.glob("*.zip")}
-        print("Real released ZIP transaction: two completed, replaced ZIP refused, existing source files preserved.")
-        print("Exactly two delivery events; verified binding created one pending site item; no site contacted.")
+        print("Verified binding created one pending site item; no site contacted.")
 
 
 if __name__ == "__main__":
@@ -118,5 +149,7 @@ if __name__ == "__main__":
         print(json.dumps(worker(Path(sys.argv[2]).resolve(strict=True),sys.argv[3],int(sys.argv[4]))))
     elif len(sys.argv)==5 and sys.argv[1]=="--readback":
         print(json.dumps(readback(Path(sys.argv[2]).resolve(strict=True),sys.argv[3],int(sys.argv[4]))))
+    elif len(sys.argv)==4 and sys.argv[1]=="--restore-fixture":
+        restore_fixture(Path(sys.argv[2]).resolve(strict=True), sys.argv[3])
     else:
         raise SystemExit("This is an anonymous test harness only.")

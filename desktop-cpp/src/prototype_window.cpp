@@ -553,10 +553,17 @@ private:
         const auto* project = selectedDeliveryProject();
         if (!delivery_ || !project) return;
         const auto id = project->id;
-        if (delivery_->enqueue(id) != DeliveryQueue::Enqueue::accepted) return;
+        const auto admitted = delivery_->enqueue(id);
+        if (admitted != DeliveryQueue::Enqueue::accepted) {
+            deliveryNotice_->setText(admitted == DeliveryQueue::Enqueue::full
+                ? QStringLiteral("交付队列已满，请稍后重试。")
+                : QStringLiteral("此项目暂不能入队，请先核对当前结果。"));
+            return;
+        }
+        if (pendingDelivery_.empty()) deliveryTotals_.fill(0);
         failedDelivery_.erase(id);
         pendingDelivery_.insert(id);
-        deliveryNotice_->setText(QStringLiteral("已加入后台队列，可继续处理其他项目。"));
+        showDeliveryTotals();
         if (!deliveryTimer_.isActive()) deliveryTimer_.start();
         updateDetails();
     }
@@ -592,10 +599,19 @@ private:
             store_ = std::move(*fresh);
             reload();
         }
-        deliveryNotice_->setText(QStringLiteral("已核对 %1，失败 %2，待核对 %3。").arg(verified).arg(failed).arg(review));
+        deliveryTotals_[0] += verified;
+        deliveryTotals_[1] += failed;
+        deliveryTotals_[2] += review;
+        showDeliveryTotals();
         if (pendingDelivery_.empty()) deliveryTimer_.stop();
         updateDetails();
     }
+    void showDeliveryTotals()
+    {
+        deliveryNotice_->setText(QStringLiteral("后台交付：处理中 %1，已核对 %2，失败 %3，待核对 %4。")
+            .arg(pendingDelivery_.size()).arg(deliveryTotals_[0]).arg(deliveryTotals_[1]).arg(deliveryTotals_[2]));
+    }
+
     void applyFontScale(int percent, bool persist)
     {
         if (percent == activeScale_) return;
@@ -968,6 +984,7 @@ private:
     std::filesystem::path source_;
     std::optional<DeliveryQueue> delivery_;
     std::unordered_set<std::int64_t> pendingDelivery_, failedDelivery_, unverifiedDelivery_;
+    std::array<int, 3> deliveryTotals_{};
     QTimer deliveryTimer_;
     QTimer searchTimer_;
     QSettings settings_{QSettings::IniFormat, QSettings::UserScope,
