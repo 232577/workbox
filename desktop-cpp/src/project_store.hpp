@@ -57,6 +57,7 @@ struct ProjectListing {
     std::vector<Project> projects;
     std::array<int, 4> statusCounts{};
     std::size_t receiptWarnings{};
+    std::vector<IntakeReceiptBatch> receiptOptions;
 };
 
 // The source is opened read-only. Edits apply to this process's private snapshot.
@@ -70,7 +71,8 @@ public:
 
     ProjectListing listProjects(std::string_view search = {},
                                 std::optional<Status> status = std::nullopt,
-                                bool archivedOnly = false) const;
+                                bool archivedOnly = false,
+                                std::optional<std::int64_t> receiptId = std::nullopt) const;
     void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});

@@ -11,8 +11,10 @@
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QList>
 #include <QListView>
 #include <QMessageBox>
+#include <QPair>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
@@ -137,15 +139,19 @@ public:
         return &projects_[row];
     }
 
-    void replace(std::vector<Project> projects)
+    std::optional<std::int64_t> selectedReceipt() const { return selectedReceipt_; }
+
+    void replace(std::vector<Project> projects, std::optional<std::int64_t> selectedReceipt)
     {
         beginResetModel();
         projects_ = std::move(projects);
+        selectedReceipt_ = selectedReceipt;
         endResetModel();
     }
 
 private:
     std::vector<Project> projects_;
+    std::optional<std::int64_t> selectedReceipt_;
 };
 
 class ProjectLaneModel final : public QAbstractListModel {
@@ -272,10 +278,14 @@ private:
                 appendProject(i);
                 continue;
             }
-            const auto site = p.originalSiteBatch.has_value();
-            const bool unassigned = !site && p.originalSiteBinding.has_value();
-            const auto receipt = !site && !unassigned && !p.receiptBatches.empty()
-                ? &p.receiptBatches.back() : nullptr;
+            const auto selected = source_.selectedReceipt();
+            const auto match = selected ? std::find_if(p.receiptBatches.begin(), p.receiptBatches.end(),
+                [selected](const auto& batch) { return batch.id == *selected; }) : p.receiptBatches.end();
+            const bool explicitReceipt = match != p.receiptBatches.end();
+            const auto site = !explicitReceipt && p.originalSiteBatch.has_value();
+            const bool unassigned = !explicitReceipt && !site && p.originalSiteBinding.has_value();
+            const auto receipt = explicitReceipt ? &*match
+                : !site && !unassigned && !p.receiptBatches.empty() ? &p.receiptBatches.back() : nullptr;
             const auto key = site ? std::make_pair(BatchSource::original, p.originalSiteBatch->id)
                 : receipt ? std::make_pair(BatchSource::receipt, std::to_string(receipt->id))
                 : unassigned ? std::make_pair(BatchSource::unassigned, std::string{})
@@ -337,6 +347,12 @@ public:
         archiveFilter_->addItem(QStringLiteral("未归档"));
         archiveFilter_->addItem(QStringLiteral("已归档"));
         filters->addWidget(archiveFilter_);
+        receiptFilter_ = new QComboBox;
+        receiptFilter_->setAccessibleName(QStringLiteral("收件回执筛选"));
+        receiptFilter_->setToolTip(QStringLiteral("按已核实的收件回执筛选项目"));
+        receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
+        receiptFilter_->hide();
+        filters->addWidget(receiptFilter_);
         view_ = new QComboBox;
         view_->setAccessibleName(QStringLiteral("项目视图"));
         view_->addItem(QStringLiteral("项目清单"));
@@ -434,6 +450,10 @@ public:
             updateDetails();
         });
         connect(filter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(receiptFilter_, &QComboBox::currentIndexChanged, this, [this] {
             searchTimer_.stop();
             reload();
         });
@@ -572,6 +592,40 @@ private:
         }
     }
 
+    std::optional<std::int64_t> selectedReceipt() const
+    {
+        const auto id = receiptFilter_->currentData().toLongLong();
+        return id > 0 ? std::optional<std::int64_t>(id) : std::nullopt;
+    }
+
+    void updateReceiptFilter(const std::vector<IntakeReceiptBatch>& options)
+    {
+        const qlonglong id = receiptFilter_->currentData().toLongLong();
+        QList<QPair<qlonglong, QString>> entries;
+        for (auto iter = options.rbegin(); iter != options.rend(); ++iter) {
+            entries.append({static_cast<qlonglong>(iter->id), decode(iter->label)});
+        }
+        if (id > 0 && std::none_of(entries.begin(), entries.end(), [id](const auto& e) {
+                return e.first == id;
+            })) {
+            entries.append({id, QStringLiteral("回执 #%1（暂不可用）").arg(id)});
+        }
+        bool same = receiptFilter_->count() == entries.size() + 1;
+        for (qsizetype i = 0; same && i < entries.size(); ++i) {
+            const auto row = static_cast<int>(i) + 1;
+            same = receiptFilter_->itemData(row).toLongLong() == entries[i].first &&
+                receiptFilter_->itemText(row) == entries[i].second;
+        }
+        if (!same) {
+            const QSignalBlocker block(receiptFilter_);
+            receiptFilter_->clear();
+            receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
+            for (const auto& [key, label] : entries) receiptFilter_->addItem(label, key);
+            receiptFilter_->setCurrentIndex(std::max(0, receiptFilter_->findData(id)));
+        }
+        receiptFilter_->setVisible(!entries.empty());
+    }
+
     void reload()
     {
         const int selectedFilter = filter_->currentIndex();
@@ -580,7 +634,8 @@ private:
             status = statuses[selectedFilter - 1];
         }
         try {
-            render(store_.listProjects(search_->text().trimmed().toUtf8().toStdString(), status, archivedView()));
+            render(store_.listProjects(search_->text().trimmed().toUtf8().toStdString(), status,
+                                       archivedView(), selectedReceipt()));
         } catch (const std::exception& error) {
             showError(this, QStringLiteral("无法刷新项目清单"), error);
         }
@@ -588,6 +643,7 @@ private:
 
     void render(ProjectListing listing)
     {
+        updateReceiptFilter(listing.receiptOptions);
         auto* selectionModel = table_->selectionModel();
         std::unordered_set<std::int64_t> selectedIds;
         for (const auto& index : selectionModel->selectedRows()) {
@@ -603,7 +659,7 @@ private:
 
         {
             const QSignalBlocker blockSelection(selectionModel);
-            model_->replace(std::move(listing.projects));
+            model_->replace(std::move(listing.projects), selectedReceipt());
             QItemSelection restored;
             QModelIndex firstSelected;
             QModelIndex currentIndex;
@@ -796,6 +852,7 @@ private:
     QLineEdit* search_{};
     QComboBox* filter_{};
     QComboBox* archiveFilter_{};
+    QComboBox* receiptFilter_{};
     QComboBox* view_{};
     QStackedWidget* projectViews_{};
     std::array<QLabel*, 3> laneHeaders_{};

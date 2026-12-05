@@ -6,6 +6,7 @@
 #include <sqlite3.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <stdexcept>
@@ -212,6 +213,7 @@ std::optional<std::vector<std::int64_t>> parseReceiptProjectIds(std::string_view
 
 struct ReceiptMemberships {
     std::unordered_map<std::int64_t, std::vector<IntakeReceiptBatch>> byProject;
+    std::vector<IntakeReceiptBatch> options;
     std::size_t warnings = 0;
 };
 
@@ -285,6 +287,7 @@ ReceiptMemberships readReceiptMemberships(sqlite3* db)
             batch.pendingDelivery += project.status == Status::ready;
         }
         if (missing) ++result.warnings;
+        if (batch.total > 0) result.options.push_back(batch);
         for (const auto id : members) result.byProject[id].push_back(batch);
     }
     return result;
@@ -426,7 +429,7 @@ std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& n
 }
 
 ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
-                                         bool archivedOnly) const {
+                                         bool archivedOnly, std::optional<std::int64_t> receiptId) const {
     search = trimSearch(search);
     if (search.size() > 4000) {
         throw std::invalid_argument("搜索文字过长。");
@@ -467,14 +470,18 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
         receipts.warnings = 1;
     }
     result.receiptWarnings = receipts.warnings;
+    result.receiptOptions = std::move(receipts.options);
     while (statement.next()) {
         const auto state = parseStatus(statement.text(2));
+        const auto id = statement.integer(0);
+        auto receipt = receipts.byProject.find(id);
+        if (receiptId && (receipt == receipts.byProject.end() ||
+                std::none_of(receipt->second.begin(), receipt->second.end(),
+                    [&](const auto& marker) { return marker.id == *receiptId; }))) continue;
         ++result.statusCounts[static_cast<std::size_t>(state)];
         if (!status || state == *status) {
-            const auto id = statement.integer(0);
             const auto binding = originalSiteBindings_.find(id);
             const auto siteBatch = siteBatchByProject.find(id);
-            auto receipt = receipts.byProject.find(id);
             result.projects.push_back({id, statement.text(1), state,
                                        statement.integer(3) != 0, statement.text(4),
                                        statement.text(5), statement.integer(6) != 0,

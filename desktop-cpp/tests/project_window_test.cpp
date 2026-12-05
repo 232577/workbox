@@ -436,6 +436,24 @@ void testReceiptLaneGroups(const std::filesystem::path& source)
     QTest::qWait(280);
     check(titles(pending) == QStringList{receipt} && pending.model()->rowCount() == 2,
           "Filtering to one receipt member must retain the whole receipt count.");
+    auto& picker = control<QComboBox>(*window, QStringLiteral("收件回执筛选"));
+    check(picker.count() == 3 && picker.itemData(1).toLongLong() == 1 &&
+              picker.itemData(2).toLongLong() == 2,
+          "Verified receipt choices must remain available after search, ordered by intake time.");
+    control<QLineEdit>(*window, QStringLiteral("搜索项目")).clear();
+    picker.setCurrentIndex(2);
+    QTest::qWait(180);
+    check(titles(pending) == QStringList{QStringLiteral("R261204-2  共 1 项")} &&
+              pending.model()->rowCount() == 2 && ready.model()->rowCount() == 0,
+          "Explicitly selecting an overlapping older receipt must filter by its own membership.");
+    picker.setCurrentIndex(1);
+    QTest::qWait(180);
+    check(titles(ready) == QStringList{receipt} && ready.model()->rowCount() == 2,
+          "An explicit receipt should override default site grouping for a verified member.");
+    picker.setCurrentIndex(0);
+    QTest::qWait(180);
+    check(titles(ready) == QStringList{QStringLiteral("Verified site（site-202）  共 1 项")},
+          "Clearing the receipt filter should restore verified site grouping.");
 }
 
 }  // namespace
