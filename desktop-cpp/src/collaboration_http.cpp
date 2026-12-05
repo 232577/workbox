@@ -1,5 +1,6 @@
 #include "collaboration_http.hpp"
 
+#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -34,34 +35,30 @@ DeliveryResult decode(const QByteArray& bytes, const DeliveryIntent& intent)
         return {RemoteDisposition::missing, {}, {}};
     return {RemoteDisposition::unverified, {}, {}};
 }
-}
 
-bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
-                    const DeliveryIntent& intent, std::function<void(DeliveryResult)> completed,
-                    bool allowTestLoopback)
+bool validDestination(const QUrl& base, const QByteArray& token, bool allowTestLoopback)
 {
-    const auto allowedScheme = base.scheme() == "https" ||
+    const bool allowed = base.scheme() == "https" ||
         (allowTestLoopback && base.scheme() == "http" && base.host() == "127.0.0.1" && base.port(0) > 0);
     static const QRegularExpression credential(QStringLiteral("\\A[A-Za-z0-9._~-]{16,512}\\z"));
-    static const QRegularExpression digest(QStringLiteral("\\A[a-f0-9]{64}\\z"));
-    if (!base.isValid() || !allowedScheme || base.host().isEmpty() || !base.userInfo().isEmpty() ||
-            (base.path() != "/" && !base.path().isEmpty()) || base.hasQuery() || base.hasFragment() ||
-            intent.project.isNull() || intent.request.isNull() || intent.expectedRevision < 1 ||
-            intent.expectedRevision == std::numeric_limits<qint64>::max() || !completed ||
-            !credential.match(QString::fromLatin1(token)).hasMatch() ||
-            !digest.match(QString::fromLatin1(intent.digest)).hasMatch())
-        return false;
+    return base.isValid() && allowed && !base.host().isEmpty() && base.userInfo().isEmpty() &&
+        (base.path() == "/" || base.path().isEmpty()) && !base.hasQuery() && !base.hasFragment() &&
+        credential.match(QString::fromLatin1(token)).hasMatch();
+}
 
+QNetworkRequest authorized(const QUrl& base, const QByteArray& token, const QString& route, const QString& mime)
+{
     auto url = base;
-    url.setPath(QStringLiteral("/v1/deliveries"));
+    url.setPath(route);
     QNetworkRequest request(url);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setHeader(QNetworkRequest::ContentTypeHeader, mime);
     request.setRawHeader("Authorization", "Bearer " + token);
-    const QJsonObject payload{{"request", intent.request.toString(QUuid::WithoutBraces)},
-        {"project", intent.project.toString(QUuid::WithoutBraces)}, {"revision", intent.expectedRevision},
-        {"digest", QString::fromLatin1(intent.digest)}};
-    auto* reply = manager.post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    return request;
+}
+
+void receive(QNetworkReply* reply, std::function<void(int, bool, const QByteArray&)> completed)
+{
     reply->setReadBufferSize(maxReceipt + 1);
     QTimer::singleShot(5000, reply, [reply] { if (!reply->isFinished()) reply->abort(); });
     const auto buffer = std::make_shared<QByteArray>();
@@ -69,20 +66,60 @@ bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByt
         if (buffer->size() <= maxReceipt) buffer->append(reply->read(maxReceipt + 1 - buffer->size()));
         if (buffer->size() > maxReceipt) reply->abort();
     });
-    QObject::connect(reply, &QNetworkReply::finished, reply,
-                     [reply, buffer, intent, completed = std::move(completed)] {
-        DeliveryResult result{RemoteDisposition::unverified, {}, {}};
+    QObject::connect(reply, &QNetworkReply::finished, reply, [reply, buffer, completed = std::move(completed)] {
         const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (status == 403 || status == 409) {
-            result.disposition = RemoteDisposition::review;
-        } else if (status == 200 && reply->error() == QNetworkReply::NoError &&
-                reply->header(QNetworkRequest::ContentTypeHeader).toString().section(';', 0, 0).trimmed()
-                    == "application/json" && buffer->size() <= maxReceipt) {
+        bool valid = status == 200 && reply->error() == QNetworkReply::NoError &&
+            reply->header(QNetworkRequest::ContentTypeHeader).toString().section(';', 0, 0).trimmed()
+                == "application/json" && buffer->size() <= maxReceipt;
+        if (valid) {
             buffer->append(reply->read(maxReceipt + 1 - buffer->size()));
-            if (buffer->size() <= maxReceipt) result = decode(*buffer, intent);
+            valid = buffer->size() <= maxReceipt;
         }
         reply->deleteLater();
+        completed(status, valid, *buffer);
+    });
+}
+}
+
+bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                    const DeliveryIntent& intent, std::function<void(DeliveryResult)> completed,
+                    bool allowTestLoopback, bool ordinaryMaterials)
+{
+    static const QRegularExpression digest(QStringLiteral("\\A[a-f0-9]{64}\\z"));
+    if (!validDestination(base, token, allowTestLoopback) ||
+            intent.project.isNull() || intent.request.isNull() || intent.expectedRevision < 1 ||
+            intent.expectedRevision == std::numeric_limits<qint64>::max() || !completed ||
+            !digest.match(QString::fromLatin1(intent.digest)).hasMatch())
+        return false;
+
+    const auto route = ordinaryMaterials ? QStringLiteral("/v1/folder-deliveries") : QStringLiteral("/v1/deliveries");
+    const auto request = authorized(base, token, route, QStringLiteral("application/json"));
+    const QJsonObject payload{{"request", intent.request.toString(QUuid::WithoutBraces)},
+        {"project", intent.project.toString(QUuid::WithoutBraces)}, {"revision", intent.expectedRevision},
+        {"digest", QString::fromLatin1(intent.digest)}};
+    receive(manager.post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact)),
+            [intent, completed = std::move(completed)](int status, bool valid, const QByteArray& body) {
+        DeliveryResult result{RemoteDisposition::unverified, {}, {}};
+        if (status == 403 || status == 409) {
+            result.disposition = RemoteDisposition::review;
+        } else if (valid) result = decode(body, intent);
         completed(result);
+    });
+    return true;
+}
+
+bool uploadMaterialBlob(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                        const QByteArray& digest, const QByteArray& contents, std::function<void(bool)> completed,
+                        bool allowTestLoopback)
+{
+    if (!validDestination(base, token, allowTestLoopback) || !completed || contents.size() > 4 * 1024 * 1024 ||
+        QCryptographicHash::hash(contents, QCryptographicHash::Sha256).toHex() != digest)
+        return false;
+    const auto request = authorized(base, token, QStringLiteral("/v1/folder-blobs/") + QString::fromLatin1(digest),
+                                    QStringLiteral("application/octet-stream"));
+    receive(manager.put(request, contents), [digest, completed = std::move(completed)](int, bool valid, const QByteArray& body) {
+        const auto object = valid ? QJsonDocument::fromJson(body).object() : QJsonObject{};
+        completed(object.size() == 1 && object.value("sha256").toString().toLatin1() == digest);
     });
     return true;
 }

@@ -29,6 +29,11 @@ struct DeliveryResult {
 // Bad configuration or invalid request is rejected without making a request.
 bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
                     const DeliveryIntent& intent, std::function<void(DeliveryResult)> completed,
-                    bool allowTestLoopback = false);
+                    bool allowTestLoopback = false, bool ordinaryMaterials = false);
+
+// Upload exactly one verified small blob without using a client-supplied filename.
+bool uploadMaterialBlob(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                        const QByteArray& digest, const QByteArray& contents, std::function<void(bool)> completed,
+                        bool allowTestLoopback = false);
 
 } // namespace workbox::prototype

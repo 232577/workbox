@@ -1,6 +1,7 @@
 #include "collaboration_http.hpp"
 #include "../experiments/delivery_attempt_journal.hpp"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QEventLoop>
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
@@ -13,7 +14,7 @@ int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
-    if (args.size() != 2 && args.size() != 5) return 2;
+    if (args.size() != 2 && args.size() != 3 && args.size() != 5) return 2;
     const auto destination = QUrl(args[1]);
     const QByteArray token("anonymous-fixture-token-2026");
     const DeliveryIntent intent{QUuid("00000000-0000-0000-0000-000000000001"),
@@ -24,6 +25,34 @@ int main(int argc, char** argv)
     if (submitDelivery(manager, destination, token, intent, noop) ||
         submitDelivery(manager, QUrl("http://192.0.2.1:7890"), token, intent, noop, true) ||
         submitDelivery(manager, QUrl("https://test.invalid/path"), token, intent, noop, true)) return 3;
+    if (args.size() == 3) {
+        if (args[2] != "--folder") return 2;
+        const auto confirm = [&](RemoteDisposition expected) {
+            QEventLoop loop;
+            QTimer::singleShot(6800, &loop, &QEventLoop::quit);
+            std::optional<DeliveryResult> received;
+            if (!submitDelivery(manager, destination, token, intent, [&](DeliveryResult result) {
+                received = result;
+                loop.quit();
+            }, true, true)) return false;
+            loop.exec();
+            return received && received->disposition == expected;
+        };
+        if (!confirm(RemoteDisposition::review)) return 14;
+        for (const auto& body : {QByteArray("anonymous file 1"), QByteArray("anonymous file 2")}) {
+            const auto digest = QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex();
+            QEventLoop loop;
+            QTimer::singleShot(6800, &loop, &QEventLoop::quit);
+            std::optional<bool> uploaded;
+            const auto result = [&](bool success) { uploaded = success; loop.quit(); };
+            if (uploadMaterialBlob(manager, destination, token, digest, QByteArray(body.size(), 'x'), result, true))
+                return 15;
+            if (!uploadMaterialBlob(manager, destination, token, digest, body, result, true)) return 16;
+            loop.exec();
+            if (uploaded != true) return 17;
+        }
+        return confirm(RemoteDisposition::applied) ? 0 : 18;
+    }
     if (args.size() == 5) {
         if (args[2] != "--journal-roundtrip") return 2;
         const auto path = std::filesystem::u8path(args[3].toUtf8().constData());

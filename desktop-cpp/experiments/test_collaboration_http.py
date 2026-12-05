@@ -1,5 +1,6 @@
 """Anonymous loopback contract fixture; no external services."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -98,5 +99,63 @@ def run(executable, persist=None):
     print('Native SQLite journal reopened across two processes and sent the same request after losing a receipt.')
 
 
+def run_folder(executable):
+    intended = {sha256(item).hexdigest():item for item in (b'anonymous file 1', b'anonymous file 2')}
+    accepted = {}
+    events = []
+    attempts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self, status, payload):
+            data = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def body(self):
+            return self.rfile.read(int(self.headers['Content-Length']))
+
+        def do_PUT(self):
+            item = self.body()
+            digest = sha256(item).hexdigest()
+            if (self.headers.get('Authorization') != 'Bearer anonymous-fixture-token-2026'
+                    or self.path != '/v1/folder-blobs/'+digest or intended.get(digest) != item):
+                self.respond(403, {'error':'rejected'})
+                return
+            accepted[digest] = item
+            self.respond(200, {'sha256':digest})
+
+        def do_POST(self):
+            item = json.loads(self.body())
+            attempts.append(item)
+            assert self.path == '/v1/folder-deliveries'
+            assert self.headers.get('Authorization') == 'Bearer anonymous-fixture-token-2026'
+            if intended != accepted:
+                self.respond(409, {'error':'missing-files'})
+                return
+            events.append(item['request'])
+            self.respond(200, dict(request=item['request'],project=item['project'],event=99,
+                                   revision=5,state='applied'))
+
+    with ThreadingHTTPServer(('127.0.0.1',0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            subprocess.run([str(executable),f'http://127.0.0.1:{server.server_port}','--folder'],
+                           timeout=25,check=True)
+        finally:
+            server.shutdown()
+            worker.join(3)
+    assert intended == accepted and len(events) == 1 and len(attempts) == 2 and attempts[0] == attempts[1]
+    print('Native client verified ordinary-file bytes and used the separate folder confirmation route.')
+
+
 if __name__ == '__main__':
-    run(Path(sys.argv[1]).resolve(strict=True))
+    executable = Path(sys.argv[1]).resolve(strict=True)
+    run(executable)
+    run_folder(executable)
