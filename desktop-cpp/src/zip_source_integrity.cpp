@@ -45,8 +45,21 @@ bool sameLocalName(HANDLE handle, const std::filesystem::path& path)
     constexpr std::wstring_view prefix = L"\\\\?\\";
     if (!full.starts_with(prefix)) return false;
     const auto normalized = full.substr(prefix.size());
-    return CompareStringOrdinal(normalized.data(), static_cast<int>(normalized.size()), expected.data(),
-                                static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+    const auto matches = [&](std::wstring_view candidate) {
+        return CompareStringOrdinal(normalized.data(), static_cast<int>(normalized.size()), candidate.data(),
+                                    static_cast<int>(candidate.size()), TRUE) == CSTR_EQUAL;
+    };
+    if (matches(expected)) return true;
+    // Some Windows runners and installed clients start below a DOS 8.3
+    // alias. Expand the input spelling; do not relax the handle path check.
+    if (expected.find(L'~') == std::wstring::npos) return false;
+    std::vector<wchar_t> longPath(32768);
+    const auto extendedExpected = std::wstring(prefix) + expected;
+    const auto longSize = GetLongPathNameW(extendedExpected.c_str(), longPath.data(),
+                                          static_cast<DWORD>(longPath.size()));
+    if (!longSize || longSize >= longPath.size()) return false;
+    const std::wstring_view expanded(longPath.data(), longSize);
+    return matches(expanded.starts_with(prefix) ? expanded.substr(prefix.size()) : expanded);
 }
 
 template<class OnChunk, class OnVerified>
