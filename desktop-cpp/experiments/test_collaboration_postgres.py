@@ -1,5 +1,6 @@
 """Native HTTP replay against a real, disposable PostgreSQL store on Windows."""
 import os
+from hashlib import sha256
 from pathlib import Path
 import secrets
 import socket
@@ -7,7 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from test_collaboration_http import run
+from test_collaboration_http import run, run_folder
 
 
 def command(*args, **kwargs):
@@ -63,6 +64,33 @@ def trial(binary: Path, native_test: Path):
             run(native_test.resolve(strict=True), persist=persist)
             assert sql("SELECT count(*) || ':' || min(event_id) FROM request_receipt") == "1:99"
             print('Real PostgreSQL native restart replay persisted exactly one event.')
+            sql("CREATE TABLE material_blob (digest text PRIMARY KEY, contents bytea NOT NULL)")
+            fixture_blobs = {sha256(value).hexdigest():value
+                             for value in (b'anonymous file 1', b'anonymous file 2')}
+
+            def persist_blob(digest, contents):
+                # Only compile-time fixture bytes may be turned into SQL literals.
+                assert fixture_blobs[digest] == contents
+                approved_bytes = fixture_blobs[digest].hex()
+                sql(f"""INSERT INTO material_blob(digest,contents)
+                    VALUES(encode(sha256(decode('{approved_bytes}','hex')),'hex'),decode('{approved_bytes}','hex'))
+                    ON CONFLICT(digest) DO NOTHING""")
+
+            def persist_folder(item):
+                assert item == {'request':'00000000-0000-0000-0000-000000000011',
+                                'project':'00000000-0000-0000-0000-000000000012',
+                                'revision':4,'digest':'b'*64}
+                matches = sql("SELECT count(*) FROM material_blob WHERE digest=encode(sha256(contents),'hex')")
+                assert matches == "2"
+                sql("""INSERT INTO request_receipt(request_id,project_id,expected_revision,digest)
+                       VALUES ('00000000-0000-0000-0000-000000000011',
+                               '00000000-0000-0000-0000-000000000012',4,repeat('b',64))""")
+                return int(sql("SELECT event_id FROM request_receipt WHERE request_id='00000000-0000-0000-0000-000000000011'"))
+
+            run_folder(native_test.resolve(strict=True), persist_blob, persist_folder)
+            assert sql("SELECT count(*) FROM request_receipt") == "2"
+            assert sql("SELECT count(*) FROM material_blob WHERE digest=encode(sha256(contents),'hex')") == "2"
+            print('Real PostgreSQL native ordinary delivery confirmed only after both byte digests verified.')
         finally:
             if (data/'postmaster.pid').exists():
                 with (root/'pg-stop.log').open('wb') as output:

@@ -17,8 +17,11 @@ int main(int argc, char** argv)
     if (args.size() != 2 && args.size() != 3 && args.size() != 5) return 2;
     const auto destination = QUrl(args[1]);
     const QByteArray token("anonymous-fixture-token-2026");
-    const DeliveryIntent intent{QUuid("00000000-0000-0000-0000-000000000001"),
-        QUuid("00000000-0000-0000-0000-000000000002"), 4, QByteArray(64, 'a')};
+    const bool folder = args.size() == 3;
+    const DeliveryIntent intent{QUuid(folder ? "00000000-0000-0000-0000-000000000011"
+                                           : "00000000-0000-0000-0000-000000000001"),
+        QUuid(folder ? "00000000-0000-0000-0000-000000000012" : "00000000-0000-0000-0000-000000000002"),
+        4, QByteArray(64, folder ? 'b' : 'a')};
     QNetworkAccessManager manager;
     manager.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
     const auto noop = [](DeliveryResult) {};

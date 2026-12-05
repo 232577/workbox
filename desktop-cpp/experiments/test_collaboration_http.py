@@ -99,7 +99,7 @@ def run(executable, persist=None):
     print('Native SQLite journal reopened across two processes and sent the same request after losing a receipt.')
 
 
-def run_folder(executable):
+def run_folder(executable, persist_blob=None, persist_folder=None):
     intended = {sha256(item).hexdigest():item for item in (b'anonymous file 1', b'anonymous file 2')}
     accepted = {}
     events = []
@@ -128,6 +128,8 @@ def run_folder(executable):
                 self.respond(403, {'error':'rejected'})
                 return
             accepted[digest] = item
+            if persist_blob is not None:
+                persist_blob(digest,item)
             self.respond(200, {'sha256':digest})
 
         def do_POST(self):
@@ -139,7 +141,8 @@ def run_folder(executable):
                 self.respond(409, {'error':'missing-files'})
                 return
             events.append(item['request'])
-            self.respond(200, dict(request=item['request'],project=item['project'],event=99,
+            event = 99 if persist_folder is None else persist_folder(item)
+            self.respond(200, dict(request=item['request'],project=item['project'],event=event,
                                    revision=5,state='applied'))
 
     with ThreadingHTTPServer(('127.0.0.1',0), Handler) as server:
