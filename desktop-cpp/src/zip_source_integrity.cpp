@@ -142,15 +142,25 @@ std::wstring nextStageName()
 
 bool publishTrial(HANDLE staged, HANDLE directory, const std::wstring& filename)
 {
-    const auto nameBytes = filename.size() * sizeof(wchar_t);
+    // The Win32 wrapper rejects a relative destination with a directory
+    // handle on the Windows environments we certify (ERROR_INVALID_PARAMETER).
+    // Derive the absolute destination from the still-open directory handle.
+    std::vector<wchar_t> buffer(32768);
+    const auto length = GetFinalPathNameByHandleW(
+        directory, buffer.data(), static_cast<DWORD>(buffer.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length <= 4 || length >= buffer.size() || length + filename.size() + 1 >= buffer.size()) return false;
+    auto destination = std::wstring(buffer.data(), length);
+    if (destination.back() != L'\\') destination.push_back(L'\\');
+    destination += filename;
+    const auto nameBytes = destination.size() * sizeof(wchar_t);
     const auto requestBytes = offsetof(FILE_RENAME_INFO, FileName) + nameBytes + sizeof(wchar_t);
     const auto allocation = std::max(requestBytes, sizeof(FILE_RENAME_INFO));
     auto blob = std::make_unique<std::byte[]>(allocation);
     auto* rename = ::new (blob.get()) FILE_RENAME_INFO{};
     rename->ReplaceIfExists = FALSE;
-    rename->RootDirectory = directory;
+    rename->RootDirectory = nullptr;
     rename->FileNameLength = static_cast<DWORD>(nameBytes);
-    std::memcpy(blob.get() + offsetof(FILE_RENAME_INFO, FileName), filename.c_str(), nameBytes + sizeof(wchar_t));
+    std::memcpy(blob.get() + offsetof(FILE_RENAME_INFO, FileName), destination.c_str(), nameBytes + sizeof(wchar_t));
     return SetFileInformationByHandle(staged, FileRenameInfo, rename, static_cast<DWORD>(allocation)) != 0;
 }
 
