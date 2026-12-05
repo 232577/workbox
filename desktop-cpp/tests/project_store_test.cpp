@@ -1,0 +1,204 @@
+#include "project_store.hpp"
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+
+using workbox::prototype::ProjectListing;
+using workbox::prototype::ProjectStore;
+using workbox::prototype::Status;
+using Id = std::int64_t;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+std::vector<Id> projectIds(const ProjectListing& listing) {
+    std::vector<Id> ids;
+    for (const auto& project : listing.projects) {
+        ids.push_back(project.id);
+    }
+    return ids;
+}
+
+void expectRejected(ProjectStore& store, std::span<const Id> ids, Status status) {
+    try {
+        store.setProjectStatus(ids, status);
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("The store accepted a disallowed change.");
+}
+
+void expectUnreadable(const std::filesystem::path& source) {
+    try {
+        const ProjectStore denied(source);
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("The store opened a missing or incompatible source.");
+}
+
+int run(const std::filesystem::path& source, const std::filesystem::path& incompatible,
+        const std::filesystem::path& legacy, const std::filesystem::path& broken,
+        const std::filesystem::path& unversioned, const std::filesystem::path& future) {
+    ProjectStore store(source);
+    const auto projects = store.listProjects();
+    check(projectIds(projects) == std::vector<Id>{2, 3, 1, 8, 4},
+          "The list must filter archive/delete/merge and keep priority ordering.");
+    const auto& directBinding = projects.projects[1].originalSiteBinding;
+    check(directBinding && directBinding->taskId == "202" && directBinding->accountUsername == "fixture-material",
+          "The directly linked project must display the saved task and account.");
+    const auto& mergedBinding = projects.projects[2].originalSiteBinding;
+    check(mergedBinding && mergedBinding->taskId == "207" && mergedBinding->accountUsername == "fixture-merged",
+          "The canonical project must inherit its one unambiguous source binding.");
+    check(!projects.projects[0].originalSiteBinding && !projects.projects[4].originalSiteBinding,
+          "An unbound project or a project with a conflicting legacy link must show no binding.");
+    const auto legacyProjects = ProjectStore(legacy).listProjects();
+    check(projectIds(legacyProjects) == projectIds(projects) &&
+              std::none_of(legacyProjects.projects.begin(), legacyProjects.projects.end(),
+                           [](const auto& row) { return row.originalSiteBinding.has_value(); }),
+          "An older database without the binding view must retain rows without implying any binding.");
+    check(projectIds(store.listProjects("  aLpHa  ")) == std::vector<Id>{1},
+          "Project-name search must trim and ignore ASCII case.");
+    check(projectIds(store.listProjects("%")) == std::vector<Id>{2},
+          "SQL wildcard characters must be literal.");
+    check(projectIds(store.listProjects(" ' OR 1=1 -- ")).empty(),
+          "Search text must be bound as data.");
+    check(projectIds(store.listProjects("review note")) == std::vector<Id>{1},
+          "Search must include notes.");
+    check(projectIds(store.listProjects("测试批次")).size() == 5,
+          "Search must include original batch names and accept Chinese.");
+    check(projectIds(store.listProjects("shared.zip")) == std::vector<Id>{4},
+          "Two matching ZIPs must not duplicate the project.");
+    const auto active = store.listProjects({}, Status::active);
+    check(projectIds(active) == std::vector<Id>{2}, "Status filter chose the wrong row.");
+    check(active.statusCounts == std::array<int, 4>{2, 1, 1, 1},
+          "Status counts must include all matching rows before the status filter.");
+
+    for (const Id invalid : {4, 5, 6, 7, 8, 404}) {
+        expectRejected(store, std::array<Id, 2>{1, invalid}, Status::ready);
+        check(projectIds(store.listProjects({}, Status::pending)) == std::vector<Id>{1, 8},
+              "An invalid member must roll back the entire batch.");
+    }
+    expectRejected(store, {}, Status::ready);
+    expectRejected(store, std::vector<Id>(501, 1), Status::active);
+    expectRejected(store, std::array<Id, 2>{1, 1}, Status::ready);
+    expectRejected(store, std::array<Id, 1>{0}, Status::ready);
+    expectRejected(store, std::array<Id, 1>{1}, Status::delivered);
+
+    store.setProjectStatus(std::array<Id, 2>{1, 3}, Status::active);
+    check(projectIds(store.listProjects({}, Status::active)) == std::vector<Id>{2, 3, 1},
+          "All selected eligible rows must change in the same batch.");
+    store.setProjectStatus(std::array<Id, 2>{1, 4}, Status::ready, std::array<Id, 1>{4});
+    check(projectIds(store.listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A specifically confirmed delivered project may return to ready.");
+
+    const auto checkpointDirectory = source.parent_path() / "native-trial-checkpoint";
+    const auto saved = store.saveTrialCopy(checkpointDirectory);
+    check(saved.filename() == "workbox-trial.db" && std::filesystem::is_regular_file(saved),
+          "The checkpoint must have a completed name.");
+    const ProjectStore savedSession(saved);
+    check(projectIds(savedSession.listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "The committed changes must survive reopening a trial copy.");
+    expectRejected(store, std::array<Id, 2>{1, 8}, Status::active);
+    const auto rollback = store.saveTrialCopy(source.parent_path() / "native-trial-rollback");
+    check(projectIds(ProjectStore(rollback).listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A rejected batch must not be persisted in a trial copy.");
+    bool refusedExisting = false;
+    try {
+        store.saveTrialCopy(checkpointDirectory);
+    } catch (const std::invalid_argument&) {
+        refusedExisting = true;
+    }
+    check(refusedExisting, "A trial checkpoint must never replace an existing directory.");
+    check(projectIds(ProjectStore(saved).listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A refusal must preserve the earlier completed checkpoint.");
+
+    // quick_check alone accepts this structure; publishing would lose a project link.
+    const auto brokenOutput = source.parent_path() / "native-trial-broken-link";
+    bool refusedBrokenLink = false;
+    try {
+        ProjectStore(broken).saveTrialCopy(brokenOutput);
+    } catch (const std::runtime_error&) {
+        refusedBrokenLink = true;
+    }
+    check(refusedBrokenLink && !std::filesystem::exists(brokenOutput / "workbox-trial.db"),
+          "A checkpoint with a broken association must not be published.");
+
+    ProjectStore readOnly(unversioned);
+    check(!readOnly.canEdit() && projectIds(readOnly.listProjects()) == projectIds(projects),
+          "A supported unversioned schema must allow inspection but not edits.");
+    expectRejected(readOnly, std::array<Id, 1>{1}, Status::ready);
+    const auto readOnlyOutput = source.parent_path() / "native-trial-read-only";
+    bool refusedUnversioned = false;
+    try {
+        readOnly.saveTrialCopy(readOnlyOutput);
+    } catch (const std::invalid_argument&) {
+        refusedUnversioned = true;
+    }
+    check(refusedUnversioned && !std::filesystem::exists(readOnlyOutput),
+          "Unversioned data must not gain a writable checkpoint or create its folder.");
+    expectUnreadable(future);
+    check(store.canEdit(), "The current-format prototype remains editable.");
+
+    ProjectStore archiveTrial(source);
+    archiveTrial.setProjectArchived(std::array<Id, 3>{2, 4, 5}, true);
+    check(projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8},
+          "Archive hides both an active and a delivered project.");
+    for (auto invalid : std::array<Id, 4>{6, 7, 8, 99}) {
+        bool refused = false;
+        try {
+            archiveTrial.setProjectArchived(std::array<Id, 2>{2, invalid}, false);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        check(refused && projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8},
+              "Archive restore must roll back when any member is ineligible.");
+    }
+    archiveTrial.setProjectArchived(std::array<Id, 1>{4}, false);
+    check(projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8, 4},
+          "Restore returns the delivered row without changing its delivery status.");
+    archiveTrial.saveTrialCopy(source.parent_path() / "native-trial-archive");
+
+    const ProjectStore reopened(source);
+    check(projectIds(reopened.listProjects({}, Status::delivered)) == std::vector<Id>{4},
+          "Changes must never be written back to the source.");
+    expectUnreadable(incompatible);
+    const auto missing = source.parent_path() / "missing.db";
+    expectUnreadable(missing);
+    check(!std::filesystem::exists(missing), "Opening a missing source created a file.");
+    return 0;
+}
+
+}  // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* argv[]) {
+#else
+int main(int argc, char* argv[]) {
+#endif
+    try {
+        if (argc == 3 && std::filesystem::path(argv[1]) == "--historical-checkpoint") {
+            const std::filesystem::path source(argv[2]);
+            ProjectStore historical(source);
+            check(projectIds(historical.listProjects()) == std::vector<Id>{2, 1},
+                  "The previous release sample must show both projects.");
+            historical.setProjectStatus(std::array<Id, 1>{2}, Status::active);
+            historical.saveTrialCopy(source.parent_path() / "historical-output");
+            return 0;
+        }
+        if (argc != 7) {
+            throw std::runtime_error("Pass the current, invalid, legacy-view, broken-link, unversioned, and future fixtures.");
+        }
+        return run(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

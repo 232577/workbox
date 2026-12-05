@@ -1,0 +1,184 @@
+"""Generate an anonymous, real WorkBox-schema database for the native prototype."""
+
+import argparse
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from workbox.projects.database import Database
+
+
+def create_fixture(path: Path, extra_projects: int = 0) -> None:
+    with path.open("xb"):
+        pass
+    db = Database(path)
+    with db.connect() as connection:
+        connection.execute("INSERT INTO batches(id,name) VALUES (1,'Sample 测试批次')")
+        connection.execute("INSERT INTO messages(id,batch_id,raw_text) VALUES (1,1,'匿名原型数据')")
+        projects = [
+            (1, "匿名测试_Alpha", "待开发", 0),
+            (2, "匿名测试百分比%", "开发中", 1),
+            (3, "匿名测试待交件", "待交付", 0),
+            (4, "匿名测试已交件", "已交付", 0),
+            (5, "匿名已归档", "待开发", 0),
+            (6, "匿名已删除", "待开发", 0),
+            (7, "匿名已合并", "待开发", 0),
+            (8, "匿名等待恢复", "待开发", 0),
+        ]
+        states = ("待开发", "开发中", "待交付", "已交付")
+        projects.extend(
+            (number, f"匿名基准项目 {number:04}", states[number % 4], 0)
+            for number in range(9, 9 + extra_projects)
+        )
+        connection.executemany(
+            "INSERT INTO projects(id,message_id,batch_id,name,status,urgent) VALUES (?,1,1,?,?,?)",
+            projects,
+        )
+        connection.execute("""INSERT INTO project_details(project_id,notes,due_date,archived_at) VALUES
+            (1,'review note','2026-12-20',NULL),
+            (3,'','2026-12-10',NULL),
+            (5,'',NULL,'2026-11-01T00:00:00Z')""")
+        connection.execute("INSERT INTO project_deletions(project_id) VALUES (6)")
+        connection.execute("""INSERT INTO project_merges(source_id,target_id,operation_id,snapshot_json)
+            VALUES (7,1,'prototype-merge','{}')""")
+        connection.executemany("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage) VALUES (?,?,?,?,?,?)""",
+            [("fixture-merged", "207", 7, "匿名已合并", "fixture-r1", "进行中"),
+             ("fixture-material", "202", 3, "匿名测试待交件", "fixture-r2", "进行中"),
+             ("fixture-conflict", "204", 4, "匿名测试已交件", "fixture-r3", "已完成")])
+        connection.execute("INSERT INTO site_task_project_links VALUES ('404',4)")
+        connection.execute("""INSERT INTO project_change_blocks
+            VALUES (8,'prototype-recovery','待恢复匿名目录')""")
+        connection.executemany(
+            """INSERT INTO zips(id,project_id,path,filename,size,sha256,mtime_ns)
+               VALUES (?,4,?,'Fixture_SHARED.zip',1,?,0)""",
+            [(1, "prototype-copy-a.zip", "a" * 64), (2, "prototype-copy-b.zip", "b" * 64)],
+        )
+        connection.execute("""UPDATE projects SET delivered_at='2026-11-01T01:00:00Z',
+            delivered_zip_id=1 WHERE id=4""")
+        connection.execute("""INSERT INTO delivery_events(project_id,project_name,batch_name,kind,zip_id,archive_path)
+            VALUES (4,'匿名测试已交件','Sample 测试批次','manual-zip',1,'fixture-archive.zip')""")
+
+
+def verify_round_trip(source: Path) -> None:
+    """Compare native restart checkpoints with the existing Python status workflow."""
+    expected = source.with_name("python-parity.db")
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(expected)) as copy:
+        original.backup(copy)
+    python_store = Database(expected)
+    python_store.bulk_update_projects([1, 3], status="开发中", confirmed_delivered_ids=[])
+    python_store.bulk_update_projects([1, 4], status="待交付", confirmed_delivered_ids=[4])
+
+    # Compare the complete logical database, not file layout or the clock time
+    # at which the two processes committed. Only the three edited rows differ in time.
+    def snapshot(connection: sqlite3.Connection) -> list[str]:
+        connection.execute("UPDATE projects SET updated_at=created_at WHERE id IN (1,3,4)")
+        return list(connection.iterdump())
+
+    for folder in ("native-trial-checkpoint", "native-trial-rollback"):
+        checkpoint = source.parent / folder / "workbox-trial.db"
+        # Use the production Python reader to reopen a disposable native save.
+        if not checkpoint.is_file():
+            raise AssertionError(f"Missing native checkpoint: {folder}")
+        # Compare before the Python constructor can repair or migrate a missing object.
+        with closing(sqlite3.connect(checkpoint)) as actual, closing(sqlite3.connect(expected)) as baseline:
+            if actual.execute("PRAGMA user_version").fetchone() != baseline.execute("PRAGMA user_version").fetchone():
+                raise AssertionError(f"Database version did not survive the native checkpoint: {folder}")
+            if actual.execute("PRAGMA integrity_check").fetchall()[0][0] != "ok":
+                raise AssertionError(f"Integrity check failed: {folder}")
+            if actual.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise AssertionError(f"Foreign keys did not survive the native checkpoint: {folder}")
+            # Normalize in independent in-memory copies; leave saved bytes intact.
+            with closing(sqlite3.connect(":memory:")) as actual_memory, closing(
+                sqlite3.connect(":memory:")
+            ) as baseline_memory:
+                actual.backup(actual_memory)
+                baseline.backup(baseline_memory)
+                if snapshot(actual_memory) != snapshot(baseline_memory):
+                    raise AssertionError(f"Python and C++ disagree on the saved schema or rows: {folder}")
+        with Database(checkpoint).connect() as reopened:
+            if reopened.execute("SELECT status FROM projects WHERE id = 4").fetchone()[0] != "待交付":
+                raise AssertionError(f"Python could not read the saved project status: {folder}")
+
+
+def verify_archive_round_trip(source: Path) -> None:
+    expected = source.with_name("python-archive-parity.db")
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(expected)) as backup:
+        original.backup(backup)
+    legacy = Database(expected)
+    legacy.bulk_update_projects([2, 4, 5], archived=True)
+    legacy.bulk_update_projects([4], archived=False)
+    actual = source.parent / "native-trial-archive" / "workbox-trial.db"
+    assert actual.is_file()
+    dumps = []
+    for file in (expected, actual):
+        with closing(sqlite3.connect(file)) as on_disk, closing(sqlite3.connect(":memory:")) as transient:
+            assert on_disk.execute("PRAGMA foreign_key_check").fetchone() is None
+            on_disk.backup(transient)
+            # Only the new archival timestamp differs between processes.
+            transient.execute(
+                "UPDATE project_details SET archived_at='normalized' "
+                "WHERE project_id=2 AND archived_at IS NOT NULL"
+            )
+            dumps.append(list(transient.iterdump()))
+    assert dumps[0] == dumps[1], "Archive/restore data or delivery history changed unexpectedly"
+
+
+def run_test(executable: Path, extra_projects: int, verify_native_save: bool) -> None:
+    with TemporaryDirectory(prefix="workbox-cpp-") as folder:
+        source = Path(folder) / "匿名项目.db"
+        create_fixture(source, extra_projects)
+        incompatible = Path(folder) / "incompatible.db"
+        with closing(sqlite3.connect(incompatible)) as db:
+            db.execute("PRAGMA user_version=1")
+        legacy = Path(folder) / "legacy.db"
+        with closing(sqlite3.connect(source)) as current, closing(sqlite3.connect(legacy)) as db:
+            current.backup(db)
+            db.execute("DROP VIEW original_site_active_projects")
+        arguments = [str(executable), str(source), str(incompatible), str(legacy)]
+        if verify_native_save:
+            broken = source.with_name("broken-association.db")
+            with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(broken)) as copy:
+                original.backup(copy)
+                copy.execute("PRAGMA foreign_keys=OFF")
+                with copy:
+                    copy.execute("UPDATE projects SET batch_id=912345 WHERE id=1")
+                assert copy.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+                assert copy.execute("PRAGMA foreign_key_check").fetchone() is not None
+            v0 = source.with_name("unversioned-readable.db")
+            future = source.with_name("future-version.db")
+            for db_path, version in ((v0, 0), (future, 2)):
+                with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(db_path)) as copy:
+                    original.backup(copy)
+                    copy.execute(f"PRAGMA user_version={version}")
+            arguments.extend(map(str, (broken, v0, future)))
+        before = sha256(source.read_bytes()).digest()
+        guarded = {path: sha256(path.read_bytes()).digest() for path in (v0, future)} if verify_native_save else {}
+        subprocess.run(arguments, check=True)
+        if any(sha256(path.read_bytes()).digest() != digest for path, digest in guarded.items()):
+            raise AssertionError("The prototype modified a read-only compatibility fixture.")
+        if sha256(source.read_bytes()).digest() != before:
+            raise AssertionError("The prototype modified its input database.")
+        if verify_native_save:
+            verify_round_trip(source)
+            verify_archive_round_trip(source)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path, nargs="?")
+    parser.add_argument("--extra-projects", type=int, default=0)
+    parser.add_argument("--test", type=Path)
+    parser.add_argument("--verify-native-save", action="store_true")
+    args = parser.parse_args()
+    if args.test and args.path is None and args.extra_projects >= 0:
+        run_test(args.test, args.extra_projects, args.verify_native_save)
+    elif args.path and args.test is None and not args.verify_native_save and args.extra_projects >= 0:
+        create_fixture(args.path, args.extra_projects)
+    else:
+        parser.error("Specify a fresh fixture path or --test with a C++ test executable.")
