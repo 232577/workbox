@@ -10,13 +10,16 @@
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSortFilterProxyModel>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStringList>
 #include <QTableView>
 #include <QTimer>
@@ -39,6 +42,7 @@ constexpr int minFontScale = 85;
 constexpr int maxFontScale = 110;
 constexpr int defaultFontScale = 100;
 constexpr auto fontScaleKey = "appearance/fontScale";
+constexpr int projectStatusRole = Qt::UserRole + 1;
 
 QFont scaledFont(QFont font, int percent)
 {
@@ -105,6 +109,9 @@ public:
         if (!project) {
             return {};
         }
+        if (role == projectStatusRole) {
+            return static_cast<int>(project->status);
+        }
         if (role == Qt::ToolTipRole && index.column() == 0) {
             return QStringLiteral("<qt>%1</qt>").arg(decode(project->name).toHtmlEscaped());
         }
@@ -144,6 +151,26 @@ private:
     std::vector<Project> projects_;
 };
 
+class ProjectLaneFilter final : public QSortFilterProxyModel {
+public:
+    ProjectLaneFilter(Status primary, std::optional<Status> secondary, QObject* parent)
+        : QSortFilterProxyModel(parent), primary_(primary), secondary_(secondary) {}
+
+protected:
+    bool filterAcceptsRow(int row, const QModelIndex& parent) const override
+    {
+        const auto status = sourceModel()->index(row, 0, parent).data(projectStatusRole);
+        if (!status.isValid()) return false;
+        const auto value = status.toInt();
+        return value == static_cast<int>(primary_) ||
+               (secondary_ && value == static_cast<int>(*secondary_));
+    }
+
+private:
+    Status primary_;
+    std::optional<Status> secondary_;
+};
+
 class PrototypeWindow final : public QWidget {
 public:
     explicit PrototypeWindow(const std::filesystem::path& source)
@@ -173,6 +200,11 @@ public:
         archiveFilter_->addItem(QStringLiteral("未归档"));
         archiveFilter_->addItem(QStringLiteral("已归档"));
         filters->addWidget(archiveFilter_);
+        view_ = new QComboBox;
+        view_->setAccessibleName(QStringLiteral("项目视图"));
+        view_->addItem(QStringLiteral("项目清单"));
+        view_->addItem(QStringLiteral("三栏看板"));
+        filters->addWidget(view_);
         layout->addLayout(filters);
 
         auto* appearance = new QHBoxLayout;
@@ -217,7 +249,9 @@ public:
         baseRowHeight_ = table_->verticalHeader()->defaultSectionSize();
         table_->verticalHeader()->setMinimumSectionSize(1);
         table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-        splitter->addWidget(table_);
+        projectViews_ = new QStackedWidget;
+        projectViews_->addWidget(table_);
+        splitter->addWidget(projectViews_);
 
         auto* side = new QWidget;
         side->setMinimumWidth(224);
@@ -274,6 +308,11 @@ public:
             reload();
         });
         connect(archiveAction_, &QPushButton::clicked, this, [this] { applyArchive(); });
+        connect(view_, &QComboBox::currentIndexChanged, this, [this](int index) {
+            if (index != 0) ensureBoard();
+            projectViews_->setCurrentIndex(index);
+            refreshBoardLanes();
+        });
 
         baseFont_ = font();
         scaleTimer_.setSingleShot(true);
@@ -328,6 +367,74 @@ private:
     }
 
     bool archivedView() const { return archiveFilter_->currentIndex() == 1; }
+
+    void ensureBoard()
+    {
+        if (projectViews_->count() > 1) return;
+        auto* board = new QWidget;
+        auto* layout = new QHBoxLayout(board);
+        layout->setContentsMargins(0, 0, 0, 0);
+        constexpr std::array keys{Status::pending, Status::ready, Status::delivered};
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            auto* pane = new QWidget(board);
+            auto* column = new QVBoxLayout(pane);
+            column->setContentsMargins(0, 0, 0, 0);
+            laneHeaders_[i] = new QLabel(pane);
+            column->addWidget(laneHeaders_[i]);
+            auto* lane = new QListView(pane);
+            lane->setAccessibleName(i == 2 ? QStringLiteral("已完成列") : statusName(keys[i]) + QStringLiteral("列"));
+            auto* proxy = new ProjectLaneFilter(keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
+            proxy->setSourceModel(model_);
+            lane->setModel(proxy);
+            lane->setModelColumn(0);
+            lane->setWordWrap(true);
+            lane->setResizeMode(QListView::Adjust);
+            lane->setLayoutMode(QListView::Batched);
+            lane->setBatchSize(100);
+            lane->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+            lane->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            lane->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+            auto* bar = lane->verticalScrollBar();
+            bar->setFixedWidth(16);
+            bar->setStyleSheet(QStringLiteral("QScrollBar::handle:vertical:disabled { background: transparent; }"));
+            connect(bar, &QScrollBar::rangeChanged, bar, [bar](int minimum, int maximum) {
+                bar->setEnabled(maximum > minimum);
+            });
+            bar->setEnabled(false);
+            connect(lane, &QListView::clicked, this, [this, proxy](const QModelIndex& visible) {
+                const auto source = proxy->mapToSource(visible);
+                if (source.isValid()) {
+                    table_->selectionModel()->setCurrentIndex(source,
+                        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                }
+            });
+            laneViews_[i] = lane;
+            laneModels_[i] = proxy;
+            column->addWidget(lane, 1);
+            layout->addWidget(pane, 1);
+        }
+        projectViews_->addWidget(board);
+    }
+
+    void refreshBoardLanes()
+    {
+        if (!laneViews_[0]) return;
+        const auto* selected = table_->selectionModel();
+        const auto row = selected->currentIndex().row();
+        const auto current = row >= 0 && selected->isRowSelected(row, {})
+            ? model_->index(row, 0) : QModelIndex();
+        const std::array titles{QStringLiteral("待开发"), QStringLiteral("待交付"), QStringLiteral("已完成")};
+        for (std::size_t i = 0; i < laneViews_.size(); ++i) {
+            laneHeaders_[i]->setText(QStringLiteral("%1 · 当前 %2 项").arg(titles[i]).arg(laneModels_[i]->rowCount()));
+            const auto projected = laneModels_[i]->mapFromSource(current);
+            auto* selection = laneViews_[i]->selectionModel();
+            if (projected.isValid()) {
+                selection->setCurrentIndex(projected, QItemSelectionModel::ClearAndSelect);
+            } else {
+                selection->clear();
+            }
+        }
+    }
 
     void reload()
     {
@@ -405,6 +512,7 @@ private:
 
     void updateDetails()
     {
+        refreshBoardLanes();
         const auto* selectionModel = table_->selectionModel();
         const auto rows = selectionModel->selectedRows();
         selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
@@ -533,6 +641,11 @@ private:
     QLineEdit* search_{};
     QComboBox* filter_{};
     QComboBox* archiveFilter_{};
+    QComboBox* view_{};
+    QStackedWidget* projectViews_{};
+    std::array<QLabel*, 3> laneHeaders_{};
+    std::array<QListView*, 3> laneViews_{};
+    std::array<ProjectLaneFilter*, 3> laneModels_{};
     QLabel* counts_{};
     QTableView* table_{};
     ProjectModel* model_{};

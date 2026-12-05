@@ -7,6 +7,7 @@
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
@@ -259,6 +260,65 @@ void testFontScale(const std::filesystem::path& source)
           "Reopening the prototype did not restore the saved percentage.");
 }
 
+void testBoardLanes(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    QApplication::processEvents();
+    auto& layouts = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    check(table.isVisible(), "The existing list must remain the initial view.");
+    layouts.setCurrentIndex(1);
+    QTest::qWait(180);
+    const std::array<QListView*, 3> lanes{
+        &control<QListView>(*window, QStringLiteral("待开发列")),
+        &control<QListView>(*window, QStringLiteral("待交付列")),
+        &control<QListView>(*window, QStringLiteral("已完成列")),
+    };
+    check(!table.isVisible(), "Board and table must not occupy the pane together.");
+    const std::array<QString, 3> statuses{QStringLiteral("待开发"), QStringLiteral("待交付"),
+                                         QStringLiteral("已交付")};
+    std::array<int, 3> fullCounts{};
+    for (int row = 0; row < table.model()->rowCount(); ++row) {
+        const auto status = table.model()->index(row, 1).data().toString();
+        if (status == statuses[0] || status == QStringLiteral("开发中")) ++fullCounts[0];
+        else if (status == statuses[1]) ++fullCounts[1];
+        else if (status == statuses[2]) ++fullCounts[2];
+    }
+    std::array<int, 3> fullWidths{};
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        check(lanes[i]->isVisible() && lanes[i]->model()->rowCount() == fullCounts[i],
+              "A project should belong to exactly one relevant board lane.");
+        check(lanes[i]->verticalScrollBar()->isVisible() && lanes[i]->verticalScrollBar()->width() == 16,
+              "A populated lane needs the consistent narrow scrollbar.");
+        fullWidths[i] = lanes[i]->viewport()->width();
+    }
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    search.setText(QStringLiteral("匿名测试待交件"));
+    QTest::qWait(300);
+    check(lanes[0]->model()->rowCount() == 0 && lanes[1]->model()->rowCount() == 1 &&
+              lanes[2]->model()->rowCount() == 0,
+          "The board did not share the same search filter.");
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const auto* bar = lanes[i]->verticalScrollBar();
+        check(bar->isVisible() && bar->width() == 16 && !bar->isEnabled()
+                  && lanes[i]->viewport()->width() == fullWidths[i],
+              "Empty and non-scrollable lanes must preserve the gutter.");
+    }
+    auto& ready = *lanes[1];
+    const auto chosen = ready.model()->index(0, 0);
+    check(!ready.visualRect(chosen).isEmpty(), "The filtered card must be reachable.");
+    QTest::mouseClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(chosen).center());
+    check(containsLabel(*window, QStringLiteral("匿名测试待交件\n待交付\n批次  Sample 测试批次\n"
+                                                "截止  2026-12-10\n这是家任务编号  202\n绑定账号  fixture-material")),
+          "One click on a board row should immediately select the right project detail.");
+    layouts.setCurrentIndex(0);
+    QApplication::processEvents();
+    check(table.isVisible() && table.currentIndex().isValid() &&
+              table.currentIndex().data().toString() == QStringLiteral("匿名测试待交件"),
+          "Switching back to the table did not preserve the selected record.");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -278,6 +338,7 @@ int main(int argc, char* argv[])
         const auto source = nativePath(app.arguments().at(1));
         testWindow(source);
         testFontScale(source);
+        testBoardLanes(source);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
