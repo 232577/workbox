@@ -147,11 +147,18 @@ bool publishTrial(HANDLE staged, HANDLE directory, const std::wstring& filename)
 bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,
                              std::string_view expectedSha256, std::stop_token stop)
 {
+    return withVerifiedZipSourceForTrial(file, expectedSize, expectedSha256, stop, [] { return true; });
+}
+
+bool withVerifiedZipSourceForTrial(const std::filesystem::path& file, std::int64_t expectedSize,
+                                   std::string_view expectedSha256, std::stop_token stop,
+                                   const std::function<bool()>& guarded)
+{
 #ifdef _WIN32
-    return visitRecordedZipBytes(file, expectedSize, expectedSha256, stop,
-                                 [](const void*, DWORD) { return true; }, [] { return true; });
+    return guarded && visitRecordedZipBytes(file, expectedSize, expectedSha256, stop,
+                                             [](const void*, DWORD) { return true; }, guarded);
 #else
-    (void)file; (void)expectedSize; (void)expectedSha256; (void)stop;
+    (void)file; (void)expectedSize; (void)expectedSha256; (void)stop; (void)guarded;
     return false;
 #endif
 }

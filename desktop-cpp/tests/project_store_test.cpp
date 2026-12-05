@@ -283,6 +283,21 @@ void checkZipPreflight(const std::filesystem::path& source, const std::filesyste
           "A validated archive copy must exactly match its locked source.");
     const auto count = std::distance(std::filesystem::directory_iterator(archive), std::filesystem::directory_iterator());
     check(count == 2, "A refused copy left a partial or temporary file in the archive.");
+    int calls = 0;
+    const auto verifyAndGuard = [&](const std::filesystem::path& file, std::stop_token token = {}) {
+        return workbox::prototype::withVerifiedZipSourceForTrial(
+            file, static_cast<std::int64_t>(original.size()), sourceSha, token, [&] {
+                ++calls;
+                std::fstream concurrent(file, std::ios::binary | std::ios::in | std::ios::out);
+                return !concurrent.is_open();
+            });
+    };
+    check(verifyAndGuard(path) && calls == 1, "Verified commit callback must hold the source against writes.");
+    check(!verifyAndGuard(allowed / "same-size-replacement.zip") &&
+          !verifyAndGuard(path, stop.get_token()) && calls == 1,
+          "Stale or cancelled source must not reach the guarded callback.");
+    { std::fstream released(path, std::ios::binary | std::ios::in | std::ios::out);
+      check(released.is_open(), "The guarded read leaked its source lock."); }
 #else
     (void)sourceSha;
 #endif
