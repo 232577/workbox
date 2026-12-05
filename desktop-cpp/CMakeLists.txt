@@ -60,6 +60,17 @@ if(BUILD_TESTING)
     target_link_libraries(delivery_queue_test PRIVATE Threads::Threads)
     add_test(NAME cpp_delivery_queue_contract COMMAND delivery_queue_test)
     set_tests_properties(cpp_delivery_queue_contract PROPERTIES TIMEOUT 15)
+    add_executable(delivery_attempt_journal_test experiments/delivery_attempt_journal_test.cpp)
+    target_compile_features(delivery_attempt_journal_test PRIVATE cxx_std_20)
+    if(WIN32)
+        target_link_libraries(delivery_attempt_journal_test PRIVATE winsqlite3)
+    else()
+        target_link_libraries(delivery_attempt_journal_test PRIVATE SQLite::SQLite3)
+    endif()
+    add_test(NAME cpp_durable_attempt_journal
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_delivery_attempt_journal.py"
+                "$<TARGET_FILE:delivery_attempt_journal_test>")
+    set_tests_properties(cpp_durable_attempt_journal PROPERTIES TIMEOUT 20)
     add_executable(project_store_test tests/project_store_test.cpp)
     target_link_libraries(project_store_test PRIVATE workbox_project_store)
     add_test(NAME cpp_project_store_contract
