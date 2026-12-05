@@ -69,6 +69,23 @@ def worker(root: Path, token: str, project: int) -> dict:
     return {"project":project,"event":events[0][0]}
 
 
+def readback(root: Path, token: str, project: int) -> dict:
+    assert root.name.startswith("wb-native-delivery-oracle-")
+    assert type(project) is int and project in (1,2,3)
+    assert re.fullmatch(r"[0-9a-f]{32}",token) and (root / marker_name).read_text() == token
+    db = root / "fixture.sqlite3"
+    assert db.is_file() and db.resolve(strict=True) == db
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+        rows = conn.execute("""
+            SELECT e.id, p.status, s.status FROM delivery_events AS e
+            JOIN projects AS p ON p.id=e.project_id AND p.delivered_zip_id=e.zip_id
+            LEFT JOIN original_site_deliveries AS s ON s.event_id=e.id
+            WHERE e.project_id=? AND e.kind='manual-zip'
+        """, (project,)).fetchall()
+    assert len(rows) == 1 and rows[0][1] == "已交付"
+    return {"project":project,"event":rows[0][0],"site_pending":rows[0][2]=="pending"}
+
+
 def exercise(executable: Path) -> None:
     with TemporaryDirectory(prefix="wb-native-delivery-oracle-") as directory:
         root=Path(directory).resolve(strict=True)
@@ -96,5 +113,7 @@ if __name__ == "__main__":
         exercise(Path(sys.argv[2]).resolve(strict=True))
     elif len(sys.argv)==5 and sys.argv[1]=="--worker":
         print(json.dumps(worker(Path(sys.argv[2]).resolve(strict=True),sys.argv[3],int(sys.argv[4]))))
+    elif len(sys.argv)==5 and sys.argv[1]=="--readback":
+        print(json.dumps(readback(Path(sys.argv[2]).resolve(strict=True),sys.argv[3],int(sys.argv[4]))))
     else:
         raise SystemExit("This is an anonymous test harness only.")

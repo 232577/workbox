@@ -65,5 +65,19 @@ int main(int argc, char** argv)
             results[1].project != 2 || results[1].outcome != O::failed || results[1].event ||
             results[2].project != 3 || results[2].outcome != O::awaitingVerification ||
             results[2].event || queue.enqueue(3) != E::awaitingVerification) return 4;
+    QProcess readback;
+    readback.setProgram(values[1]);
+    readback.setArguments({values[2], QStringLiteral("--readback"), values[3], values[4], QStringLiteral("3")});
+    readback.setWorkingDirectory(values[3]);
+    readback.start();
+    if (!readback.waitForFinished(6000) || readback.exitStatus() != QProcess::NormalExit ||
+            readback.exitCode() != 0) {
+        std::cerr << readback.readAllStandardError().constData();
+        return 5;
+    }
+    const auto verified = QJsonDocument::fromJson(readback.readAllStandardOutput()).object();
+    const auto event = verified.value(QStringLiteral("event")).toInteger();
+    if (verified.value(QStringLiteral("project")).toInteger() != 3 || event <= 0 ||
+            results[0].event == event || !verified.value(QStringLiteral("site_pending")).toBool()) return 6;
     return 0;
 }
