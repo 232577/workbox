@@ -19,7 +19,7 @@ OBSERVE = r'''(() => {
 })();'''
 
 
-OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestKey, writeToken, personal}) => {
+OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestKey, writeToken, personal, locators}) => {
     if (location.origin !== origin || self !== top || !globalThis.workboxSiteObservation)
         return {error: 'origin'};
     const observe = globalThis.workboxSiteObservation;
@@ -46,6 +46,14 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
     };
     const visible = e => e && e.getClientRects().length > 0 &&
         !['hidden', 'collapse'].includes(getComputedStyle(e).visibility);
+    const locationOf = (name, requiredType = null) => {
+        const id = locators?.[name];
+        if (typeof id !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(id)) return null;
+        const matches = document.querySelectorAll('#' + CSS.escape(id));
+        if (matches.length !== 1) return null;
+        const element = matches[0];
+        return !requiredType || element.matches(requiredType) ? element : null;
+    };
     const identity = async () => {
         const me = (await get('/api/me'))?.user;
         if (!sameDocumentAccount()) throw new Error('account');
@@ -108,19 +116,28 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         const editing = visible(focus) && (focus.isContentEditable ||
             focus.matches('textarea,select,input:not([type="checkbox"]):not([type="radio"])'));
         return !sameDocumentAccount() || observe().interaction !== initial.interaction || editing ||
+            locationOf('materialList')?.getAttribute('aria-busy') === 'true' ||
+            locationOf('refreshStatus')?.dataset.state === 'loading' ||
             Boolean(document.querySelector('dialog[open],input.row-check:checked,input.mat-check:checked,' +
                 'input.code-check:checked,input[data-select-batch]:checked,#matList[aria-busy="true"],' +
                 '#refreshStatus[data-state="loading"]')) ||
             [...document.querySelectorAll('[role="dialog"],[role="alertdialog"],#matFilter[open],#matType[open]')]
                 .some(visible);
     };
-    const materialList = () => document.getElementById('matList');
-    const completedToggle = () => document.getElementById('matCompletedToggle');
+    const materialList = () => locationOf('materialList');
+    const completedToggle = () => {
+        const toggle = locationOf('completedToggle', 'button[aria-expanded]');
+        if (locators.completedToggle !== 'matCompletedToggle' && !/^已完成项目(?:\s|（|\(|$)/.test(
+            toggle?.textContent.trim() || '')) return null;
+        return toggle;
+    };
+    const personalOnly = () => locationOf('personalOnly', 'input[type="checkbox"]');
     const filtered = (allowExpandedCompleted = false) => ['matSearch','matRemark','matCodeOwner','matMaterialOwner',
         'matCreatedDate','matOperationDate'].some(id => document.getElementById(id)?.value?.trim()) ||
         Boolean(document.querySelector('#matFilter input:checked,#matType input:checked,' +
             '#matMine:not(:checked),#matBatchFocus:not(.hidden):not([hidden]),' +
             '#matReminders [data-stage-reminder="overdue"][aria-pressed="true"]')) ||
+        (locators.personalOnly !== 'matMine' && !personalOnly()?.checked) ||
         (!allowExpandedCompleted && completedToggle()?.getAttribute('aria-expanded') === 'true');
     const openMaterials = () => {
         if (visible(materialList())) return true;
@@ -144,7 +161,7 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
                 return true;
             }
             if (filtered()) return false;
-            const pager = document.getElementById('matPager');
+            const pager = locationOf('materialPager');
             const states = [...(pager?.innerText || '').matchAll(/第\s*(\d+)\s*\/\s*(\d+)\s*页/g)];
             if (states.length !== 1) return false;
             const page = Number(states[0][1]);
@@ -163,7 +180,7 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         return false;
     };
     const restoreMine = () => {
-        const mine = document.getElementById('matMine');
+        const mine = personalOnly();
         if (mine && !mine.checked) {
             mine.checked = true;
             mine.dispatchEvent(new Event('change', {bubbles: true}));
@@ -171,11 +188,13 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
     };
     const refreshPersonalWorklist = async before => {
         if (before.status !== '已完成' || filtered() || !visible(materialList())) return false;
-        const refresh = document.getElementById('refreshApp');
-        const progress = document.getElementById('refreshStatus');
-        const mine = document.getElementById('matMine');
+        const refresh = locationOf('refreshButton', 'button');
+        const progress = locationOf('refreshStatus');
+        const mine = personalOnly();
         if (!visible(refresh) || refresh.matches(':disabled,[aria-disabled="true"]') ||
             !progress || !mine?.checked || pageBusy()) return false;
+        if (locators.refreshButton !== 'refreshApp' &&
+            !['刷新', '刷新系统数据'].includes(refresh.textContent.trim())) return false;
         refresh.click();
         // The site's native refresh resets its filters synchronously. Restore "only mine"
         // before waiting for the result, even if the read fails or the operator moves on.

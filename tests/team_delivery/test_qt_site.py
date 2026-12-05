@@ -140,7 +140,7 @@ def install_completion_view(page):
 
 
 @pytest.fixture
-def site():
+def site(request, tmp_path):
     app = QApplication.instance() or QApplication([])
     user = {'account': 'fixture', 'name': 'Alias', 'role': '材料', 'mustChange': False}
     rows = [{'id': key, 'name': '同名匿名件', 'matOwner': owner, 'matOwnerName': 'Alias', 'matStatus': '待制作'}
@@ -205,7 +205,11 @@ def site():
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    session = QtSiteSession(f'http://127.0.0.1:{server.server_port}')
+    configuration = None
+    if hasattr(request, 'param'):
+        configuration = tmp_path / 'operation-profile.json'
+        configuration.write_text(json.dumps(request.param), encoding='utf-8')
+    session = QtSiteSession(f'http://127.0.0.1:{server.server_port}', operation_configuration=configuration)
     gateway = QtSiteGateway(session)
     try:
         with ThreadPoolExecutor(max_workers=1) as worker:
@@ -228,6 +232,35 @@ def open_site(fixture):
 
 def writes(history):
     return [(path, body) for method, path, body in history if method == 'POST']
+
+
+@pytest.mark.parametrize('site', [{
+    'version': 1,
+    'allowed_actions': ['refresh-personal-worklist'],
+    'locators': {
+        'materialList': 'work-items-v2', 'personalOnly': 'only-this-person-v2',
+        'completedToggle': 'show-done-v2', 'refreshButton': 'reload-work-v2', 'refreshStatus': 'reload-result-v2',
+    },
+}], indirect=True)
+def test_configured_layout_refreshes_and_does_not_enable_other_actions(site):
+    session, gateway, worker = open_site(site)
+    rows, history = site[4:6]
+    rows[1]['matStatus'] = '已完成'
+    install_completion_view(session.page)
+    page_script(session.page, r'''(() => {
+        const ids = {
+            matList:'work-items-v2',matMine:'only-this-person-v2',matCompletedToggle:'show-done-v2',
+            refreshApp:'reload-work-v2',refreshStatus:'reload-result-v2',
+        };
+        for(const [old,next] of Object.entries(ids)) document.getElementById(old).id=next;
+    })()''')
+    snapshot = execute(worker, gateway.snapshot)
+    done = next(t for t in snapshot.tasks if t.id == '202')
+    assert execute(worker, gateway.refresh_personal_worklist, snapshot.account, done)
+    assert page_script(session.page, 'window.fixtureCompletionView.refreshes') == 1
+    with pytest.raises(GatewayError, match='配置关闭'):
+        execute(worker, session.request, 'start-material')
+    assert writes(history) == []
 
 
 def test_original_batch_metadata_follows_urgency_from_the_same_site_batch(site):
