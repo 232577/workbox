@@ -119,7 +119,7 @@ def run(executable, persist=None):
 def run_folder(executable, persist_blob=None, persist_folder=None):
     intended = {sha256(item).hexdigest():item for item in (b'anonymous file 1', b'anonymous file 2')}
     accepted = {}
-    events = []
+    events = {}
     attempts = []
     operations = []
     workspace = '00000000-0000-0000-0000-000000000090'
@@ -128,13 +128,14 @@ def run_folder(executable, persist_blob=None, persist_folder=None):
         def log_message(self, *_):
             pass
 
-        def respond(self, status, payload):
+        def respond(self, status, payload, *, lose_receipt=False):
             data = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header('Content-Type','application/json')
             self.send_header('Content-Length',str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(data[:5] if lose_receipt else data)
+            self.close_connection = True
 
         def body(self):
             return self.rfile.read(int(self.headers['Content-Length']))
@@ -175,24 +176,38 @@ def run_folder(executable, persist_blob=None, persist_folder=None):
             if intended != accepted:
                 self.respond(409, {'error':'missing-files'})
                 return
-            events.append(item['request'])
+            assert item == attempts[0]
+            lose_receipt = not events
             event = 99 if persist_folder is None else persist_folder(item)
+            assert events.setdefault(item['request'], event) == event
             self.respond(200, dict(request=item['request'],project=item['project'],event=event,
-                                   revision=5,state='applied'))
+                                   revision=5,state='applied'), lose_receipt=lose_receipt)
 
-    with ThreadingHTTPServer(('127.0.0.1',0), Handler) as server:
-        worker = Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        try:
-            subprocess.run([str(executable),f'http://127.0.0.1:{server.server_port}','--folder'],
-                           timeout=25,check=True)
-        finally:
-            server.shutdown()
-            worker.join(3)
-    assert intended == accepted and len(events) == 1 and len(attempts) == 2 and attempts[0] == attempts[1]
+    with TemporaryDirectory(prefix='cpp-replay-folder-journal-') as directory:
+        journal = Path(directory) / 'anonymous-folder-attempts.db'
+        with ThreadingHTTPServer(('127.0.0.1',0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for phase in ('first', 'second'):
+                    subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}',
+                                    '--folder-journal', str(journal), phase], timeout=25, check=True)
+                    db = sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)
+                    try:
+                        request, = events
+                        assert db.execute('SELECT request, event FROM attempt').fetchall() == [
+                            (request, None if phase == 'first' else events[request])]
+                    finally:
+                        db.close()
+            finally:
+                server.shutdown()
+                worker.join(3)
+    assert intended == accepted and len(events) == 1 and len(attempts) == 3 and all(
+        attempt == attempts[0] for attempt in attempts)
     assert operations == ['confirm', 'admission', 'admission', 'admission', 'upload',
+                          'admission', 'upload', 'upload', 'confirm',
                           'admission', 'upload', 'upload', 'confirm']
-    print('Native client held ordinary files until admission, and only confirmed after both verified uploads.')
+    print('Native ordinary files stayed local until admission; a reopened journal recovered the same receipt.')
 
 
 def run_capabilities(executable):

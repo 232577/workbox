@@ -17,7 +17,7 @@ int main(int argc, char** argv)
     if (args.size() != 2 && args.size() != 3 && args.size() != 5) return 2;
     const auto destination = QUrl(args[1]);
     const QByteArray token("anonymous-fixture-token-2026");
-    const bool folder = args.size() == 3;
+    const bool folder = args.size() == 5 && args[2] == "--folder-journal";
     const DeliveryIntent intent{QUuid(folder ? "00000000-0000-0000-0000-000000000011"
                                            : "00000000-0000-0000-0000-000000000001"),
         QUuid(folder ? "00000000-0000-0000-0000-000000000012" : "00000000-0000-0000-0000-000000000002"),
@@ -47,7 +47,20 @@ int main(int argc, char** argv)
             }
             return 0;
         }
-        if (args[2] != "--folder") return 2;
+        return 2;
+    }
+    if (folder) {
+        if (args[4] != "first" && args[4] != "second") return 2;
+        const auto path = std::filesystem::u8path(args[3].toUtf8().constData());
+        if (path.filename() != "anonymous-folder-attempts.db") return 2;
+        const bool first = args[4] == "first";
+        workbox::experiment::Journal journal(path);
+        const workbox::experiment::Attempt key{
+            "00000000-0000-0000-0000-000000000011", "00000000-0000-0000-0000-000000000090",
+            "00000000-0000-0000-0000-000000000012",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2};
+        if (first) journal.remember(key);
+        if (journal.event(key) != 0) return 23;
         const auto confirm = [&](RemoteDisposition expected) {
             QEventLoop loop;
             QTimer::singleShot(6800, &loop, &QEventLoop::quit);
@@ -59,7 +72,7 @@ int main(int argc, char** argv)
             loop.exec();
             return received && received->disposition == expected;
         };
-        if (!confirm(RemoteDisposition::review)) return 14;
+        if (first && !confirm(RemoteDisposition::review)) return 14;
         const auto workspace = QUuid("00000000-0000-0000-0000-000000000090");
         std::vector<VerifiedMaterialBlob> files;
         for (const auto& body : {QByteArray("anonymous file 1"), QByteArray("anonymous file 2")})
@@ -69,8 +82,11 @@ int main(int argc, char** argv)
         if (submitAdmittedFolderDelivery(manager, destination, token, workspace, intent, invalid, noop, true) ||
             submitAdmittedFolderDelivery(manager, destination, token, workspace, intent, {}, noop, true))
             return 15;
-        for (const auto expected : {RemoteDisposition::review, RemoteDisposition::unverified,
-                                    RemoteDisposition::unverified, RemoteDisposition::applied}) {
+        const auto expectedStates = first ?
+            std::vector{RemoteDisposition::review, RemoteDisposition::unverified,
+                        RemoteDisposition::unverified, RemoteDisposition::unverified} :
+            std::vector{RemoteDisposition::applied};
+        for (const auto expected : expectedStates) {
             QEventLoop loop;
             QTimer::singleShot(21000, &loop, &QEventLoop::quit);
             std::optional<DeliveryResult> received;
@@ -81,7 +97,10 @@ int main(int argc, char** argv)
             }, true)) return 16;
             loop.exec();
             if (!received || received->disposition != expected) return 17;
-            if (expected == RemoteDisposition::applied && (received->revision != 5 || !received->event)) return 18;
+            if (expected == RemoteDisposition::applied) {
+                if (received->revision != 5 || !received->event ||
+                    !journal.confirm(key, key, *received->event) || journal.event(key) != *received->event) return 18;
+            } else if (journal.event(key) != 0) return 24;
         }
         return 0;
     }

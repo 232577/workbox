@@ -84,13 +84,19 @@ def trial(binary: Path, native_test: Path):
                 assert matches == "2"
                 sql("""INSERT INTO request_receipt(request_id,project_id,expected_revision,digest)
                        VALUES ('00000000-0000-0000-0000-000000000011',
-                               '00000000-0000-0000-0000-000000000012',4,repeat('b',64))""")
-                return int(sql("SELECT event_id FROM request_receipt WHERE request_id='00000000-0000-0000-0000-000000000011'"))
+                               '00000000-0000-0000-0000-000000000012',4,repeat('b',64))
+                       ON CONFLICT(request_id) DO NOTHING""")
+                found = sql("""SELECT event_id FROM request_receipt
+                    WHERE request_id='00000000-0000-0000-0000-000000000011'
+                      AND project_id='00000000-0000-0000-0000-000000000012'
+                      AND expected_revision=4 AND digest=repeat('b',64)""")
+                assert found.isdecimal()
+                return int(found)
 
             run_folder(native_test.resolve(strict=True), persist_blob, persist_folder)
             assert sql("SELECT count(*) FROM request_receipt") == "2"
             assert sql("SELECT count(*) FROM material_blob WHERE digest=encode(sha256(contents),'hex')") == "2"
-            print('Real PostgreSQL native ordinary delivery confirmed only after both byte digests verified.')
+            print('Real PostgreSQL native ordinary delivery survived a lost receipt with both exact files and one event.')
         finally:
             if (data/'postmaster.pid').exists():
                 with (root/'pg-stop.log').open('wb') as output:
