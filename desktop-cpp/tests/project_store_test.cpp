@@ -1,0 +1,371 @@
+#include "project_store.hpp"
+#include "zip_source_integrity.hpp"
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+
+namespace {
+
+using workbox::prototype::ProjectListing;
+using workbox::prototype::ProjectStore;
+using workbox::prototype::Status;
+using Id = std::int64_t;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+std::vector<Id> projectIds(const ProjectListing& listing) {
+    std::vector<Id> ids;
+    for (const auto& project : listing.projects) {
+        ids.push_back(project.id);
+    }
+    return ids;
+}
+
+void expectRejected(ProjectStore& store, std::span<const Id> ids, Status status) {
+    try {
+        store.setProjectStatus(ids, status);
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("The store accepted a disallowed change.");
+}
+
+void expectUnreadable(const std::filesystem::path& source) {
+    try {
+        const ProjectStore denied(source);
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("The store opened a missing or incompatible source.");
+}
+
+int run(const std::filesystem::path& source, const std::filesystem::path& incompatible,
+        const std::filesystem::path& legacy, const std::filesystem::path& broken,
+        const std::filesystem::path& unversioned, const std::filesystem::path& future) {
+    ProjectStore store(source);
+    const auto projects = store.listProjects();
+    check(projectIds(projects) == std::vector<Id>{2, 3, 1, 8, 4},
+          "The list must filter archive/delete/merge and keep priority ordering.");
+    const auto haveFullBatch = [](const ProjectListing& listing) {
+        return !listing.projects.empty() &&
+            std::all_of(listing.projects.begin(), listing.projects.end(), [](const auto& project) {
+                return project.intakeBatchTotal == 6;
+            });
+    };
+    check(haveFullBatch(projects) && haveFullBatch(store.listProjects("Alpha", Status::pending)) &&
+              haveFullBatch(store.listProjects({}, Status::active)) &&
+              haveFullBatch(store.listProjects({}, std::nullopt, true)),
+          "Intake totals include archived and canonical members, without search narrowing or duplicates.");
+    const auto& directBinding = projects.projects[1].originalSiteBinding;
+    check(directBinding && directBinding->taskId == "202" && directBinding->accountUsername == "fixture-material",
+          "The directly linked project must display the saved task and account.");
+    const auto& mergedBinding = projects.projects[2].originalSiteBinding;
+    check(mergedBinding && mergedBinding->taskId == "207" && mergedBinding->accountUsername == "fixture-merged",
+          "The canonical project must inherit its one unambiguous source binding.");
+    check(!projects.projects[0].originalSiteBinding && !projects.projects[4].originalSiteBinding,
+          "An unbound project or a project with a conflicting legacy link must show no binding.");
+    const auto legacyProjects = ProjectStore(legacy).listProjects();
+    check(projectIds(legacyProjects) == projectIds(projects) &&
+              std::none_of(legacyProjects.projects.begin(), legacyProjects.projects.end(),
+                           [](const auto& row) { return row.originalSiteBinding.has_value(); }),
+          "An older database without the binding view must retain rows without implying any binding.");
+    check(projectIds(store.listProjects("  aLpHa  ")) == std::vector<Id>{1},
+          "Project-name search must trim and ignore ASCII case.");
+    check(projectIds(store.listProjects("%")) == std::vector<Id>{2},
+          "SQL wildcard characters must be literal.");
+    check(projectIds(store.listProjects(" ' OR 1=1 -- ")).empty(),
+          "Search text must be bound as data.");
+    check(projectIds(store.listProjects("review note")) == std::vector<Id>{1},
+          "Search must include notes.");
+    check(projectIds(store.listProjects("测试批次")).size() == 5,
+          "Search must include original batch names and accept Chinese.");
+    check(projectIds(store.listProjects("shared.zip")) == std::vector<Id>{4},
+          "Two matching ZIPs must not duplicate the project.");
+    const auto active = store.listProjects({}, Status::active);
+    check(projectIds(active) == std::vector<Id>{2}, "Status filter chose the wrong row.");
+    check(active.statusCounts == std::array<int, 4>{2, 1, 1, 1},
+          "Status counts must include all matching rows before the status filter.");
+
+    for (const Id invalid : {4, 5, 6, 7, 8, 404}) {
+        expectRejected(store, std::array<Id, 2>{1, invalid}, Status::ready);
+        check(projectIds(store.listProjects({}, Status::pending)) == std::vector<Id>{1, 8},
+              "An invalid member must roll back the entire batch.");
+    }
+    expectRejected(store, {}, Status::ready);
+    expectRejected(store, std::vector<Id>(501, 1), Status::active);
+    expectRejected(store, std::array<Id, 2>{1, 1}, Status::ready);
+    expectRejected(store, std::array<Id, 1>{0}, Status::ready);
+    expectRejected(store, std::array<Id, 1>{1}, Status::delivered);
+
+    store.setProjectStatus(std::array<Id, 2>{1, 3}, Status::active);
+    check(projectIds(store.listProjects({}, Status::active)) == std::vector<Id>{2, 3, 1},
+          "All selected eligible rows must change in the same batch.");
+    store.setProjectStatus(std::array<Id, 2>{1, 4}, Status::ready, std::array<Id, 1>{4});
+    check(projectIds(store.listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A specifically confirmed delivered project may return to ready.");
+
+    const auto checkpointDirectory = source.parent_path() / "native-trial-checkpoint";
+    const auto saved = store.saveTrialCopy(checkpointDirectory);
+    check(saved.filename() == "workbox-trial.db" && std::filesystem::is_regular_file(saved),
+          "The checkpoint must have a completed name.");
+    const ProjectStore savedSession(saved);
+    check(projectIds(savedSession.listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "The committed changes must survive reopening a trial copy.");
+    expectRejected(store, std::array<Id, 2>{1, 8}, Status::active);
+    const auto rollback = store.saveTrialCopy(source.parent_path() / "native-trial-rollback");
+    check(projectIds(ProjectStore(rollback).listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A rejected batch must not be persisted in a trial copy.");
+    bool refusedExisting = false;
+    try {
+        store.saveTrialCopy(checkpointDirectory);
+    } catch (const std::invalid_argument&) {
+        refusedExisting = true;
+    }
+    check(refusedExisting, "A trial checkpoint must never replace an existing directory.");
+    check(projectIds(ProjectStore(saved).listProjects({}, Status::ready)) == std::vector<Id>{1, 4},
+          "A refusal must preserve the earlier completed checkpoint.");
+
+    // quick_check alone accepts this structure; publishing would lose a project link.
+    const auto brokenOutput = source.parent_path() / "native-trial-broken-link";
+    bool refusedBrokenLink = false;
+    try {
+        ProjectStore(broken).saveTrialCopy(brokenOutput);
+    } catch (const std::runtime_error&) {
+        refusedBrokenLink = true;
+    }
+    check(refusedBrokenLink && !std::filesystem::exists(brokenOutput / "workbox-trial.db"),
+          "A checkpoint with a broken association must not be published.");
+
+    ProjectStore readOnly(unversioned);
+    check(!readOnly.canEdit() && projectIds(readOnly.listProjects()) == projectIds(projects),
+          "A supported unversioned schema must allow inspection but not edits.");
+    expectRejected(readOnly, std::array<Id, 1>{1}, Status::ready);
+    const auto readOnlyOutput = source.parent_path() / "native-trial-read-only";
+    bool refusedUnversioned = false;
+    try {
+        readOnly.saveTrialCopy(readOnlyOutput);
+    } catch (const std::invalid_argument&) {
+        refusedUnversioned = true;
+    }
+    check(refusedUnversioned && !std::filesystem::exists(readOnlyOutput),
+          "Unversioned data must not gain a writable checkpoint or create its folder.");
+    expectUnreadable(future);
+    check(store.canEdit(), "The current-format prototype remains editable.");
+
+    ProjectStore archiveTrial(source);
+    archiveTrial.setProjectArchived(std::array<Id, 3>{2, 4, 5}, true);
+    check(projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8},
+          "Archive hides both an active and a delivered project.");
+    for (auto invalid : std::array<Id, 4>{6, 7, 8, 99}) {
+        bool refused = false;
+        try {
+            archiveTrial.setProjectArchived(std::array<Id, 2>{2, invalid}, false);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        check(refused && projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8},
+              "Archive restore must roll back when any member is ineligible.");
+    }
+    archiveTrial.setProjectArchived(std::array<Id, 1>{4}, false);
+    check(projectIds(archiveTrial.listProjects()) == std::vector<Id>{3, 1, 8, 4},
+          "Restore returns the delivered row without changing its delivery status.");
+    archiveTrial.saveTrialCopy(source.parent_path() / "native-trial-archive");
+
+    const ProjectStore reopened(source);
+    check(projectIds(reopened.listProjects({}, Status::delivered)) == std::vector<Id>{4},
+          "Changes must never be written back to the source.");
+    expectUnreadable(incompatible);
+    const auto missing = source.parent_path() / "missing.db";
+    expectUnreadable(missing);
+    check(!std::filesystem::exists(missing), "Opening a missing source created a file.");
+    return 0;
+}
+
+void checkOriginalBatch(const std::filesystem::path& source,
+                        const std::filesystem::path& deleted,
+                        const std::filesystem::path& restored)
+{
+    const auto expect = [](const ProjectListing& list, Id id, const std::string& batchId,
+                           Id total, Id delivered, Id pending) {
+        const auto selected = std::find_if(list.projects.begin(), list.projects.end(), [id](const auto& row) {
+            return row.id == id;
+        });
+        check(selected != list.projects.end() && selected->originalSiteBatch.has_value(),
+              "Missing verified original-site batch membership.");
+        const auto& batch = *selected->originalSiteBatch;
+        check(batch.id == batchId && batch.label == "同名批次" && batch.total == total &&
+                  batch.delivered == delivered && batch.pendingDelivery == pending,
+              "Original-site totals must follow verified identity across filters.");
+    };
+    const ProjectStore store(source);
+    const auto all = store.listProjects();
+    expect(all, 1, "orig-61", 3, 1, 1);
+    expect(all, 3, "orig-61", 3, 1, 1);
+    expect(all, 8, "orig-64", 1, 0, 0);
+    const auto nameOnly = std::find_if(all.projects.begin(), all.projects.end(), [](const auto& row) {
+        return row.id == 2;
+    });
+    check(nameOnly != all.projects.end() && !nameOnly->originalSiteBatch,
+          "An original-site display name cannot create membership without its verified ID.");
+    expect(store.listProjects("Alpha", Status::pending), 1, "orig-61", 3, 1, 1);
+    expect(store.listProjects({}, std::nullopt, true), 5, "orig-61", 3, 1, 1);
+    expect(ProjectStore(deleted).listProjects(), 1, "orig-61", 2, 1, 0);
+    expect(ProjectStore(restored).listProjects(), 1, "orig-61", 3, 1, 1);
+}
+
+void checkZipPreflight(const std::filesystem::path& source, const std::filesystem::path& allowed,
+                       const std::string& sourceSha)
+{
+    using State = workbox::prototype::ZipDeliverySourceState;
+    const ProjectStore store(source);
+    const auto yes = store.previewZipDelivery(1, allowed);
+    check(yes.state == State::singleZip && yes.zipId == 11,
+          "A single available ZIP should not count missing or unreviewed alternatives.");
+    const auto expect = [&](Id id, State state) {
+        const auto result = store.previewZipDelivery(id, allowed);
+        check(result.state == state && !result.zipId, "ZIP delivery preflight returned an unsafe choice.");
+    };
+    expect(2, State::ambiguous);
+    expect(3, State::unsafe);
+    expect(4, State::notReady);
+    expect(5, State::notReady);
+    expect(8, State::notReady);
+    expect(10, State::workspaceNeedsReview);
+    expect(13, State::noFiles);
+    expect(14, State::unsafe);
+    expect(999, State::notReady);
+#ifdef _WIN32
+    check(store.verifyZipDeliverySource(1, 11, allowed), "Original ZIP must match its recorded bytes.");
+    const auto read = [](const std::filesystem::path& file) {
+        std::ifstream stream(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto write = [](const std::filesystem::path& file, const std::string& raw) {
+        std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+        stream.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        return stream.good();
+    };
+    const auto path = allowed / "valid.zip";
+    const auto original = read(path);
+    const auto replacement = read(allowed / "same-size-replacement.zip");
+    check(!original.empty() && original.size() == replacement.size() && original != replacement,
+          "The replacement must be a different ZIP with an identical byte count.");
+    check(write(path, replacement), "Could not substitute the anonymous ZIP.");
+    const auto selectedBySize = store.previewZipDelivery(1, allowed);
+    const auto wronglyVerified = store.verifyZipDeliverySource(1, 11, allowed);
+    check(write(path, original), "Could not reset the anonymous fixture.");
+    check(selectedBySize.state == State::singleZip && !wronglyVerified &&
+          store.verifyZipDeliverySource(1, 11, allowed), "Queued same-size content replacement was not detected.");
+    std::stop_source stop;
+    stop.request_stop();
+    check(!store.verifyZipDeliverySource(1, 11, allowed, stop.get_token()), "A cancelled verification must not succeed.");
+    const auto archive = allowed.parent_path() / "archive-trial-output";
+    check(std::filesystem::create_directory(archive), "Expected a fresh anonymous archive directory");
+    check(write(archive / "existing.zip", "keep older copy"), "Could not prepare collision fixture.");
+    const auto copy = [&](const std::filesystem::path& from, const std::filesystem::path& name, std::stop_token token = {}) {
+        return workbox::prototype::copyRecordedZipForTrial(
+            from, static_cast<std::int64_t>(original.size()), sourceSha, archive, name, token);
+    };
+    check(!copy(path, "existing.zip") && read(archive / "existing.zip") == "keep older copy",
+          "An existing destination must never be overwritten.");
+    check(!copy(allowed / "same-size-replacement.zip", "rejected.zip") &&
+          !copy(path, "cancelled.zip", stop.get_token()) &&
+          !copy(path, "../escape.zip"), "Unsafe and stale copies must not publish.");
+    check(copy(path, "valid.zip") && read(archive / "valid.zip") == original,
+          "A validated archive copy must exactly match its locked source.");
+    const auto count = std::distance(std::filesystem::directory_iterator(archive), std::filesystem::directory_iterator());
+    check(count == 2, "A refused copy left a partial or temporary file in the archive.");
+    int calls = 0;
+    const auto verifyAndGuard = [&](const std::filesystem::path& file, std::stop_token token = {}) {
+        return workbox::prototype::withVerifiedZipSourceForTrial(
+            file, static_cast<std::int64_t>(original.size()), sourceSha, token, [&] {
+                ++calls;
+                std::fstream concurrent(file, std::ios::binary | std::ios::in | std::ios::out);
+                return !concurrent.is_open();
+            });
+    };
+    check(verifyAndGuard(path) && calls == 1, "Verified commit callback must hold the source against writes.");
+    check(!verifyAndGuard(allowed / "same-size-replacement.zip") &&
+          !verifyAndGuard(path, stop.get_token()) && calls == 1,
+          "Stale or cancelled source must not reach the guarded callback.");
+    { std::fstream released(path, std::ios::binary | std::ios::in | std::ios::out);
+      check(released.is_open(), "The guarded read leaked its source lock."); }
+#else
+    (void)sourceSha;
+#endif
+}
+
+void checkIntakeReceipts(const std::filesystem::path& source)
+{
+    const ProjectStore store(source);
+    const auto list = store.listProjects();
+    const auto project = [](const ProjectListing& listing, Id id) -> const auto& {
+        const auto row = std::find_if(listing.projects.begin(), listing.projects.end(),
+                                      [id](const auto& value) { return value.id == id; });
+        check(row != listing.projects.end(), "Missing project in the receipt fixture.");
+        return *row;
+    };
+    const auto& canonical = project(list, 1);
+    check(canonical.receiptBatches.size() == 2 && canonical.receiptBatches[0].id == 1 &&
+              canonical.receiptBatches[0].total == 1 && canonical.receiptBatches[1].id == 2 &&
+              canonical.receiptBatches[1].total == 2 && canonical.receiptBatches[1].pendingDelivery == 1,
+          "Each committed receipt must count the canonical project once without collapsing other receipts.");
+    const auto filtered = store.listProjects("Alpha", Status::pending);
+    check(project(filtered, 1).receiptBatches[1].total == 2,
+          "Project filters must not narrow the receipt batch total.");
+    const auto& safeFallback = project(list, 2);
+    check(safeFallback.receiptBatches.empty() && safeFallback.intakeBatchTotal == 6 &&
+              list.receiptWarnings == 3 && filtered.receiptWarnings == 3,
+          "Malformed or dismissed receipts must not invent membership or change the local fallback.");
+    const auto& partial = project(list, 3);
+    check(partial.receiptBatches.size() == 2 && partial.receiptBatches[1].id == 6 &&
+              partial.receiptBatches[1].total == 1,
+          "A missing ID must not hide the other verified members of a valid receipt.");
+}
+
+}  // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* argv[]) {
+#else
+int main(int argc, char* argv[]) {
+#endif
+    try {
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--zip-preflight-contract") {
+            checkZipPreflight(argv[2], argv[3], std::filesystem::path(argv[4]).string());
+            return 0;
+        }
+        if (argc == 3 && std::filesystem::path(argv[1]) == "--receipt-batch-contract") {
+            checkIntakeReceipts(argv[2]);
+            return 0;
+        }
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--original-site-batch-contract") {
+            checkOriginalBatch(argv[2], argv[3], argv[4]);
+            return 0;
+        }
+        if (argc == 3 && std::filesystem::path(argv[1]) == "--historical-checkpoint") {
+            const std::filesystem::path source(argv[2]);
+            ProjectStore historical(source);
+            check(projectIds(historical.listProjects()) == std::vector<Id>{2, 1},
+                  "The previous release sample must show both projects.");
+            historical.setProjectStatus(std::array<Id, 1>{2}, Status::active);
+            historical.saveTrialCopy(source.parent_path() / "historical-output");
+            return 0;
+        }
+        if (argc != 7) {
+            throw std::runtime_error("Pass the current, invalid, legacy-view, broken-link, unversioned, and future fixtures.");
+        }
+        return run(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

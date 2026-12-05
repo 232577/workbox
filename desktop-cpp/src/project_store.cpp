@@ -1,0 +1,707 @@
+#include "project_store.hpp"
+#include "zip_source_integrity.hpp"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winsqlite/winsqlite3.h>
+#else
+#include <sqlite3.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <iterator>
+#include <stdexcept>
+#include <unordered_set>
+#include <utility>
+
+namespace workbox::prototype {
+namespace {
+
+constexpr std::array<std::string_view, 4> statusNames{"待开发", "开发中", "待交付", "已交付"};
+
+enum class FileCheck { missing, regular, unsafe };
+
+bool validLocalPath(const std::filesystem::path& path)
+{
+    if (!path.is_absolute() || path != path.lexically_normal()) return false;
+#ifdef _WIN32
+    const auto drive = path.root_name().native();
+    if (drive.size() != 2 || drive[1] != L':' ||
+            !((drive[0] >= L'A' && drive[0] <= L'Z') || (drive[0] >= L'a' && drive[0] <= L'z'))) return false;
+#endif
+    for (const auto& part : path.relative_path()) {
+        const auto units = part.native();
+        if (units.empty() || part == "." || part == ".." ||
+                units.find(static_cast<std::filesystem::path::value_type>(':')) != units.npos ||
+                units.find(static_cast<std::filesystem::path::value_type>(0)) != units.npos) return false;
+#ifdef _WIN32
+        if (units.back() == L'.' || units.back() == L' ') return false;
+#endif
+    }
+    return true;
+}
+
+FileCheck checkCandidate(const std::filesystem::path& root, const std::filesystem::path& file, std::int64_t bytes)
+{
+    if (!validLocalPath(root) || !validLocalPath(file) || bytes <= 0) return FileCheck::unsafe;
+    const auto [remainingRoot, remainingFile] = std::mismatch(root.begin(), root.end(), file.begin(), file.end());
+    if (remainingRoot != root.end() || remainingFile == file.end()) return FileCheck::unsafe;
+    auto suffix = file.extension().string();
+    std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    });
+    if (suffix != ".zip") return FileCheck::unsafe;
+    std::filesystem::path current = file.root_path();
+    const auto parts = file.relative_path();
+    for (auto i = parts.begin(); i != parts.end(); ++i) {
+        current /= *i;
+        const bool last = std::next(i) == parts.end();
+#ifdef _WIN32
+        const auto attrs = GetFileAttributesW(current.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            const auto error = GetLastError();
+            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? FileCheck::missing : FileCheck::unsafe;
+        }
+        if (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) return FileCheck::unsafe;
+        if (static_cast<bool>(attrs & FILE_ATTRIBUTE_DIRECTORY) != !last) return FileCheck::unsafe;
+#else
+        std::error_code statusError;
+        const auto state = std::filesystem::symlink_status(current, statusError);
+        if (state.type() == std::filesystem::file_type::not_found) return FileCheck::missing;
+        if (statusError || (last ? !std::filesystem::is_regular_file(state) : !std::filesystem::is_directory(state)))
+            return FileCheck::unsafe;
+#endif
+    }
+    std::error_code sizeError;
+    const auto size = std::filesystem::file_size(file, sizeError);
+    return !sizeError && size == static_cast<std::uintmax_t>(bytes) ? FileCheck::regular : FileCheck::unsafe;
+}
+
+// Keep local creation-batch totals separate from result filters and any original-site batch.
+// UNION deduplicates paths to the same canonical project and also terminates corrupt cycles.
+constexpr const char* listingSql = R"sql(
+    WITH RECURSIVE
+    search(term) AS (SELECT lower(?)),
+    intake_members(batch_id, project_id) AS (
+        SELECT batch_id, id FROM projects
+        UNION
+        SELECT im.batch_id, pm.target_id
+        FROM intake_members im JOIN project_merges pm ON pm.source_id=im.project_id
+    ),
+    intake_totals(batch_id, total) AS (
+        SELECT im.batch_id, COUNT(*)
+        FROM intake_members im JOIN projects valid ON valid.id=im.project_id
+        WHERE NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=valid.id)
+          AND NOT EXISTS (SELECT 1 FROM project_deletions gone
+                          WHERE gone.project_id=valid.id AND gone.deleted_at IS NOT NULL)
+        GROUP BY im.batch_id
+    )
+    SELECT p.id, p.name, p.status, p.urgent, d.due_date, b.name, pb.project_id IS NOT NULL,
+           COALESCE(bt.total, 0), b.id
+    FROM projects p JOIN batches b ON b.id=p.batch_id
+    LEFT JOIN intake_totals bt ON bt.batch_id=b.id
+    LEFT JOIN project_details d ON d.project_id=p.id
+    LEFT JOIN project_deletions x ON x.project_id=p.id
+    LEFT JOIN project_change_blocks pb ON pb.project_id=p.id
+    CROSS JOIN search
+    WHERE (d.archived_at IS NOT NULL) = ? AND x.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=p.id)
+        AND (search.term=''
+            OR instr(lower(p.name),search.term)>0
+            OR instr(lower(b.name),search.term)>0
+            OR instr(lower(COALESCE(d.notes,'')),search.term)>0
+            OR EXISTS (SELECT 1 FROM zips z JOIN zip_project_links l ON l.zip_id=z.id
+                       WHERE l.project_id=p.id AND instr(lower(z.filename),search.term)>0))
+    ORDER BY p.urgent DESC, d.due_date IS NULL, d.due_date ASC, p.id DESC
+)sql";
+
+[[noreturn]] void fail(sqlite3* connection, const char* context) {
+    throw std::runtime_error(std::string(context) + " " +
+                             (connection ? sqlite3_errmsg(connection) : "SQLite"));
+}
+
+void requireOk(int result, sqlite3* connection, const char* context) {
+    if (result != SQLITE_OK) {
+        fail(connection, context);
+    }
+}
+
+void execute(sqlite3* connection, const char* sql) {
+    requireOk(sqlite3_exec(connection, sql, nullptr, nullptr, nullptr),
+              connection, "数据库操作失败。");
+}
+
+class Statement {
+public:
+    Statement(sqlite3* connection, const std::string& sql) : connection_(connection) {
+        sqlite3_stmt* statement = nullptr;
+        const int result = sqlite3_prepare_v2(connection, sql.c_str(), -1, &statement, nullptr);
+        statement_.reset(statement);
+        requireOk(result, connection, "无法读取 WorkBox 数据结构。");
+    }
+
+    void bind(int index, std::string_view value) {
+        requireOk(sqlite3_bind_text(statement_.get(), index, value.empty() ? "" : value.data(),
+                                   static_cast<int>(value.size()), SQLITE_TRANSIENT),
+                  connection_, "无法绑定查询文字。");
+    }
+
+    void bind(int index, std::int64_t value) {
+        requireOk(sqlite3_bind_int64(statement_.get(), index, value),
+                  connection_, "无法绑定项目编号。");
+    }
+
+    bool next() {
+        const int result = sqlite3_step(statement_.get());
+        if (result == SQLITE_ROW) {
+            return true;
+        }
+        if (result != SQLITE_DONE) {
+            fail(connection_, "无法执行项目查询。");
+        }
+        return false;
+    }
+
+    std::string text(int column) const {
+        const auto* bytes = sqlite3_column_text(statement_.get(), column);
+        if (!bytes) {
+            return {};
+        }
+        return {reinterpret_cast<const char*>(bytes),
+                static_cast<std::size_t>(sqlite3_column_bytes(statement_.get(), column))};
+    }
+
+    std::int64_t integer(int column) const {
+        return sqlite3_column_int64(statement_.get(), column);
+    }
+
+private:
+    struct Finalize {
+        void operator()(sqlite3_stmt* statement) const noexcept { sqlite3_finalize(statement); }
+    };
+    sqlite3* connection_;
+    std::unique_ptr<sqlite3_stmt, Finalize> statement_;
+};
+
+class WriteTransaction {
+public:
+    explicit WriteTransaction(sqlite3* connection) : connection_(connection) {
+        execute(connection_, "BEGIN IMMEDIATE");
+    }
+
+    ~WriteTransaction() {
+        if (!committed_) {
+            sqlite3_exec(connection_, "ROLLBACK", nullptr, nullptr, nullptr);
+        }
+    }
+
+    void commit() {
+        execute(connection_, "COMMIT");
+        committed_ = true;
+    }
+
+private:
+    sqlite3* connection_;
+    bool committed_ = false;
+};
+
+Status parseStatus(const std::string& value) {
+    for (std::size_t index = 0; index < statusNames.size(); ++index) {
+        if (value == statusNames[index]) {
+            return static_cast<Status>(index);
+        }
+    }
+    throw std::runtime_error("项目包含不支持的状态。");
+}
+
+std::string_view editableStatusName(Status target) {
+    switch (target) {
+    case Status::pending:
+        return statusNames[0];
+    case Status::active:
+        return statusNames[1];
+    case Status::ready:
+        return statusNames[2];
+    default:
+        throw std::invalid_argument("批量操作仅支持待开发、开发中和待交付。");
+    }
+}
+
+std::string_view trimSearch(std::string_view query) {
+    constexpr std::string_view whitespace = " \t\n\r\f\v";
+    const auto first = query.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return query.substr(first, query.find_last_not_of(whitespace) - first + 1);
+}
+
+std::optional<std::vector<std::int64_t>> parseReceiptProjectIds(std::string_view json)
+{
+    // The stored contract is a nonempty JSON array of positive integer SQLite IDs.
+    if (json.size() > 4 * 1024 * 1024) return std::nullopt;
+    const auto spaces = [&] {
+        while (!json.empty() && std::string_view(" \t\r\n").find(json.front()) != std::string_view::npos)
+            json.remove_prefix(1);
+    };
+    spaces();
+    if (json.empty() || json.front() != '[') return std::nullopt;
+    json.remove_prefix(1);
+    std::vector<std::int64_t> ids;
+    for (;;) {
+        spaces();
+        if (json.empty() || json.front() < '1' || json.front() > '9') return std::nullopt;
+        std::int64_t id = 0;
+        const auto begin = json.data();
+        const auto result = std::from_chars(begin, begin + json.size(), id);
+        if (result.ec != std::errc{} || id <= 0) return std::nullopt;
+        ids.push_back(id);
+        json.remove_prefix(result.ptr - begin);
+        spaces();
+        if (json.empty()) return std::nullopt;
+        const auto separator = json.front();
+        json.remove_prefix(1);
+        if (separator == ']') {
+            spaces();
+            if (json.empty()) return ids;
+            return std::nullopt;
+        }
+        if (separator != ',') return std::nullopt;
+    }
+}
+
+struct ReceiptMemberships {
+    std::unordered_map<std::int64_t, std::vector<IntakeReceiptBatch>> byProject;
+    std::vector<IntakeReceiptBatch> options;
+    std::size_t warnings = 0;
+};
+
+ReceiptMemberships readReceiptMemberships(sqlite3* db)
+{
+    ReceiptMemberships result;
+    bool receipts = false, canonicalView = false, groupMessages = false;
+    Statement objects(db, R"sql(
+        SELECT name FROM sqlite_master
+        WHERE type IN ('table','view') AND name IN ('intake_receipts','project_canonical','task_group_messages')
+    )sql");
+    while (objects.next()) {
+        const auto name = objects.text(0);
+        receipts = receipts || name == "intake_receipts";
+        canonicalView = canonicalView || name == "project_canonical";
+        groupMessages = groupMessages || name == "task_group_messages";
+    }
+    if (!receipts) return result;
+    if (!canonicalView) {
+        ++result.warnings;
+        return result;
+    }
+    std::unordered_set<std::int64_t> covered;
+    if (groupMessages) {
+        Statement claimed(db, R"sql(
+            SELECT receipt_id FROM task_group_messages WHERE receipt_id IS NOT NULL
+            UNION
+            SELECT r.id FROM task_group_messages g JOIN messages m ON m.id=g.history_message_id
+            JOIN intake_receipts r ON r.batch_id=m.batch_id AND r.raw_text=m.raw_text WHERE r.state='committed'
+        )sql");
+        while (claimed.next()) covered.insert(claimed.integer(0));
+    }
+    struct Identity { std::int64_t canonical; Status status; bool deleted; };
+    std::unordered_map<std::int64_t, Identity> projects;
+    Statement identities(db, R"sql(
+        SELECT c.project_id, c.canonical_id, p.status, d.deleted_at IS NOT NULL
+        FROM project_canonical c JOIN projects p ON p.id=c.canonical_id
+        LEFT JOIN project_deletions d ON d.project_id=p.id
+    )sql");
+    while (identities.next()) {
+        projects.emplace(identities.integer(0), Identity{
+            identities.integer(1), parseStatus(identities.text(2)), identities.integer(3) != 0});
+    }
+    Statement rows(db, R"sql(
+        SELECT id, project_ids, COALESCE(strftime('%Y%m%d', created_at, '+8 hours'), '')
+        FROM intake_receipts WHERE state='committed' ORDER BY julianday(created_at), id
+    )sql");
+    while (rows.next()) {
+        const auto receiptId = rows.integer(0);
+        if (covered.contains(receiptId)) continue;
+        const auto ids = parseReceiptProjectIds(rows.text(1));
+        if (!ids) {
+            ++result.warnings;
+            continue;
+        }
+        std::unordered_set<std::int64_t> members;
+        const auto day = rows.text(2);
+        IntakeReceiptBatch batch{receiptId, 0, 0, 0,
+            "R" + (day.empty() ? std::string("未知") : day.substr(2)) + "-" + std::to_string(receiptId)};
+        bool missing = false;
+        for (const auto id : *ids) {
+            const auto found = projects.find(id);
+            if (found == projects.end()) {
+                missing = true;
+                continue;
+            }
+            const auto& project = found->second;
+            if (!members.insert(project.canonical).second || project.deleted) continue;
+            ++batch.total;
+            batch.delivered += project.status == Status::delivered;
+            batch.pendingDelivery += project.status == Status::ready;
+        }
+        if (missing) ++result.warnings;
+        if (batch.total > 0) result.options.push_back(batch);
+        for (const auto id : members) result.byProject[id].push_back(batch);
+    }
+    return result;
+}
+
+void validateProjectIds(std::span<const std::int64_t> ids) {
+    if (ids.empty() || ids.size() > 500) {
+        throw std::invalid_argument("请选择 1 至 500 个不同的项目。");
+    }
+    std::unordered_set<std::int64_t> unique;
+    for (const auto id : ids) {
+        if (id <= 0 || !unique.insert(id).second) {
+            throw std::invalid_argument("批量操作包含无效或重复的项目编号。");
+        }
+    }
+}
+
+std::string placeholders(std::size_t count) {
+    std::string result = "?";
+    for (std::size_t i = 1; i < count; ++i) {
+        result += ",?";
+    }
+    return result;
+}
+
+void copyDatabase(sqlite3* destination, sqlite3* source) {
+    sqlite3_backup* backup = sqlite3_backup_init(destination, "main", source, "main");
+    if (!backup) {
+        fail(destination, "无法读取数据库副本。");
+    }
+    const int copyResult = sqlite3_backup_step(backup, -1);
+    const int finishResult = sqlite3_backup_finish(backup);
+    if (copyResult != SQLITE_DONE || finishResult != SQLITE_OK) {
+        fail(destination, "无法完成数据库复制，请检查输入是否可读。");
+    }
+}
+
+void bindIds(Statement& statement, std::span<const std::int64_t> ids, int index) {
+    for (const auto id : ids) {
+        statement.bind(index++, id);
+    }
+}
+
+}  // namespace
+
+void ProjectStore::CloseDatabase::operator()(sqlite3* connection) const noexcept {
+    sqlite3_close(connection);
+}
+
+ProjectStore::ProjectStore(const std::filesystem::path& source) {
+    if (!std::filesystem::is_regular_file(source)) {
+        throw std::invalid_argument("请选择一个已有的匿名 WorkBox 数据库副本。");
+    }
+    sqlite3* original = nullptr;
+    const auto path = source.u8string();
+    int result = sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &original,
+                                 SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, nullptr);
+    std::unique_ptr<sqlite3, CloseDatabase> input(original);
+    requireOk(result, original, "无法以只读方式打开数据库。");
+
+    sqlite3* snapshot = nullptr;
+    result = sqlite3_open_v2(":memory:", &snapshot, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                            SQLITE_OPEN_PRIVATECACHE, nullptr);
+    connection_.reset(snapshot);
+    requireOk(result, snapshot, "无法创建内存副本。");
+
+    copyDatabase(snapshot, original);
+    execute(snapshot, "PRAGMA foreign_keys=ON");
+    Statement version(snapshot, "PRAGMA user_version");
+    if (!version.next() || (version.integer(0) != 0 && version.integer(0) != 1)) {
+        throw std::runtime_error("此数据库版本尚未在 C++ 原型中验证。");
+    }
+    editable_ = version.integer(0) == 1;
+    const Statement schema(snapshot, listingSql);
+    if (editable_) {
+        const Statement statusFields(snapshot,
+                                     "SELECT delivered_at, delivered_zip_id, updated_at FROM projects LIMIT 0");
+    }
+    Statement bindingView(snapshot, R"sql(
+        SELECT 1 FROM sqlite_master WHERE type='view' AND name='original_site_active_projects'
+    )sql");
+    if (bindingView.next()) {
+        // Bindings do not change during this prototype's private snapshot session.
+        Statement bindings(snapshot, R"sql(
+            SELECT active_project_id, task_id, account_username FROM original_site_active_projects
+            WHERE task_id<>'' AND account_username<>''
+        )sql");
+        while (bindings.next()) {
+            originalSiteBindings_.emplace(bindings.integer(0),
+                                          OriginalSiteBinding{bindings.text(1), bindings.text(2)});
+        }
+        // Older snapshots can expose task bindings without any site-batch metadata.
+        Statement columns(snapshot, "PRAGMA table_info(original_site_active_projects)");
+        bool haveId = false, haveName = false;
+        while (columns.next()) {
+            haveId = haveId || columns.text(1) == "source_batch_id";
+            haveName = haveName || columns.text(1) == "source_batch_name";
+        }
+        originalSiteBatchColumns_ = haveId && haveName;
+    }
+}
+
+std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& newDirectory) const {
+    if (!canEdit()) {
+        throw std::invalid_argument("未标记版本的数据库仅可浏览，不可保存试用副本。");
+    }
+    if (newDirectory.empty() || !std::filesystem::create_directory(newDirectory)) {
+        throw std::invalid_argument("请选择一个尚未存在的试用副本目录。");
+    }
+    // SQLite writes only to an unpublished staging file in the newly created directory.
+    // A failed or interrupted save leaves no completed filename to reopen.
+    const auto staging = newDirectory / "trial.pending";
+    const auto final = newDirectory / "workbox-trial.db";
+    {
+        sqlite3* opened = nullptr;
+        const auto path = staging.u8string();
+        const int result = sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()), &opened,
+                                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                                           SQLITE_OPEN_PRIVATECACHE, nullptr);
+        std::unique_ptr<sqlite3, CloseDatabase> destination(opened);
+        requireOk(result, opened, "无法创建试用数据库副本。");
+        execute(opened, "PRAGMA synchronous=FULL");
+        copyDatabase(opened, connection_.get());
+        Statement check(opened, "PRAGMA quick_check");
+        if (!check.next() || check.text(0) != "ok" || check.next()) {
+            throw std::runtime_error("试用数据库完整性校验失败。");
+        }
+        Statement relations(opened, "PRAGMA foreign_key_check");
+        if (relations.next()) {
+            throw std::runtime_error("试用数据库含缺失的项目关联，未保存正式副本。");
+        }
+    }
+    // Hard-link the fully closed file without overwriting any existing name.
+    // Fail closed on file systems that do not support hard links.
+    std::filesystem::create_hard_link(staging, final);
+    std::error_code cleanup;
+    std::filesystem::remove(staging, cleanup);
+    return final;
+}
+
+ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
+                                         bool archivedOnly, std::optional<std::int64_t> receiptId) const {
+    search = trimSearch(search);
+    if (search.size() > 4000) {
+        throw std::invalid_argument("搜索文字过长。");
+    }
+    std::unordered_map<std::int64_t, OriginalSiteBatch> siteBatchByProject;
+    if (originalSiteBatchColumns_) {
+        // Match the released board's authoritative active bindings, not title or guessed membership.
+        Statement batches(connection_.get(), R"sql(
+            WITH totals AS (
+                SELECT o.source_batch_id AS batch_id,
+                    MAX(NULLIF(TRIM(o.source_batch_name), '')) AS label,
+                    SUM(d.deleted_at IS NULL) AS total,
+                    SUM(d.deleted_at IS NULL AND p.status='已交付') AS delivered,
+                    SUM(d.deleted_at IS NULL AND p.status='待交付') AS pending
+                FROM original_site_active_projects o JOIN projects p ON p.id=o.active_project_id
+                LEFT JOIN project_deletions d ON d.project_id=p.id
+                WHERE o.source_batch_id!=''
+                GROUP BY o.source_batch_id
+            )
+            SELECT o.active_project_id, t.batch_id, COALESCE(t.label, '原站批次 ' || t.batch_id),
+                t.total, t.delivered, t.pending
+            FROM original_site_active_projects o JOIN totals t ON t.batch_id=o.source_batch_id
+        )sql");
+        while (batches.next()) {
+            siteBatchByProject.emplace(batches.integer(0), OriginalSiteBatch{
+                batches.text(1), batches.text(2), batches.integer(3), batches.integer(4), batches.integer(5)});
+        }
+    }
+    Statement statement(connection_.get(), listingSql);
+    statement.bind(1, search);
+    statement.bind(2, static_cast<std::int64_t>(archivedOnly));
+    ProjectListing result;
+    ReceiptMemberships receipts;
+    try {
+        receipts = readReceiptMemberships(connection_.get());
+    } catch (const std::runtime_error&) {
+        // Optional receipt metadata must not make the verified base project list unreadable.
+        receipts.warnings = 1;
+    }
+    result.receiptWarnings = receipts.warnings;
+    result.receiptOptions = std::move(receipts.options);
+    while (statement.next()) {
+        const auto state = parseStatus(statement.text(2));
+        const auto id = statement.integer(0);
+        auto receipt = receipts.byProject.find(id);
+        if (receiptId && (receipt == receipts.byProject.end() ||
+                std::none_of(receipt->second.begin(), receipt->second.end(),
+                    [&](const auto& marker) { return marker.id == *receiptId; }))) continue;
+        ++result.statusCounts[static_cast<std::size_t>(state)];
+        if (!status || state == *status) {
+            const auto binding = originalSiteBindings_.find(id);
+            const auto siteBatch = siteBatchByProject.find(id);
+            result.projects.push_back({id, statement.text(1), state,
+                                       statement.integer(3) != 0, statement.text(4),
+                                       statement.text(5), statement.integer(6) != 0,
+                                       binding == originalSiteBindings_.end()
+                                           ? std::nullopt : std::optional{binding->second},
+                                       statement.integer(7),
+                                       siteBatch == siteBatchByProject.end()
+                                           ? std::nullopt : std::optional{siteBatch->second},
+                                       statement.integer(8),
+                                       receipt == receipts.byProject.end()
+                                           ? std::vector<IntakeReceiptBatch>{} : std::move(receipt->second)});
+        }
+    }
+    return result;
+}
+
+ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,
+                                                    const std::filesystem::path& allowedRoot) const {
+    using State = ZipDeliverySourceState;
+    if (!editable_ || projectId <= 0) return {State::notReady, std::nullopt};
+    Statement project(connection_.get(), R"sql(
+        SELECT p.status,
+          EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
+          OR EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+          OR EXISTS (SELECT 1 FROM project_change_blocks b WHERE b.project_id=p.id)
+        FROM projects p WHERE p.id=?
+    )sql");
+    project.bind(1, projectId);
+    if (!project.next() || parseStatus(project.text(0)) != Status::ready || project.integer(1))
+        return {State::notReady, std::nullopt};
+    Statement workspaces(connection_.get(), "SELECT 1 FROM project_workspaces WHERE project_id=?");
+    workspaces.bind(1, projectId);
+    if (workspaces.next()) return {State::workspaceNeedsReview, std::nullopt};
+    Statement zips(connection_.get(), R"sql(
+        SELECT z.id,z.path,z.size FROM zips z
+        JOIN zip_project_links l ON l.zip_id=z.id
+        LEFT JOIN zip_bundles b ON b.zip_id=z.id
+        WHERE l.project_id=? AND COALESCE(b.match_state,'matched')='matched'
+        ORDER BY z.id
+    )sql");
+    zips.bind(1, projectId);
+    std::optional<std::int64_t> chosen;
+    bool multiple = false;
+    while (zips.next()) {
+        const auto result = checkCandidate(allowedRoot, std::filesystem::u8path(zips.text(1)), zips.integer(2));
+        if (result == FileCheck::unsafe) return {State::unsafe, std::nullopt};
+        if (result == FileCheck::missing) continue;
+        if (chosen) multiple = true;
+        chosen = zips.integer(0);
+    }
+    if (multiple) return {State::ambiguous, std::nullopt};
+    return chosen ? ZipDeliverySource{State::singleZip, chosen}
+                  : ZipDeliverySource{State::noFiles, std::nullopt};
+}
+
+bool ProjectStore::verifyZipDeliverySource(std::int64_t projectId, std::int64_t selectedZip,
+                                           const std::filesystem::path& allowedRoot,
+                                           std::stop_token stop) const {
+    if (stop.stop_requested() || selectedZip <= 0) return false;
+    const auto source = previewZipDelivery(projectId, allowedRoot);
+    if (source.state != ZipDeliverySourceState::singleZip || source.zipId != selectedZip) return false;
+    Statement row(connection_.get(), "SELECT path,size,sha256 FROM zips WHERE id=?");
+    row.bind(1, selectedZip);
+    if (!row.next()) return false;
+    auto file = std::filesystem::u8path(row.text(0));
+    return matchesRecordedZipBytes(file.make_preferred(), row.integer(1), row.text(2), stop);
+}
+
+void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status target,
+                                    std::span<const std::int64_t> confirmedDelivered) {
+    if (!canEdit()) {
+        throw std::invalid_argument("未标记版本的数据库仅可浏览，不可修改状态。");
+    }
+    validateProjectIds(ids);
+    const auto targetName = editableStatusName(target);
+    const std::unordered_set<std::int64_t> permitted(confirmedDelivered.begin(), confirmedDelivered.end());
+    const auto inClause = placeholders(ids.size());
+    auto* connection = connection_.get();
+    WriteTransaction transaction(connection);
+    {
+        Statement checks(connection, R"sql(
+            SELECT p.id, p.status,
+                EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
+                OR EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+                OR EXISTS (SELECT 1 FROM project_change_blocks b WHERE b.project_id=p.id)
+            FROM projects p WHERE p.id IN (
+        )sql" + inClause + ")");
+        bindIds(checks, ids, 1);
+        std::size_t count = 0;
+        while (checks.next()) {
+            if (checks.integer(2) != 0) {
+                throw std::runtime_error("所选项目中有已归档、已删除、已合并或等待目录恢复的项目。");
+            }
+            if (parseStatus(checks.text(1)) == Status::delivered && !permitted.contains(checks.integer(0))) {
+                throw std::runtime_error("所选项目中有未经确认的已交付项目，请核对后再试。");
+            }
+            ++count;
+        }
+        if (count != ids.size()) {
+            throw std::runtime_error("部分所选项目已不存在，请刷新清单。");
+        }
+    }
+
+    Statement update(connection, R"sql(
+        UPDATE projects SET status=?, delivered_at=NULL, delivered_zip_id=NULL,
+            updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id IN (
+    )sql" + inClause + ")");
+    update.bind(1, targetName);
+    bindIds(update, ids, 2);
+    update.next();
+    if (sqlite3_changes(connection) != static_cast<int>(ids.size())) {
+        throw std::runtime_error("批量状态写入不完整，已撤销本次操作。");
+    }
+    transaction.commit();
+}
+
+void ProjectStore::setProjectArchived(std::span<const std::int64_t> ids, bool archived) {
+    if (!canEdit()) {
+        throw std::invalid_argument("未标记版本的数据库仅可浏览，不可归档或恢复。");
+    }
+    validateProjectIds(ids);
+    const auto inClause = placeholders(ids.size());
+    auto* connection = connection_.get();
+    WriteTransaction transaction(connection);
+    {
+        Statement check(connection, R"sql(
+            SELECT COUNT(*)
+            FROM projects p
+            WHERE NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id = p.id)
+              AND NOT EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id = p.id)
+              AND NOT EXISTS(SELECT 1 FROM project_change_blocks b WHERE b.project_id = p.id)
+              AND p.id IN (
+        )sql" + inClause + ")");
+        bindIds(check, ids, 1);
+        if (!check.next() || check.integer(0) != static_cast<std::int64_t>(ids.size())) {
+            throw std::runtime_error("项目不存在、已删除、已合并或等待恢复，未更新本批归档状态。");
+        }
+    }
+    {
+        Statement ensure(connection, "INSERT OR IGNORE INTO project_details(project_id) "
+                                     "SELECT id FROM projects WHERE id IN (" + inClause + ")");
+        bindIds(ensure, ids, 1);
+        ensure.next();
+    }
+    const std::string value = archived
+        ? "COALESCE(archived_at,strftime('%Y-%m-%dT%H:%M:%fZ','now'))" : "NULL";
+    Statement update(connection, "UPDATE project_details SET archived_at=" + value +
+                                 " WHERE project_id IN (" + inClause + ")");
+    bindIds(update, ids, 1);
+    update.next();
+    if (sqlite3_changes(connection) != static_cast<int>(ids.size())) {
+        throw std::runtime_error("批量归档状态写入不完整，已撤销本次操作。");
+    }
+    transaction.commit();
+}
+
+}  // namespace workbox::prototype

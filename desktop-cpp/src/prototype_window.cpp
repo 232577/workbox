@@ -1,0 +1,880 @@
+#include "prototype_window.hpp"
+
+#include "project_store.hpp"
+
+#include <QAbstractListModel>
+#include <QAbstractTableModel>
+#include <QComboBox>
+#include <QFontMetrics>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QItemSelectionModel>
+#include <QLabel>
+#include <QLineEdit>
+#include <QList>
+#include <QListView>
+#include <QMessageBox>
+#include <QPair>
+#include <QPushButton>
+#include <QScrollBar>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QStringList>
+#include <QTableView>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <exception>
+#include <map>
+#include <numeric>
+#include <unordered_set>
+#include <utility>
+
+namespace {
+using namespace workbox::prototype;
+
+constexpr std::array statuses{Status::pending, Status::active, Status::ready, Status::delivered};
+constexpr int editableStatusCount = 3;
+constexpr int minFontScale = 85;
+constexpr int maxFontScale = 110;
+constexpr int defaultFontScale = 100;
+constexpr auto fontScaleKey = "appearance/fontScale";
+
+QFont scaledFont(QFont font, int percent)
+{
+    if (font.pointSizeF() > 0) {
+        font.setPointSizeF(font.pointSizeF() * percent / 100.0);
+    } else if (font.pixelSize() > 0) {
+        font.setPixelSize(std::max(1, static_cast<int>(std::lround(font.pixelSize() * percent / 100.0))));
+    }
+    return font;
+}
+
+QString statusName(Status status)
+{
+    switch (status) {
+    case Status::pending: return QStringLiteral("待开发");
+    case Status::active: return QStringLiteral("开发中");
+    case Status::ready: return QStringLiteral("待交付");
+    case Status::delivered: return QStringLiteral("已交付");
+    }
+    return {};
+}
+
+QString decode(const std::string& value)
+{
+    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+}
+
+void showError(QWidget* owner, const QString& title, const std::exception& error)
+{
+    QMessageBox box(QMessageBox::Warning, title, QString::fromUtf8(error.what()), QMessageBox::Ok, owner);
+    box.setTextFormat(Qt::PlainText);
+    box.exec();
+}
+
+
+class ProjectModel final : public QAbstractTableModel {
+public:
+    using QAbstractTableModel::QAbstractTableModel;
+
+    int rowCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(projects_.size());
+    }
+
+    int columnCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : 6;
+    }
+
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal || role != Qt::DisplayRole || section < 0 || section >= columnCount()) {
+            return {};
+        }
+        const std::array headers{QStringLiteral("项目名称"), QStringLiteral("状态"),
+                                 QStringLiteral("建项批次"), QStringLiteral("截止日期"), QStringLiteral("加急"),
+                                 QStringLiteral("建项批次总数")};
+        return headers[section];
+    }
+
+    QVariant data(const QModelIndex& index, int role) const override
+    {
+        const auto* project = projectAt(index.row());
+        if (!project) {
+            return {};
+        }
+        if (role == Qt::ToolTipRole && index.column() == 0) {
+            return QStringLiteral("<qt>%1</qt>").arg(decode(project->name).toHtmlEscaped());
+        }
+        if (role == Qt::ToolTipRole && index.column() == 5) {
+            return QStringLiteral("本地建项批次的全部未删除项目，包含归档项目；不受搜索或状态筛选影响。");
+        }
+        if (role != Qt::DisplayRole) {
+            return {};
+        }
+        switch (index.column()) {
+        case 0: return decode(project->name);
+        case 1: return statusName(project->status);
+        case 2: return decode(project->batchName);
+        case 3: return decode(project->dueDate);
+        case 4: return project->urgent ? QStringLiteral("是") : QString();
+        case 5: return QVariant::fromValue(static_cast<qlonglong>(project->intakeBatchTotal));
+        default: return {};
+        }
+    }
+
+    const Project* projectAt(int row) const
+    {
+        if (row < 0 || row >= rowCount()) {
+            return nullptr;
+        }
+        return &projects_[row];
+    }
+
+    std::optional<std::int64_t> selectedReceipt() const { return selectedReceipt_; }
+
+    void replace(std::vector<Project> projects, std::optional<std::int64_t> selectedReceipt)
+    {
+        beginResetModel();
+        projects_ = std::move(projects);
+        selectedReceipt_ = selectedReceipt;
+        endResetModel();
+    }
+
+private:
+    std::vector<Project> projects_;
+    std::optional<std::int64_t> selectedReceipt_;
+};
+
+class ProjectLaneModel final : public QAbstractListModel {
+public:
+    ProjectLaneModel(ProjectModel& source, Status primary, std::optional<Status> secondary, QObject* parent)
+        : QAbstractListModel(parent), source_(source), primary_(primary), secondary_(secondary)
+    {
+        connect(&source_, &QAbstractItemModel::modelReset, this, [this] { rebuild(); });
+        rebuild();
+    }
+
+    int rowCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(entries_.size());
+    }
+
+    int projectCount() const { return projectCount_; }
+
+    QVariant data(const QModelIndex& index, int role) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return {};
+        const auto& entry = entries_[index.row()];
+        if (entry.sourceRow < 0) {
+            if (role == Qt::DisplayRole || role == Qt::AccessibleTextRole) return entry.title;
+            if (role == Qt::ToolTipRole) return QStringLiteral("批次总数不随当前筛选变化。");
+            return {};
+        }
+        if (role == Qt::DisplayRole) return entry.title;
+        if (role == Qt::ToolTipRole) return QStringLiteral("<qt>%1</qt>").arg(entry.title.toHtmlEscaped());
+        return {};
+    }
+
+    Qt::ItemFlags flags(const QModelIndex& index) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return Qt::NoItemFlags;
+        return entries_[index.row()].sourceRow < 0 ? Qt::ItemFlags(Qt::ItemIsEnabled)
+                                                   : Qt::ItemFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    }
+
+    QModelIndex mapToSource(const QModelIndex& index) const
+    {
+        if (index.model() != this || index.row() < 0 || index.row() >= rowCount()) return {};
+        const auto row = entries_[index.row()].sourceRow;
+        return row < 0 ? QModelIndex() : source_.index(row, 0);
+    }
+
+    QModelIndex mapFromSource(const QModelIndex& index) const
+    {
+        if (index.model() != &source_ || index.row() < 0 ||
+                static_cast<std::size_t>(index.row()) >= rowMapping_.size()) return {};
+        const auto row = rowMapping_[index.row()];
+        return row < 0 ? QModelIndex() : this->index(row, 0);
+    }
+
+private:
+    struct Entry {
+        int sourceRow;
+        QString title;
+        std::int64_t projectId{};
+        std::string groupId;
+
+        bool sameIdentity(const Entry& other) const
+        {
+            return projectId == other.projectId && groupId == other.groupId;
+        }
+    };
+    struct Group { QString title; std::string identity; std::vector<int> sources; };
+
+    void applyEntries(std::vector<Entry> next, std::vector<int> mapping)
+    {
+        const auto oldSize = entries_.size();
+        const auto newSize = next.size();
+        const auto shared = std::min(oldSize, newSize);
+        std::size_t front = 0, back = 0;
+        while (front < shared && entries_[front].sameIdentity(next[front])) ++front;
+        while (front + back < shared &&
+                entries_[oldSize - 1 - back].sameIdentity(next[newSize - 1 - back])) ++back;
+        const auto removed = oldSize - front - back;
+        const auto inserted = newSize - front - back;
+        if (removed && inserted) {
+            beginResetModel();
+            entries_ = std::move(next);
+            rowMapping_ = std::move(mapping);
+            endResetModel();
+            return;
+        }
+        std::vector<int> changed;
+        for (std::size_t i = 0; i < front; ++i) {
+            if (entries_[i].title != next[i].title) changed.push_back(static_cast<int>(i));
+        }
+        for (std::size_t i = 0; i < back; ++i) {
+            const auto oldRow = oldSize - back + i;
+            const auto newRow = newSize - back + i;
+            if (entries_[oldRow].title != next[newRow].title) changed.push_back(static_cast<int>(newRow));
+        }
+        if (removed) beginRemoveRows({}, static_cast<int>(front), static_cast<int>(front + removed - 1));
+        if (inserted) beginInsertRows({}, static_cast<int>(front), static_cast<int>(front + inserted - 1));
+        entries_ = std::move(next);
+        rowMapping_ = std::move(mapping);
+        if (removed) endRemoveRows();
+        if (inserted) endInsertRows();
+        for (const auto row : changed) emit dataChanged(index(row, 0), index(row, 0),
+            {Qt::DisplayRole, Qt::AccessibleTextRole, Qt::ToolTipRole});
+    }
+
+    void rebuild()
+    {
+        std::vector<Entry> next;
+        std::vector<int> mapping(source_.rowCount(), -1);
+        projectCount_ = 0;
+        enum class BatchSource { creation, receipt, original, unassigned };
+        std::map<std::pair<BatchSource, std::string>, std::size_t> groupPositions;
+        std::vector<Group> groups;
+        const auto appendProject = [this, &mapping, &next](int sourceRow) {
+            const auto& project = *source_.projectAt(sourceRow);
+            mapping[sourceRow] = static_cast<int>(next.size());
+            next.push_back({sourceRow, decode(project.name), project.id, {}});
+        };
+        for (int i = 0; i < source_.rowCount(); ++i) {
+            const auto& p = *source_.projectAt(i);
+            if (p.status != primary_ && (!secondary_ || p.status != *secondary_)) continue;
+            ++projectCount_;
+            if (primary_ == Status::delivered) {
+                appendProject(i);
+                continue;
+            }
+            const auto selected = source_.selectedReceipt();
+            const auto match = selected ? std::find_if(p.receiptBatches.begin(), p.receiptBatches.end(),
+                [selected](const auto& batch) { return batch.id == *selected; }) : p.receiptBatches.end();
+            const bool explicitReceipt = match != p.receiptBatches.end();
+            const auto site = !explicitReceipt && p.originalSiteBatch.has_value();
+            const bool unassigned = !explicitReceipt && !site && p.originalSiteBinding.has_value();
+            const auto receipt = explicitReceipt ? &*match
+                : !site && !unassigned && !p.receiptBatches.empty() ? &p.receiptBatches.back() : nullptr;
+            const auto key = site ? std::make_pair(BatchSource::original, p.originalSiteBatch->id)
+                : receipt ? std::make_pair(BatchSource::receipt, std::to_string(receipt->id))
+                : unassigned ? std::make_pair(BatchSource::unassigned, std::string{})
+                : std::make_pair(BatchSource::creation, std::to_string(p.intakeBatchId));
+            auto [position, inserted] = groupPositions.emplace(key, groups.size());
+            if (inserted) {
+                const auto name = site
+                    ? QStringLiteral("%1（%2）").arg(decode(p.originalSiteBatch->label), decode(p.originalSiteBatch->id))
+                    : receipt ? decode(receipt->label) : decode(p.batchName);
+                const auto total = site ? p.originalSiteBatch->total : receipt ? receipt->total : p.intakeBatchTotal;
+                groups.push_back({unassigned ? QStringLiteral("未分批")
+                    : name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
+                        + QStringLiteral(" 项"),
+                    std::to_string(static_cast<int>(key.first)) + ":" + key.second, {}});
+            }
+            groups[position->second].sources.push_back(i);
+        }
+        for (const auto& group : groups) {
+            next.push_back({-1, group.title, 0, group.identity});
+            for (const auto row : group.sources) appendProject(row);
+        }
+        applyEntries(std::move(next), std::move(mapping));
+    }
+
+    ProjectModel& source_;
+    Status primary_;
+    std::optional<Status> secondary_;
+    std::vector<Entry> entries_;
+    std::vector<int> rowMapping_;
+    int projectCount_ = 0;
+};
+
+class PrototypeWindow final : public QWidget {
+public:
+    explicit PrototypeWindow(const std::filesystem::path& source)
+        : store_(source)
+    {
+        setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
+        resize(1010, 620);
+        setMinimumSize(760, 450);
+
+        auto* layout = new QVBoxLayout(this);
+        auto* filters = new QHBoxLayout;
+        search_ = new QLineEdit;
+        search_->setPlaceholderText(QStringLiteral("搜索项目名称、批次、备注或 ZIP 文件名"));
+        search_->setAccessibleName(QStringLiteral("搜索项目"));
+        search_->setMaxLength(1000);
+        search_->setClearButtonEnabled(true);
+        filter_ = new QComboBox;
+        filter_->setAccessibleName(QStringLiteral("按状态筛选"));
+        filter_->addItem(QStringLiteral("全部状态"));
+        for (Status status : statuses) {
+            filter_->addItem(statusName(status));
+        }
+        filters->addWidget(search_, 1);
+        filters->addWidget(filter_);
+        archiveFilter_ = new QComboBox;
+        archiveFilter_->setAccessibleName(QStringLiteral("归档范围"));
+        archiveFilter_->addItem(QStringLiteral("未归档"));
+        archiveFilter_->addItem(QStringLiteral("已归档"));
+        filters->addWidget(archiveFilter_);
+        receiptFilter_ = new QComboBox;
+        receiptFilter_->setAccessibleName(QStringLiteral("收件回执筛选"));
+        receiptFilter_->setToolTip(QStringLiteral("按已核实的收件回执筛选项目"));
+        receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
+        receiptFilter_->hide();
+        filters->addWidget(receiptFilter_);
+        view_ = new QComboBox;
+        view_->setAccessibleName(QStringLiteral("项目视图"));
+        view_->addItem(QStringLiteral("项目清单"));
+        view_->addItem(QStringLiteral("三栏看板"));
+        filters->addWidget(view_);
+        layout->addLayout(filters);
+
+        auto* appearance = new QHBoxLayout;
+        auto* scaleLabel = new QLabel(QStringLiteral("界面字号"));
+        scale_ = new QSlider(Qt::Horizontal);
+        scale_->setAccessibleName(scaleLabel->text());
+        scale_->setRange(minFontScale, maxFontScale);
+        scale_->setSingleStep(1);
+        scale_->setPageStep(5);
+        scale_->setMaximumWidth(160);
+        scaleLabel->setBuddy(scale_);
+        scalePreview_ = new QLabel;
+        scalePreview_->setAccessibleName(QStringLiteral("字号预览"));
+        scalePreview_->setFixedWidth(112);
+        appearance->addWidget(scaleLabel);
+        appearance->addWidget(scale_);
+        appearance->addWidget(scalePreview_);
+        appearance->addStretch();
+        layout->addLayout(appearance);
+
+        counts_ = new QLabel;
+        layout->addWidget(counts_);
+
+        auto* splitter = new QSplitter(Qt::Horizontal);
+        table_ = new QTableView;
+        model_ = new ProjectModel(table_);
+        table_->setModel(model_);
+        table_->setAccessibleName(QStringLiteral("项目清单"));
+        table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        table_->setAlternatingRowColors(true);
+        table_->setWordWrap(false);
+        table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table_->setColumnWidth(1, 84);
+        table_->setColumnWidth(2, 128);
+        table_->setColumnWidth(3, 104);
+        table_->setColumnWidth(4, 56);
+        table_->setColumnWidth(5, 116);
+        table_->verticalHeader()->hide();
+        baseRowHeight_ = table_->verticalHeader()->defaultSectionSize();
+        table_->verticalHeader()->setMinimumSectionSize(1);
+        table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+        projectViews_ = new QStackedWidget;
+        projectViews_->addWidget(table_);
+        splitter->addWidget(projectViews_);
+
+        auto* side = new QWidget;
+        side->setMinimumWidth(224);
+        auto* sideLayout = new QVBoxLayout(side);
+        selected_ = new QLabel;
+        sideLayout->addWidget(selected_);
+        details_ = new QLabel;
+        details_->setWordWrap(true);
+        details_->setTextFormat(Qt::PlainText);
+        sideLayout->addWidget(details_);
+        sideLayout->addStretch();
+        auto* targetLabel = new QLabel(QStringLiteral("设置选中项目的状态"));
+        target_ = new QComboBox;
+        target_->setAccessibleName(targetLabel->text());
+        for (int i = 0; i < editableStatusCount; ++i) {
+            target_->addItem(statusName(statuses[i]));
+        }
+        targetLabel->setBuddy(target_);
+        sideLayout->addWidget(targetLabel);
+        sideLayout->addWidget(target_);
+        apply_ = new QPushButton(QStringLiteral("更新所选项目"));
+        sideLayout->addWidget(apply_);
+        archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
+        archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
+        sideLayout->addWidget(archiveAction_);
+        splitter->addWidget(side);
+        splitter->setStretchFactor(0, 1);
+        splitter->setCollapsible(0, false);
+        splitter->setCollapsible(1, false);
+        layout->addWidget(splitter, 1);
+
+        message_ = new QLabel(store_.canEdit()
+            ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
+            : QStringLiteral("此数据库未标记版本，暂仅浏览；不会修改原文件。"));
+        message_->setWordWrap(true);
+        layout->addWidget(message_);
+
+        searchTimer_.setSingleShot(true);
+        searchTimer_.setInterval(120);
+        connect(&searchTimer_, &QTimer::timeout, this, [this] { reload(); });
+        connect(search_, &QLineEdit::textChanged, this, [this] {
+            searchTimer_.start();
+            updateDetails();
+        });
+        connect(filter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(receiptFilter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(table_->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] { updateDetails(); });
+        connect(table_->selectionModel(), &QItemSelectionModel::currentRowChanged, this, [this] { updateDetails(); });
+        connect(apply_, &QPushButton::clicked, this, [this] { applyStatus(); });
+        connect(archiveFilter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(archiveAction_, &QPushButton::clicked, this, [this] { applyArchive(); });
+        connect(view_, &QComboBox::currentIndexChanged, this, [this](int index) {
+            if (index != 0) ensureBoard();
+            projectViews_->setCurrentIndex(index);
+            refreshBoardLanes();
+        });
+
+        baseFont_ = font();
+        scaleTimer_.setSingleShot(true);
+        scaleTimer_.setInterval(100);
+        connect(&scaleTimer_, &QTimer::timeout, this, [this] { applyFontScale(scale_->value(), true); });
+        connect(scale_, &QSlider::sliderPressed, &scaleTimer_, &QTimer::stop);
+        connect(scale_, &QSlider::sliderReleased, this, [this] {
+            scaleTimer_.stop();
+            applyFontScale(scale_->value(), true);
+        });
+        connect(scale_, &QSlider::valueChanged, this, [this](int value) {
+            previewFontScale(value);
+            if (!scale_->isSliderDown()) scaleTimer_.start();
+        });
+        bool valid = false;
+        const int saved = settings_.value(QLatin1String(fontScaleKey), defaultFontScale).toInt(&valid);
+        const int initial = valid && saved >= minFontScale && saved <= maxFontScale ? saved : defaultFontScale;
+        {
+            const QSignalBlocker blockScale(scale_);
+            scale_->setValue(initial);
+        }
+        previewFontScale(initial);
+        applyFontScale(initial, false);
+        render(store_.listProjects());
+    }
+
+private:
+    void previewFontScale(int percent)
+    {
+        scalePreview_->setFont(scaledFont(baseFont_, percent));
+        scalePreview_->setText(QStringLiteral("预览 %1%").arg(percent));
+    }
+
+    void applyFontScale(int percent, bool persist)
+    {
+        if (percent == activeScale_) return;
+        const int anchor = table_->rowAt(0);
+        const int offset = anchor < 0 ? 0 : table_->rowViewportPosition(anchor);
+        const auto changed = scaledFont(baseFont_, percent);
+        setFont(changed);
+        table_->verticalHeader()->setDefaultSectionSize(
+            std::max(QFontMetrics(changed).height() + 6, baseRowHeight_ * percent / 100));
+        if (anchor >= 0) {
+            table_->scrollTo(model_->index(anchor, 0), QAbstractItemView::PositionAtTop);
+            const int delta = table_->rowViewportPosition(anchor) - offset;
+            const int clip = std::max(0, -offset);
+            const int correction = std::max(0, clip - table_->rowHeight(anchor) + 1);
+            table_->verticalScrollBar()->setValue(table_->verticalScrollBar()->value() + delta - correction);
+        }
+        activeScale_ = percent;
+        if (persist) settings_.setValue(QLatin1String(fontScaleKey), percent);
+    }
+
+    bool archivedView() const { return archiveFilter_->currentIndex() == 1; }
+
+    void ensureBoard()
+    {
+        if (projectViews_->count() > 1) return;
+        auto* board = new QWidget;
+        auto* layout = new QHBoxLayout(board);
+        layout->setContentsMargins(0, 0, 0, 0);
+        constexpr std::array keys{Status::pending, Status::ready, Status::delivered};
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            auto* pane = new QWidget(board);
+            auto* column = new QVBoxLayout(pane);
+            column->setContentsMargins(0, 0, 0, 0);
+            laneHeaders_[i] = new QLabel(pane);
+            column->addWidget(laneHeaders_[i]);
+            auto* lane = new QListView(pane);
+            lane->setAccessibleName(i == 2 ? QStringLiteral("已完成列") : statusName(keys[i]) + QStringLiteral("列"));
+            auto* proxy = new ProjectLaneModel(*model_, keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
+            lane->setModel(proxy);
+            lane->setModelColumn(0);
+            lane->setWordWrap(true);
+            lane->setResizeMode(QListView::Adjust);
+            lane->setLayoutMode(QListView::Batched);
+            lane->setBatchSize(100);
+            lane->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+            lane->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            lane->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+            auto* bar = lane->verticalScrollBar();
+            bar->setFixedWidth(16);
+            bar->setStyleSheet(QStringLiteral("QScrollBar::handle:vertical:disabled { background: transparent; }"));
+            connect(bar, &QScrollBar::rangeChanged, bar, [bar](int minimum, int maximum) {
+                bar->setEnabled(maximum > minimum);
+            });
+            bar->setEnabled(false);
+            connect(lane, &QListView::clicked, this, [this, proxy](const QModelIndex& visible) {
+                const auto source = proxy->mapToSource(visible);
+                if (source.isValid()) {
+                    table_->selectionModel()->setCurrentIndex(source,
+                        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                }
+            });
+            laneViews_[i] = lane;
+            laneModels_[i] = proxy;
+            column->addWidget(lane, 1);
+            layout->addWidget(pane, 1);
+        }
+        projectViews_->addWidget(board);
+    }
+
+    void refreshBoardLanes()
+    {
+        if (!laneViews_[0]) return;
+        const auto* selected = table_->selectionModel();
+        const auto row = selected->currentIndex().row();
+        const auto current = row >= 0 && selected->isRowSelected(row, {})
+            ? model_->index(row, 0) : QModelIndex();
+        const std::array titles{QStringLiteral("待开发"), QStringLiteral("待交付"), QStringLiteral("已完成")};
+        for (std::size_t i = 0; i < laneViews_.size(); ++i) {
+            laneHeaders_[i]->setText(QStringLiteral("%1 · 当前 %2 项").arg(titles[i]).arg(laneModels_[i]->projectCount()));
+            const auto projected = laneModels_[i]->mapFromSource(current);
+            auto* selection = laneViews_[i]->selectionModel();
+            if (projected.isValid()) {
+                selection->setCurrentIndex(projected, QItemSelectionModel::ClearAndSelect);
+            } else {
+                selection->clear();
+            }
+        }
+    }
+
+    std::optional<std::int64_t> selectedReceipt() const
+    {
+        const auto id = receiptFilter_->currentData().toLongLong();
+        return id > 0 ? std::optional<std::int64_t>(id) : std::nullopt;
+    }
+
+    void updateReceiptFilter(const std::vector<IntakeReceiptBatch>& options)
+    {
+        const qlonglong id = receiptFilter_->currentData().toLongLong();
+        QList<QPair<qlonglong, QString>> entries;
+        for (auto iter = options.rbegin(); iter != options.rend(); ++iter) {
+            entries.append({static_cast<qlonglong>(iter->id), decode(iter->label)});
+        }
+        if (id > 0 && std::none_of(entries.begin(), entries.end(), [id](const auto& e) {
+                return e.first == id;
+            })) {
+            entries.append({id, QStringLiteral("回执 #%1（暂不可用）").arg(id)});
+        }
+        bool same = receiptFilter_->count() == entries.size() + 1;
+        for (qsizetype i = 0; same && i < entries.size(); ++i) {
+            const auto row = static_cast<int>(i) + 1;
+            same = receiptFilter_->itemData(row).toLongLong() == entries[i].first &&
+                receiptFilter_->itemText(row) == entries[i].second;
+        }
+        if (!same) {
+            const QSignalBlocker block(receiptFilter_);
+            receiptFilter_->clear();
+            receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
+            for (const auto& [key, label] : entries) receiptFilter_->addItem(label, key);
+            receiptFilter_->setCurrentIndex(std::max(0, receiptFilter_->findData(id)));
+        }
+        receiptFilter_->setVisible(!entries.empty());
+    }
+
+    void reload()
+    {
+        const int selectedFilter = filter_->currentIndex();
+        std::optional<Status> status;
+        if (selectedFilter > 0) {
+            status = statuses[selectedFilter - 1];
+        }
+        try {
+            render(store_.listProjects(search_->text().trimmed().toUtf8().toStdString(), status,
+                                       archivedView(), selectedReceipt()));
+        } catch (const std::exception& error) {
+            showError(this, QStringLiteral("无法刷新项目清单"), error);
+        }
+    }
+
+    void render(ProjectListing listing)
+    {
+        updateReceiptFilter(listing.receiptOptions);
+        auto* selectionModel = table_->selectionModel();
+        std::unordered_set<std::int64_t> selectedIds;
+        for (const auto& index : selectionModel->selectedRows()) {
+            selectedIds.insert(model_->projectAt(index.row())->id);
+        }
+        const auto* current = model_->projectAt(selectionModel->currentIndex().row());
+        const auto currentId = current ? current->id : 0;
+        const int topRow = table_->rowAt(0);
+        const auto* top = model_->projectAt(topRow);
+        const auto topId = top ? top->id : 0;
+        const int topOffset = top ? table_->rowViewportPosition(topRow) : 0;
+        const int previousScroll = table_->verticalScrollBar()->value();
+
+        {
+            const QSignalBlocker blockSelection(selectionModel);
+            model_->replace(std::move(listing.projects), selectedReceipt());
+            QItemSelection restored;
+            QModelIndex firstSelected;
+            QModelIndex currentIndex;
+            QModelIndex topIndex;
+            for (int row = 0; row < model_->rowCount(); ++row) {
+                const auto id = model_->projectAt(row)->id;
+                const auto index = model_->index(row, 0);
+                if (selectedIds.contains(id)) {
+                    restored.select(index, index);
+                    if (!firstSelected.isValid()) {
+                        firstSelected = index;
+                    }
+                }
+                if (id == currentId) {
+                    currentIndex = index;
+                }
+                if (id == topId) {
+                    topIndex = index;
+                }
+            }
+            selectionModel->select(restored, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            selectionModel->setCurrentIndex(currentIndex.isValid() ? currentIndex : firstSelected,
+                                            QItemSelectionModel::NoUpdate);
+            if (topIndex.isValid()) {
+                table_->scrollTo(topIndex, QAbstractItemView::PositionAtTop);
+                const int offset = table_->rowViewportPosition(topIndex.row()) - topOffset;
+                table_->verticalScrollBar()->setValue(table_->verticalScrollBar()->value() + offset);
+            } else {
+                table_->verticalScrollBar()->setValue(previousScroll);
+            }
+        }
+
+        QStringList counts;
+        const auto total = std::accumulate(listing.statusCounts.begin(), listing.statusCounts.end(), 0);
+        counts.append(QStringLiteral("共 %1 项").arg(total));
+        for (std::size_t i = 0; i < statuses.size(); ++i) {
+            counts.append(QStringLiteral("%1 %2").arg(statusName(statuses[i])).arg(listing.statusCounts[i]));
+        }
+        counts_->setText(counts.join(QStringLiteral("  ·  ")));
+        if (listing.receiptWarnings != 0) {
+            counts_->setText(counts_->text() + QStringLiteral("  ·  有收件回执无法核实，保留已确认的批次依据"));
+        }
+        updateDetails();
+    }
+
+    void updateDetails()
+    {
+        refreshBoardLanes();
+        const auto* selectionModel = table_->selectionModel();
+        const auto rows = selectionModel->selectedRows();
+        selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
+        target_->setEnabled(false);
+        apply_->setEnabled(false);
+        archiveAction_->setText(archivedView() ? QStringLiteral("恢复所选项目") : QStringLiteral("归档所选项目"));
+        archiveAction_->setEnabled(false);
+        if (rows.isEmpty()) {
+            details_->setText(QStringLiteral("选择项目查看摘要。按 Ctrl 或 Shift 可选择多项。"));
+            return;
+        }
+
+        const auto focusedRow = selectionModel->currentIndex().row();
+        const bool currentSelected = focusedRow >= 0 && selectionModel->isRowSelected(focusedRow, {});
+        const auto& project = *model_->projectAt(currentSelected ? focusedRow : rows.first().row());
+        QStringList details{decode(project.name), statusName(project.status)};
+        if (!project.batchName.empty()) {
+            details.append(QStringLiteral("批次  %1").arg(decode(project.batchName)));
+        }
+        if (!project.dueDate.empty()) {
+            details.append(QStringLiteral("截止  %1").arg(decode(project.dueDate)));
+        }
+        if (project.originalSiteBinding) {
+            const auto& binding = *project.originalSiteBinding;
+            details.append(QStringLiteral("这是家任务编号  %1").arg(decode(binding.taskId)));
+            details.append(QStringLiteral("绑定账号  %1").arg(decode(binding.accountUsername)));
+        }
+        if (project.originalSiteBatch) {
+            const auto& batch = *project.originalSiteBatch;
+            details.append(QStringLiteral("原站批次  %1（%2）· 共 %3 项")
+                .arg(decode(batch.label), decode(batch.id)).arg(static_cast<qlonglong>(batch.total)));
+        }
+        if (!project.receiptBatches.empty()) {
+            QStringList receiptSummaries;
+            const auto visibleCount = std::min<std::size_t>(project.receiptBatches.size(), 4);
+            for (std::size_t i = 0; i < visibleCount; ++i) {
+                const auto& batch = project.receiptBatches[i];
+                receiptSummaries.append(QStringLiteral("#%1 共 %2 项")
+                    .arg(static_cast<qlonglong>(batch.id)).arg(static_cast<qlonglong>(batch.total)));
+            }
+            if (visibleCount < project.receiptBatches.size()) receiptSummaries.append(QStringLiteral("…"));
+            details.append(QStringLiteral("收件回执  ") + receiptSummaries.join(QStringLiteral("、")));
+        }
+
+        bool blocked = false;
+        for (const auto& index : rows) {
+            blocked = blocked || model_->projectAt(index.row())->blocked;
+        }
+        if (blocked) {
+            details.append(QStringLiteral("所选项目中有工作目录需要恢复的项目。"));
+        } else if (rows.size() > 500) {
+            details.append(QStringLiteral("一次最多更新 500 项。"));
+        } else if (!searchTimer_.isActive()) {
+            target_->setEnabled(store_.canEdit() && !archivedView());
+            apply_->setEnabled(store_.canEdit() && !archivedView());
+            archiveAction_->setEnabled(store_.canEdit());
+        }
+        details_->setText(details.join(u'\n'));
+    }
+
+    void applyStatus()
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (!store_.canEdit() || archivedView() || searchTimer_.isActive() || rows.isEmpty() || rows.size() > 500) {
+            return;
+        }
+        const auto target = statuses[target_->currentIndex()];
+        std::vector<std::int64_t> selectedIds;
+        std::vector<std::int64_t> deliveredIds;
+        selectedIds.reserve(rows.size());
+        for (const auto& index : rows) {
+            const auto& project = *model_->projectAt(index.row());
+            if (project.blocked) {
+                return;
+            }
+            selectedIds.push_back(project.id);
+            if (project.status == Status::delivered) {
+                deliveredIds.push_back(project.id);
+            }
+        }
+        if (!deliveredIds.empty()) {
+            const auto answer = QMessageBox::question(this, QStringLiteral("重设已交付项目状态"),
+                QStringLiteral("将选中的 %1 个项目设为「%2」？其中 %3 个项目已交付。\n\n"
+                               "继续操作会清除当前的交付确认，历史交付记录保留。")
+                    .arg(selectedIds.size()).arg(statusName(target)).arg(deliveredIds.size()),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (answer != QMessageBox::Yes) {
+                return;
+            }
+        }
+
+        try {
+            store_.setProjectStatus(selectedIds, target, deliveredIds);
+        } catch (const std::exception& error) {
+            showError(this, QStringLiteral("批量状态未更新"), error);
+            return;
+        }
+        searchTimer_.stop();
+        reload();
+        message_->setText(QStringLiteral("已在本窗口将 %1 个项目设为「%2」。")
+            .arg(selectedIds.size()).arg(statusName(target)));
+    }
+
+    void applyArchive()
+    {
+        if (!archiveAction_->isEnabled() || !store_.canEdit() || searchTimer_.isActive()) {
+            return;
+        }
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.isEmpty() || rows.size() > 500) {
+            return;
+        }
+        std::vector<std::int64_t> ids;
+        ids.reserve(rows.size());
+        for (const auto& index : rows) {
+            const auto* project = model_->projectAt(index.row());
+            if (!project || project->blocked) return;
+            ids.push_back(project->id);
+        }
+        const bool archive = !archivedView();
+        try {
+            store_.setProjectArchived(ids, archive);
+        } catch (const std::exception& error) {
+            showError(this, QStringLiteral("未能更新归档状态"), error);
+            return;
+        }
+        reload();
+        message_->setText(archive ? QStringLiteral("已在本窗口归档 %1 个项目。").arg(ids.size())
+                                  : QStringLiteral("已在本窗口恢复 %1 个项目。").arg(ids.size()));
+    }
+
+    ProjectStore store_;
+    QTimer searchTimer_;
+    QSettings settings_{QSettings::IniFormat, QSettings::UserScope,
+                        QStringLiteral("WorkBox"), QStringLiteral("CppPrototype")};
+    QTimer scaleTimer_;
+    QFont baseFont_;
+    int baseRowHeight_{};
+    int activeScale_{defaultFontScale};
+    QSlider* scale_{};
+    QLabel* scalePreview_{};
+    QLineEdit* search_{};
+    QComboBox* filter_{};
+    QComboBox* archiveFilter_{};
+    QComboBox* receiptFilter_{};
+    QComboBox* view_{};
+    QStackedWidget* projectViews_{};
+    std::array<QLabel*, 3> laneHeaders_{};
+    std::array<QListView*, 3> laneViews_{};
+    std::array<ProjectLaneModel*, 3> laneModels_{};
+    QLabel* counts_{};
+    QTableView* table_{};
+    ProjectModel* model_{};
+    QLabel* selected_{};
+    QLabel* details_{};
+    QComboBox* target_{};
+    QPushButton* apply_{};
+    QPushButton* archiveAction_{};
+    QLabel* message_{};
+};
+}
+
+namespace workbox::prototype {
+
+std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source)
+{
+    return std::make_unique<PrototypeWindow>(source);
+}
+
+}  // namespace workbox::prototype

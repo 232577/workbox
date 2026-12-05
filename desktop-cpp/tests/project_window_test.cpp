@@ -1,0 +1,570 @@
+#include "prototype_window.hpp"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QElapsedTimer>
+#include <QFontDatabase>
+#include <QItemSelectionModel>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListView>
+#include <QPersistentModelIndex>
+#include <QPushButton>
+#include <QScrollBar>
+#include <QSettings>
+#include <QSignalSpy>
+#include <QSlider>
+#include <QStringList>
+#include <QTableView>
+#include <QTest>
+#include <QTemporaryDir>
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+
+void check(bool condition, const char* message)
+{
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+bool containsLabel(QWidget& window, const QString& text)
+{
+    for (const auto* label : window.findChildren<QLabel*>()) {
+        if (label->text() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<class Widget>
+Widget& control(QWidget& window, const QString& accessibleName)
+{
+    for (auto* widget : window.findChildren<Widget*>()) {
+        if (widget->accessibleName() == accessibleName) {
+            return *widget;
+        }
+    }
+    throw std::runtime_error("Missing prototype control.");
+}
+
+void clickProject(QTableView& table, int row, Qt::KeyboardModifiers modifiers)
+{
+    const auto cell = table.model()->index(row, 0);
+    const auto rectangle = table.visualRect(cell);
+    check(!rectangle.isEmpty(), "Could not reach the project row.");
+    QTest::mouseClick(table.viewport(), Qt::LeftButton, modifiers, rectangle.center());
+}
+
+std::filesystem::path nativePath(const QString& path)
+{
+#ifdef _WIN32
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::path(path.toStdString());
+#endif
+}
+
+void testWindow(const std::filesystem::path& source)
+{
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    QApplication::processEvents();
+    std::cout << "In-process window creation and first render: "
+              << elapsed.nsecsElapsed() / 1e6 << " ms\n";
+
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    auto& filter = control<QComboBox>(*window, QStringLiteral("按状态筛选"));
+    auto* apply = window->findChild<QPushButton*>();
+    check(apply && apply->text() == QStringLiteral("更新所选项目"), "Missing apply button.");
+    check(table.model()->rowCount() == 700, "The window did not show all 700 active projects.");
+    check(!apply->isEnabled(), "Apply must be disabled with no selection.");
+
+    search.setText(QStringLiteral("aLpHa"));
+    QTest::qWait(250);
+    check(table.model()->rowCount() == 1, "Search did not filter to the fixture row.");
+    check(table.model()->headerData(5, Qt::Horizontal).toString() == QStringLiteral("建项批次总数") &&
+              table.model()->index(0, 5).data().toLongLong() == 701,
+          "The batch total should count all eligible members, not the one visible search result.");
+    search.clear();
+    filter.setCurrentIndex(2);
+    check(table.model()->rowCount() == 175, "The status filter did not show all 175 active rows.");
+    filter.setCurrentIndex(0);
+    check(table.model()->rowCount() == 700, "Clearing filters did not restore all rows.");
+
+    clickProject(table, 0, Qt::NoModifier);
+    check(containsLabel(*window, QStringLiteral("匿名测试百分比%\n开发中\n批次  Sample 测试批次")),
+          "A project without an active binding must not show an original-site task.");
+    clickProject(table, 1, Qt::ControlModifier);
+    check(containsLabel(*window, QStringLiteral("已选 2 项")), "Ctrl multi-selection failed.");
+    clickProject(table, 0, Qt::NoModifier);
+    clickProject(table, 1, Qt::ShiftModifier);
+    check(containsLabel(*window, QStringLiteral("已选 2 项")), "Shift range selection failed.");
+    check(containsLabel(*window, QStringLiteral("匿名测试待交件\n待交付\n批次  Sample 测试批次\n"
+                                                "截止  2026-12-10\n这是家任务编号  202\n绑定账号  fixture-material")),
+          "The focused project summary did not show its saved original-site binding.");
+
+    check(apply->isEnabled(), "Valid selected projects should be actionable.");
+    search.setText(QStringLiteral("　aLpHa　"));
+    check(!apply->isEnabled(), "A pending search must make the old selection ineligible for a batch.");
+    QTest::qWait(250);
+    check(table.model()->rowCount() == 1, "Search must trim surrounding full-width spaces.");
+    check(!apply->isEnabled(), "Rows hidden by the search must remain ineligible.");
+    search.clear();
+    filter.setCurrentIndex(2);
+    filter.setCurrentIndex(0);
+    clickProject(table, 0, Qt::NoModifier);
+    clickProject(table, 1, Qt::ShiftModifier);
+
+    QTest::mouseClick(apply, Qt::LeftButton);
+    check(containsLabel(*window, QStringLiteral("已在本窗口将 2 个项目设为「待开发」。")),
+          "The batch action did not report success.");
+    check(containsLabel(*window, QStringLiteral("已选 2 项")), "Batch refresh lost the visible selection.");
+    for (const auto& row : table.selectionModel()->selectedRows()) {
+        check(table.model()->index(row.row(), 1).data().toString() == QStringLiteral("待开发"),
+              "The batch action skipped a selected row.");
+    }
+    QApplication::processEvents();
+    const auto screenshotPath = qEnvironmentVariable("WORKBOX_CPP_TEST_SCREENSHOT");
+    if (!screenshotPath.isEmpty()) {
+        check(window->grab().save(screenshotPath), "Unable to save the native Qt screenshot.");
+    }
+
+    filter.setCurrentIndex(1);
+    auto* selection = table.selectionModel();
+    const auto* model = table.model();
+    const QItemSelection batch(model->index(0, 0), model->index(119, model->columnCount() - 1));
+    selection->select(batch, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    filter.setCurrentIndex(0);
+    auto& target = control<QComboBox>(*window, QStringLiteral("设置选中项目的状态"));
+    std::array<double, 6> samples{};
+    for (std::size_t run = 0; run < samples.size(); ++run) {
+        target.setCurrentIndex(run % 2 == 0 ? 2 : 0);
+        elapsed.restart();
+        apply->click();
+        QApplication::processEvents();
+        samples[run] = elapsed.nsecsElapsed() / 1e6;
+        check(selection->selectedRows().size() == 120, "Batch refresh lost part of 120 selected projects.");
+        const auto expected = target.currentText();
+        for (const auto& row : selection->selectedRows()) {
+            check(model->index(row.row(), 1).data().toString() == expected,
+                  "The 120-project batch skipped a selected row.");
+        }
+    }
+    auto& archiveFilter = control<QComboBox>(*window, QStringLiteral("归档范围"));
+    auto& archive = control<QPushButton>(*window, QStringLiteral("归档或恢复所选项目"));
+    search.setText(QStringLiteral("匿名测试已交件"));
+    check(!archive.isEnabled(), "Archive must not act on the previous selection while search is pending.");
+    QTest::qWait(250);
+    check(table.model()->rowCount() == 1, "The delivered fixture should be visible before archive.");
+    clickProject(table, 0, Qt::NoModifier);
+    check(archive.isEnabled(), "A delivered item can be archived without discarding delivery history.");
+    QTest::mouseClick(&archive, Qt::LeftButton);
+    check(table.model()->rowCount() == 0 && !archive.isEnabled(), "Archived item must leave the active list.");
+    archiveFilter.setCurrentIndex(1);
+    check(table.model()->rowCount() == 1, "Archived view must include the same searched project.");
+    clickProject(table, 0, Qt::NoModifier);
+    check(archive.isEnabled() && !apply->isEnabled(), "An archived item allows restore, not direct status changes.");
+    QTest::mouseClick(&archive, Qt::LeftButton);
+    check(table.model()->rowCount() == 0 && !archive.isEnabled(), "Restored item must leave the archived list.");
+    archiveFilter.setCurrentIndex(0);
+    check(table.model()->rowCount() == 1 &&
+          model->index(0,1).data().toString() == QStringLiteral("已交付"),
+          "Restore must return the item with the same delivery status.");
+
+    std::sort(samples.begin(), samples.end());
+    std::cout << "Batch of 120 plus list refresh, median of six: "
+              << (samples[2] + samples[3]) / 2 << " ms\n";
+}
+
+int fullyVisibleFrom(const QTableView& table, int first)
+{
+    int count = 0;
+    for (int row = first; row < table.model()->rowCount(); ++row) {
+        const auto top = table.rowViewportPosition(row);
+        if (top >= table.viewport()->height()) break;
+        if (top >= 0 && top + table.rowHeight(row) <= table.viewport()->height()) ++count;
+    }
+    return count;
+}
+
+void testFontScale(const std::filesystem::path& source)
+{
+    auto settings = [] {
+        return QSettings(QSettings::IniFormat, QSettings::UserScope,
+                         QStringLiteral("WorkBox"), QStringLiteral("CppPrototype"));
+    };
+    const auto key = QStringLiteral("appearance/fontScale");
+    {
+        auto invalid = settings();
+        invalid.setValue(key, QStringLiteral("not-a-scale"));
+        invalid.sync();
+    }
+    auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    QApplication::processEvents();
+    auto& scale = control<QSlider>(*window, QStringLiteral("界面字号"));
+    auto& preview = control<QLabel>(*window, QStringLiteral("字号预览"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    check(scale.minimum() == 85 && scale.maximum() == 110 && scale.singleStep() == 1
+              && scale.value() == 100,
+          "The continuous slider did not recover from an invalid saved value.");
+    auto* model = table.model();
+    table.selectRow(230);
+    table.scrollTo(model->index(220, 0), QAbstractItemView::PositionAtTop);
+    table.verticalScrollBar()->setValue(table.verticalScrollBar()->value() + 2);
+    const auto top = table.rowAt(0);
+    const auto offset = table.rowViewportPosition(top);
+    const auto previousHeight = table.rowHeight(top);
+    const auto visible = fullyVisibleFrom(table, top);
+    const auto baseFont = table.font();
+    check(top >= 0 && offset <= 0 && visible > 0, "Anonymous scroll anchor was not available.");
+
+    scale.setSliderDown(true);
+    scale.setValue(97);
+    scale.setValue(91);
+    scale.setValue(85);
+    QTest::qWait(160);
+    check(preview.text() == QStringLiteral("预览 85%"), "Dragging did not preview the final percentage.");
+    check(table.font() == baseFont && table.rowHeight(top) == previousHeight,
+          "Dragging restyled the full project table before release.");
+    check(settings().value(key).toString() == QStringLiteral("not-a-scale"),
+          "While held, the slider must not persist transient values.");
+    scale.setSliderDown(false);
+    QApplication::processEvents();
+    check(settings().value(key).toInt() == 85, "Slider release did not save the final size.");
+    check(table.rowHeight(top) < previousHeight && fullyVisibleFrom(table, top) > visible,
+          "Compact mode did not fully expose more rows in the same window.");
+    check(table.rowAt(0) == top && table.rowViewportPosition(top) == offset,
+          "Font reflow did not preserve the reading position.");
+    check(table.selectionModel()->selectedRows().size() == 1 &&
+          table.selectionModel()->selectedRows().first().row() == 230,
+          "Changing density disturbed project selection.");
+
+    QTest::keyClick(&scale, Qt::Key_End);
+    QTest::qWait(160);
+    check(settings().value(key).toInt() == 110, "The keyboard change did not persist.");
+    QTest::keyClick(&scale, Qt::Key_Left);
+    QTest::keyClick(&scale, Qt::Key_Left);
+    QTest::qWait(160);
+    check(settings().value(key).toInt() == 108, "Single-step keyboard adjustments were lost.");
+    window.reset();
+    window = workbox::prototype::createPrototypeWindow(source);
+    check(control<QSlider>(*window, QStringLiteral("界面字号")).value() == 108,
+          "Reopening the prototype did not restore the saved percentage.");
+}
+
+void testBoardLanes(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    QApplication::processEvents();
+    auto& layouts = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    check(table.isVisible(), "The existing list must remain the initial view.");
+    layouts.setCurrentIndex(1);
+    QTest::qWait(180);
+    const std::array<QListView*, 3> lanes{
+        &control<QListView>(*window, QStringLiteral("待开发列")),
+        &control<QListView>(*window, QStringLiteral("待交付列")),
+        &control<QListView>(*window, QStringLiteral("已完成列")),
+    };
+    check(!table.isVisible(), "Board and table must not occupy the pane together.");
+    const std::array<QString, 3> statuses{QStringLiteral("待开发"), QStringLiteral("待交付"),
+                                         QStringLiteral("已交付")};
+    std::array<int, 3> fullCounts{};
+    for (int row = 0; row < table.model()->rowCount(); ++row) {
+        const auto status = table.model()->index(row, 1).data().toString();
+        if (status == statuses[0] || status == QStringLiteral("开发中")) ++fullCounts[0];
+        else if (status == statuses[1]) ++fullCounts[1];
+        else if (status == statuses[2]) ++fullCounts[2];
+    }
+    std::array<int, 3> fullWidths{};
+    const auto visibleProjects = [](const QListView& lane) {
+        int count = 0;
+        for (int i = 0; i < lane.model()->rowCount(); ++i) {
+            if (lane.model()->index(i, 0).flags().testFlag(Qt::ItemIsSelectable)) ++count;
+        }
+        return count;
+    };
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        check(lanes[i]->isVisible() && visibleProjects(*lanes[i]) == fullCounts[i],
+              "A project should belong to exactly one relevant board lane.");
+        check(lanes[i]->verticalScrollBar()->isVisible() && lanes[i]->verticalScrollBar()->width() == 16,
+              "A populated lane needs the consistent narrow scrollbar.");
+        fullWidths[i] = lanes[i]->viewport()->width();
+    }
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    search.setText(QStringLiteral("匿名测试待交件"));
+    QTest::qWait(300);
+    check(visibleProjects(*lanes[0]) == 0 && visibleProjects(*lanes[1]) == 1 &&
+              visibleProjects(*lanes[2]) == 0,
+          "The board did not share the same search filter.");
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const auto* bar = lanes[i]->verticalScrollBar();
+        check(bar->isVisible() && bar->width() == 16 && !bar->isEnabled()
+                  && lanes[i]->viewport()->width() == fullWidths[i],
+              "Empty and non-scrollable lanes must preserve the gutter.");
+    }
+    auto& ready = *lanes[1];
+    check(ready.model()->rowCount() == 2 && ready.model()->index(0, 0).data().toString() ==
+              QStringLiteral("未分批") &&
+              !ready.model()->index(0, 0).flags().testFlag(Qt::ItemIsSelectable),
+          "A bound project without a verified site batch must stay unassigned.");
+    const auto chosen = ready.model()->index(1, 0);
+    check(!ready.visualRect(chosen).isEmpty(), "The filtered card must be reachable.");
+    QTest::mouseClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(chosen).center());
+    check(containsLabel(*window, QStringLiteral("匿名测试待交件\n待交付\n批次  Sample 测试批次\n"
+                                                "截止  2026-12-10\n这是家任务编号  202\n绑定账号  fixture-material")),
+          "One click on a board row should immediately select the right project detail.");
+    layouts.setCurrentIndex(0);
+    QApplication::processEvents();
+    check(table.isVisible() && table.currentIndex().isValid() &&
+              table.currentIndex().data().toString() == QStringLiteral("匿名测试待交件"),
+          "Switching back to the table did not preserve the selected record.");
+}
+
+void testLaneCompaction(const std::filesystem::path& source, bool scrolled = false)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    control<QComboBox>(*window, QStringLiteral("项目视图")).setCurrentIndex(1);
+    QTest::qWait(180);
+    auto& pending = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& completed = control<QListView>(*window, QStringLiteral("已完成列"));
+    auto* pendingModel = pending.model();
+    int pivot = 2;
+    if (scrolled) {
+        for (int i = 3; i + 3 < pendingModel->rowCount(); ++i) {
+            if (pendingModel->index(i, 0).data().toString().size() > 32 &&
+                    pendingModel->index(i + 1, 0).data().toString().size() < 32) {
+                pivot = i;
+                break;
+            }
+        }
+        check(pivot > 2, "Expected mixed long and short titles in the scroll fixture.");
+    }
+    const QPersistentModelIndex above(pendingModel->index(pivot, 0));
+    const QPersistentModelIndex below(pendingModel->index(pivot + 2, 0));
+    const auto moved = pendingModel->index(pivot + 1, 0);
+    if (scrolled) {
+        pending.scrollTo(above, QAbstractItemView::PositionAtTop);
+        QTest::qWait(50);
+        pending.verticalScrollBar()->setValue(pending.verticalScrollBar()->value() +
+                                               pending.visualRect(above).height() / 2);
+        QTest::qWait(50);
+        check(pending.visualRect(above).top() < 0 && pending.visualRect(above).bottom() >= 0,
+              "The mixed-title reading anchor must be clipped but still visible.");
+    }
+    const auto movedTitle = moved.data().toString();
+    const auto aboveRect = pending.visualRect(above);
+    const auto belowRect = pending.visualRect(below);
+    check(!aboveRect.isEmpty() && !belowRect.isEmpty() && moved.flags().testFlag(Qt::ItemIsSelectable),
+          "Expected a visible project with a row on either side.");
+    const auto movedRect = pending.visualRect(moved);
+    QSignalSpy pendingReset(pendingModel, &QAbstractItemModel::modelReset);
+    QSignalSpy readyReset(ready.model(), &QAbstractItemModel::modelReset);
+    QSignalSpy completedReset(completed.model(), &QAbstractItemModel::modelReset);
+    QSignalSpy removed(pendingModel, &QAbstractItemModel::rowsRemoved);
+    QSignalSpy inserted(ready.model(), &QAbstractItemModel::rowsInserted);
+    QTest::mouseClick(pending.viewport(), Qt::LeftButton, Qt::NoModifier, movedRect.center());
+    control<QComboBox>(*window, QStringLiteral("设置选中项目的状态")).setCurrentIndex(2);
+    QPushButton* apply = nullptr;
+    for (auto* button : window->findChildren<QPushButton*>()) {
+        if (button->text() == QStringLiteral("更新所选项目")) apply = button;
+    }
+    check(apply && apply->isEnabled(), "The chosen project's status should be editable.");
+    QTest::mouseClick(apply, Qt::LeftButton);
+    QTest::qWait(180);
+    check(pendingReset.isEmpty() && readyReset.isEmpty() && completedReset.isEmpty() &&
+              removed.size() == 1 && inserted.size() == 1,
+          "A single project move must not reset the board or reconstruct untouched rows.");
+    check(above.isValid() && below.isValid() && above.row() == pivot && below.row() == pivot + 1 &&
+              pending.visualRect(above) == aboveRect &&
+              pending.visualRect(below).top() == movedRect.top(),
+          "The upper row must not move; the next row must close the gap.");
+    check(ready.currentIndex().isValid() && ready.currentIndex().data().toString() == movedTitle,
+          "The project must land in the destination lane with the correct identity selected.");
+}
+
+void testOriginalLaneGroups(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    control<QComboBox>(*window, QStringLiteral("项目视图")).setCurrentIndex(1);
+    QTest::qWait(180);
+    const auto titles = [](const QListView& lane) {
+        QStringList result;
+        for (int i = 0; i < lane.model()->rowCount(); ++i) {
+            const auto row = lane.model()->index(i, 0);
+            if (!row.flags().testFlag(Qt::ItemIsSelectable)) result.append(row.data().toString());
+        }
+        return result;
+    };
+    auto& pending = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& complete = control<QListView>(*window, QStringLiteral("已完成列"));
+    const auto mainBatch = QStringLiteral("同名批次（orig-61）  共 3 项");
+    const auto secondBatch = QStringLiteral("同名批次（orig-64）  共 1 项");
+    const auto unassigned = QStringLiteral("未分批");
+    const auto groups = titles(pending);
+    check(groups.size() == 3 && groups.contains(mainBatch) && groups.contains(secondBatch) &&
+              groups.contains(unassigned) && titles(ready) == QStringList{mainBatch} &&
+              titles(complete).empty(),
+          "Two named site batches must remain separate and a label without an ID must not join them.");
+    control<QLineEdit>(*window, QStringLiteral("搜索项目")).setText(QStringLiteral("匿名测试待交件"));
+    QTest::qWait(280);
+    check(titles(ready) == QStringList{mainBatch} && ready.model()->rowCount() == 2,
+          "Filtering a site batch to one project must not alter its actual total.");
+}
+
+void testReceiptLaneGroups(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    control<QComboBox>(*window, QStringLiteral("项目视图")).setCurrentIndex(1);
+    QTest::qWait(180);
+    const auto titles = [](const QListView& lane) {
+        QStringList result;
+        for (int i = 0; i < lane.model()->rowCount(); ++i) {
+            const auto row = lane.model()->index(i, 0);
+            if (!row.flags().testFlag(Qt::ItemIsSelectable)) result.append(row.data().toString());
+        }
+        return result;
+    };
+    auto& pending = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    const auto receipt = QStringLiteral("R261205-1  共 3 项");
+    const auto headers = titles(pending);
+    check(headers.size() == 2 && headers.contains(receipt) &&
+              headers.contains(QStringLiteral("Sample 测试批次  共 6 项")) &&
+              pending.model()->rowCount() == 5,
+          "The newer receipt should win by Shanghai intake date; no duplicates or malformed groups.");
+    check(titles(ready) == QStringList{QStringLiteral("Verified site（site-202）  共 1 项")},
+          "An authoritative site batch should not be replaced by a receipt.");
+    control<QLineEdit>(*window, QStringLiteral("搜索项目")).setText(QStringLiteral("Alpha"));
+    QTest::qWait(280);
+    check(titles(pending) == QStringList{receipt} && pending.model()->rowCount() == 2,
+          "Filtering to one receipt member must retain the whole receipt count.");
+    auto& picker = control<QComboBox>(*window, QStringLiteral("收件回执筛选"));
+    check(picker.count() == 3 && picker.itemData(1).toLongLong() == 1 &&
+              picker.itemData(2).toLongLong() == 2,
+          "Verified receipt choices must remain available after search, ordered by intake time.");
+    control<QLineEdit>(*window, QStringLiteral("搜索项目")).clear();
+    picker.setCurrentIndex(2);
+    QTest::qWait(180);
+    check(titles(pending) == QStringList{QStringLiteral("R261204-2  共 1 项")} &&
+              pending.model()->rowCount() == 2 && ready.model()->rowCount() == 0,
+          "Explicitly selecting an overlapping older receipt must filter by its own membership.");
+    picker.setCurrentIndex(1);
+    QTest::qWait(180);
+    check(titles(ready) == QStringList{receipt} && ready.model()->rowCount() == 2,
+          "An explicit receipt should override default site grouping for a verified member.");
+    picker.setCurrentIndex(0);
+    QTest::qWait(180);
+    check(titles(ready) == QStringList{QStringLiteral("Verified site（site-202）  共 1 项")},
+          "Clearing the receipt filter should restore verified site grouping.");
+}
+
+void testRenderTiming(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    QApplication::processEvents();
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& slider = control<QSlider>(*window, QStringLiteral("界面字号"));
+    auto& preview = control<QLabel>(*window, QStringLiteral("字号预览"));
+    check(table.model()->rowCount() == 876, "Expected the standard dense anonymous fixture.");
+    table.selectRow(19);
+    QSignalSpy reset(table.model(), &QAbstractItemModel::modelReset);
+    std::array<double, 48> scroll{};
+    std::array<double, 48> previewOnly{};
+    std::array<double, 48> releasePaint{};
+    QElapsedTimer elapsed;
+    for (std::size_t i = 0; i < scroll.size(); ++i) {
+        const int row = static_cast<int>((i * 37 + 11) % 815);
+        elapsed.restart();
+        table.scrollTo(table.model()->index(row, 0), QAbstractItemView::PositionAtTop);
+        QApplication::processEvents();
+        check(!table.viewport()->grab().isNull(), "Cannot render the visible rows.");
+        scroll[i] = elapsed.nsecsElapsed() / 1e6;
+        check(table.rowAt(0) == row, "Scrolling did not put the target at the viewport origin.");
+        slider.setSliderDown(true);
+        const auto heldFont = table.font();
+        elapsed.restart();
+        slider.setValue(i % 2 == 0 ? 85 : 110);
+        QApplication::processEvents();
+        check(!preview.grab().isNull(), "Cannot render the slider preview.");
+        previewOnly[i] = elapsed.nsecsElapsed() / 1e6;
+        check(table.font() == heldFont, "Dragging the font slider repainted the full table.");
+        elapsed.restart();
+        slider.setSliderDown(false);
+        QApplication::processEvents();
+        check(!table.viewport()->grab().isNull(), "Cannot render the rescaled table.");
+        releasePaint[i] = elapsed.nsecsElapsed() / 1e6;
+        check(table.rowAt(0) == row && table.selectionModel()->selectedRows().size() == 1 &&
+              table.selectionModel()->selectedRows().first().row() == 19,
+              "Font stress changed the scroll anchor or selection.");
+    }
+    check(reset.isEmpty(), "Scroll/zoom must not rebuild the underlying model.");
+    const auto p95 = [](auto samples) {
+        std::sort(samples.begin(), samples.end());
+        return samples[45];
+    };
+    std::cout << "Native 876-row Qt window p95 (offscreen action + paint): scroll " << p95(scroll)
+              << " ms, preview " << p95(previewOnly) << " ms, release " << p95(releasePaint) << " ms\n";
+}
+
+}  // namespace
+
+int main(int argc, char* argv[])
+{
+    QApplication app(argc, argv);
+    try {
+        check(app.arguments().size() >= 2, "Specify an anonymous fixture database.");
+        const QTemporaryDir preferenceRoot;
+        check(preferenceRoot.isValid(), "Cannot create private test preferences.");
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--render-timing-contract")) {
+            testRenderTiming(nativePath(app.arguments().at(2)));
+            return 0;
+        }
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--scrolled-lane-contract")) {
+            testLaneCompaction(nativePath(app.arguments().at(2)), true);
+            return 0;
+        }
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--receipt-lane-contract")) {
+            testReceiptLaneGroups(nativePath(app.arguments().at(2)));
+            return 0;
+        }
+        if (app.arguments().size() == 5 && app.arguments().at(1) == QStringLiteral("--original-site-batch-contract")) {
+            testOriginalLaneGroups(nativePath(app.arguments().at(2)));
+            return 0;
+        }
+        const auto fontPath = qEnvironmentVariable("WORKBOX_CPP_TEST_FONT");
+        if (!fontPath.isEmpty()) {
+            const auto font = QFontDatabase::addApplicationFont(fontPath);
+            check(font >= 0, "Unable to load the capture font.");
+            QApplication::setFont(QFont(QFontDatabase::applicationFontFamilies(font).first(), 9));
+        }
+        const auto source = nativePath(app.arguments().at(1));
+        testWindow(source);
+        testFontScale(source);
+        testBoardLanes(source);
+        testLaneCompaction(source);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
