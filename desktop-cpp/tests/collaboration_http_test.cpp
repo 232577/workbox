@@ -29,6 +29,24 @@ int main(int argc, char** argv)
         submitDelivery(manager, QUrl("http://192.0.2.1:7890"), token, intent, noop, true) ||
         submitDelivery(manager, QUrl("https://test.invalid/path"), token, intent, noop, true)) return 3;
     if (args.size() == 3) {
+        if (args[2] == "--admission") {
+            const auto workspace = QUuid("00000000-0000-0000-0000-000000000090");
+            const auto ignored = [](bool) {};
+            if (checkCollaborationService(manager, destination, token, workspace, ignored) ||
+                checkCollaborationService(manager, destination, token, {}, ignored, true)) return 19;
+            for (const bool expected : {false, false, false, true}) {
+                QEventLoop loop;
+                QTimer::singleShot(6800, &loop, &QEventLoop::quit);
+                std::optional<bool> admitted;
+                if (!checkCollaborationService(manager, destination, token, workspace, [&](bool allowed) {
+                    admitted = allowed;
+                    loop.quit();
+                }, true)) return 20;
+                loop.exec();
+                if (admitted != expected) return 21;
+            }
+            return 0;
+        }
         if (args[2] != "--folder") return 2;
         const auto confirm = [&](RemoteDisposition expected) {
             QEventLoop loop;

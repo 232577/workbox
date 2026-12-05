@@ -158,7 +158,42 @@ def run_folder(executable, persist_blob=None, persist_folder=None):
     print('Native client verified ordinary-file bytes and used the separate folder confirmation route.')
 
 
+def run_capabilities(executable):
+    requests = []
+    workspace = '00000000-0000-0000-0000-000000000090'
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            requests.append((self.path, self.headers.get('Authorization')))
+            case = len(requests)
+            flags = ['delivery-read', 'request-replay', 'zip-delivery', 'folder-delivery']
+            content = json.dumps(dict(workspace=workspace if case != 1 else workspace[:-1] + '1',
+                                      protocol=2 if case == 2 else 1,
+                                      features=flags[:1] if case == 3 else flags)).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}', '--admission'],
+                           timeout=25, check=True)
+        finally:
+            server.shutdown()
+            worker.join(3)
+    assert requests == [('/v1/capabilities', 'Bearer anonymous-fixture-token-2026')] * 4
+    print('Native collaboration preflight rejected an unrelated workspace, version and read-only session.')
+
+
 if __name__ == '__main__':
     executable = Path(sys.argv[1]).resolve(strict=True)
     run(executable)
     run_folder(executable)
+    run_capabilities(executable)

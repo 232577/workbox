@@ -1,11 +1,13 @@
 #include "collaboration_http.hpp"
 
 #include <QCryptographicHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTimer>
 #include <QVariant>
 #include <limits>
@@ -79,6 +81,37 @@ void receive(QNetworkReply* reply, std::function<void(int, bool, const QByteArra
         completed(status, valid, *buffer);
     });
 }
+}
+
+bool checkCollaborationService(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                               const QUuid& workspace, std::function<void(bool)> completed, bool allowTestLoopback)
+{
+    if (!validDestination(base, token, allowTestLoopback) || workspace.isNull() || !completed)
+        return false;
+    auto request = authorized(base, token, QStringLiteral("/v1/capabilities"), QStringLiteral("application/json"));
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+    request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
+    receive(manager.get(request), [workspace, completed = std::move(completed)](int, bool valid, const QByteArray& body) {
+        const auto object = valid ? QJsonDocument::fromJson(body).object() : QJsonObject{};
+        if (object.value("protocol").toInteger(-1) != 1 ||
+            object.value("workspace").toString() != workspace.toString(QUuid::WithoutBraces) ||
+            !object.value("features").isArray()) {
+            completed(false);
+            return;
+        }
+        const auto features = object.value("features").toArray();
+        QSet<QString> known;
+        for (const auto& feature : features) {
+            if (!feature.isString()) {
+                completed(false);
+                return;
+            }
+            known.insert(feature.toString());
+        }
+        completed(known.contains(QStringLiteral("delivery-read")) && known.contains(QStringLiteral("request-replay")) &&
+                  known.contains(QStringLiteral("zip-delivery")) && known.contains(QStringLiteral("folder-delivery")));
+    });
+    return true;
 }
 
 bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,

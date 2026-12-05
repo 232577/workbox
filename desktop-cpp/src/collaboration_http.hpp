@@ -25,6 +25,12 @@ struct DeliveryResult {
     std::optional<qint64> event;
 };
 
+// Read-only, in-session preflight. A foreign workspace or incomplete service
+// never authorizes sending locally retained work.
+bool checkCollaborationService(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                               const QUuid& workspace, std::function<void(bool)> completed,
+                               bool allowTestLoopback = false);
+
 // The caller owns the network manager and cert policy. UI use is asynchronous.
 // Bad configuration or invalid request is rejected without making a request.
 bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
