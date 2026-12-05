@@ -68,6 +68,24 @@ QString statusName(Status status)
     return {};
 }
 
+QString syncStatusLabel(SyncState state, bool compact = false)
+{
+    switch (state) {
+    case SyncState::pending: return compact ? QStringLiteral("待同步") : QStringLiteral("本机已保存，待在线确认");
+    case SyncState::applied: return compact ? QStringLiteral("已同步") : QStringLiteral("在线已确认");
+    case SyncState::review: return compact ? QStringLiteral("待核对") : QStringLiteral("在线未确认，待核对");
+    case SyncState::absent: return {};
+    }
+    return {};
+}
+
+QString withSyncStatus(QString title, SyncState state)
+{
+    const auto label = syncStatusLabel(state, true);
+    if (!label.isEmpty()) title += QStringLiteral(" · ") + label;
+    return title;
+}
+
 QString decode(const std::string& value)
 {
     return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
@@ -115,15 +133,17 @@ public:
         if (role == Qt::ToolTipRole && index.column() == 0) {
             return QStringLiteral("<qt>%1</qt>").arg(decode(project->name).toHtmlEscaped());
         }
+        if (role == Qt::ToolTipRole && index.column() == 1)
+            return syncStatusLabel(project->collaboration);
         if (role == Qt::ToolTipRole && index.column() == 5) {
             return QStringLiteral("本地建项批次的全部未删除项目，包含归档项目；不受搜索或状态筛选影响。");
         }
-        if (role != Qt::DisplayRole) {
+        if (role != Qt::DisplayRole && (role != Qt::AccessibleTextRole || index.column() != 1)) {
             return {};
         }
         switch (index.column()) {
         case 0: return decode(project->name);
-        case 1: return statusName(project->status);
+        case 1: return withSyncStatus(statusName(project->status), project->collaboration);
         case 2: return decode(project->batchName);
         case 3: return decode(project->dueDate);
         case 4: return project->urgent ? QStringLiteral("是") : QString();
@@ -180,7 +200,7 @@ public:
             if (role == Qt::ToolTipRole) return QStringLiteral("批次总数不随当前筛选变化。");
             return {};
         }
-        if (role == Qt::DisplayRole) return entry.title;
+        if (role == Qt::DisplayRole || role == Qt::AccessibleTextRole) return entry.title;
         if (role == Qt::ToolTipRole) return QStringLiteral("<qt>%1</qt>").arg(entry.title.toHtmlEscaped());
         return {};
     }
@@ -269,7 +289,7 @@ private:
         const auto appendProject = [this, &mapping, &next](int sourceRow) {
             const auto& project = *source_.projectAt(sourceRow);
             mapping[sourceRow] = static_cast<int>(next.size());
-            next.push_back({sourceRow, decode(project.name), project.id, {}});
+            next.push_back({sourceRow, withSyncStatus(decode(project.name), project.collaboration), project.id, {}});
         };
         for (int i = 0; i < source_.rowCount(); ++i) {
             const auto& p = *source_.projectAt(i);
@@ -394,7 +414,7 @@ public:
         table_->setAlternatingRowColors(true);
         table_->setWordWrap(false);
         table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-        table_->setColumnWidth(1, 84);
+        table_->setColumnWidth(1, 118);
         table_->setColumnWidth(2, 128);
         table_->setColumnWidth(3, 104);
         table_->setColumnWidth(4, 56);
@@ -746,12 +766,8 @@ private:
         const bool currentSelected = focusedRow >= 0 && selectionModel->isRowSelected(focusedRow, {});
         const auto& project = *model_->projectAt(currentSelected ? focusedRow : rows.first().row());
         QStringList details{decode(project.name), statusName(project.status)};
-        switch (project.collaboration) {
-        case SyncState::pending: details.append(QStringLiteral("本机已保存，待在线确认")); break;
-        case SyncState::applied: details.append(QStringLiteral("在线已确认")); break;
-        case SyncState::review: details.append(QStringLiteral("在线未确认，待核对")); break;
-        case SyncState::absent: break;
-        }
+        const auto sync = syncStatusLabel(project.collaboration);
+        if (!sync.isEmpty()) details.append(sync);
         if (!project.batchName.empty()) {
             details.append(QStringLiteral("批次  %1").arg(decode(project.batchName)));
         }

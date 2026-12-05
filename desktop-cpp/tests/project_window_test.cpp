@@ -562,6 +562,22 @@ void testCollaborationState(const std::filesystem::path& source, const QString& 
     const auto pending = QStringLiteral("本机已保存，待在线确认");
     const auto applied = QStringLiteral("在线已确认");
     const auto review = QStringLiteral("在线未确认，待核对");
+    const auto shortState = status == QStringLiteral("pending") ? QStringLiteral("待同步")
+        : status == QStringLiteral("applied") ? QStringLiteral("已同步")
+        : status == QStringLiteral("review") ? QStringLiteral("待核对") : QString();
+    const auto suffix = shortState.isEmpty() ? QString() : QStringLiteral(" · ") + shortState;
+    const auto statusCell = table.model()->index(0, 1);
+    check(statusCell.data().toString() == QStringLiteral("已交付") + suffix,
+          "The list should keep local status and display the current synchronization state.");
+    check(statusCell.data(Qt::AccessibleTextRole) == statusCell.data(),
+          "Assistive tools must read the same synchronization state.");
+    auto& layouts = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    layouts.setCurrentIndex(1);
+    auto& completed = control<QListView>(*window, QStringLiteral("已完成列"));
+    check(completed.model()->rowCount() == 1 &&
+            completed.model()->index(0, 0).data().toString() == QStringLiteral("匿名测试已交件") + suffix,
+          "The board should show only one card with the same current state.");
+    layouts.setCurrentIndex(0);
     for (const auto& pair : {qMakePair(QStringLiteral("pending"),pending),
                              qMakePair(QStringLiteral("applied"),applied),
                              qMakePair(QStringLiteral("review"),review)}) {
