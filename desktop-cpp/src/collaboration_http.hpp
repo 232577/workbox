@@ -1,0 +1,34 @@
+#pragma once
+
+#include <QByteArray>
+#include <QUuid>
+#include <QUrl>
+#include <functional>
+#include <optional>
+
+class QNetworkAccessManager;
+
+namespace workbox::prototype {
+
+struct DeliveryIntent {
+    QUuid request;
+    QUuid project;
+    qint64 expectedRevision;
+    QByteArray digest;
+};
+
+enum class RemoteDisposition { applied, conflict, missing, review, unverified };
+
+struct DeliveryResult {
+    RemoteDisposition disposition;
+    std::optional<qint64> revision;
+    std::optional<qint64> event;
+};
+
+// The caller owns the network manager and cert policy. UI use is asynchronous.
+// Bad configuration or invalid request is rejected without making a request.
+bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                    const DeliveryIntent& intent, std::function<void(DeliveryResult)> completed,
+                    bool allowTestLoopback = false);
+
+} // namespace workbox::prototype

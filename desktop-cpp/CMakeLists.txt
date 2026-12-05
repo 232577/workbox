@@ -77,7 +77,15 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py"
                 --test "$<TARGET_FILE:project_store_test>" --verify-native-save)
     if(WORKBOX_CPP_BUILD_GUI)
-        find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
+        find_package(Qt6 6.8 REQUIRED COMPONENTS Test Network)
+        add_executable(collaboration_http_test tests/collaboration_http_test.cpp src/collaboration_http.cpp)
+        target_include_directories(collaboration_http_test PRIVATE src)
+        target_compile_features(collaboration_http_test PRIVATE cxx_std_20)
+        target_link_libraries(collaboration_http_test PRIVATE Qt6::Network)
+        add_test(NAME cpp_collaboration_http_contract
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_collaboration_http.py"
+                    "$<TARGET_FILE:collaboration_http_test>")
+        set_tests_properties(cpp_collaboration_http_contract PROPERTIES TIMEOUT 30)
         add_executable(delivery_transaction_bridge_test experiments/delivery_transaction_bridge_test.cpp src/delivery_queue.cpp)
         target_include_directories(delivery_transaction_bridge_test PRIVATE src)
         target_compile_features(delivery_transaction_bridge_test PRIVATE cxx_std_20)
