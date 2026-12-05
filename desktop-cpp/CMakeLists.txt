@@ -2,7 +2,18 @@ cmake_minimum_required(VERSION 3.24)
 project(WorkBoxCppPrototype LANGUAGES CXX)
 
 option(WORKBOX_CPP_BUILD_GUI "Build the Qt Widgets prototype" ON)
+option(WORKBOX_CPP_LIBARCHIVE_PROBE "Build an isolated read-only ZIP dependency probe" OFF)
 include(CTest)
+
+if(WORKBOX_CPP_LIBARCHIVE_PROBE)
+    find_package(LibArchive 3.7.4 REQUIRED)
+    add_executable(workbox_libarchive_probe experiments/libarchive_zip_probe_main.cpp)
+    target_compile_features(workbox_libarchive_probe PRIVATE cxx_std_20)
+    target_link_libraries(workbox_libarchive_probe PRIVATE LibArchive::LibArchive)
+    if(MSVC)
+        target_compile_options(workbox_libarchive_probe PRIVATE /utf-8)
+    endif()
+endif()
 
 add_library(workbox_project_store src/project_store.cpp src/zip_source_integrity.cpp)
 target_include_directories(workbox_project_store PUBLIC src)
