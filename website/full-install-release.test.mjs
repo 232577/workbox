@@ -13,7 +13,7 @@ const previousSource = '5ececd9e3bef310bf08f9805aa2cd71b70d55e14';
 test('公开版本与更新说明不显示原站品牌，保留升级与切换说明', async () => {
   const response = await handleRequest(new Request('https://example.com/updates/stable.json'), {});
   const {body, tag_name} = await response.json();
-  assert.equal(tag_name, 'v1.0.0.20261201.1');
+  assert.equal(tag_name, 'v1.0.0.20261205.1');
   for (const copy of [body, documents['/releases.html'], documents['/guide.html']]) {
     assert.doesNotMatch(copy, /这是家/);
   }
@@ -23,19 +23,22 @@ test('公开版本与更新说明不显示原站品牌，保留升级与切换�
 
 test('r1 offers only its full installer; prior r9010 retains its delta', async () => {
   const offer = await (await handleRequest(new Request('https://example.com/updates/stable.json'), {})).json();
-  assert.equal(offer.tag_name, 'v1.0.0.20261201.1');
+  assert.equal(offer.tag_name, 'v1.0.0.20261205.1');
   assert.match(offer.body, /原站页面.*?重新加载/);
   assert.deepEqual(release.deltas, []);
   assert.equal(offer.assets.length, 1);
-  assert.equal(releases[1].tag, 'v1.0.0.20261130.9010');
-  assert.equal(releases[1].deltas[0].from_tag, 'v1.0.0.20261130.9009');
-  assert.equal(releases[1].deltas[0].sha256, '63a963d14f7928f1dc832bfe152fdb205c675604a59842dab6037c1fe1ab40b1');
-  assert.equal(releases[2].sha256, 'c6a0ce73bfb5359da4826829071da023a32da438e1a5d438790a947df3f5aca7');
+  assert.equal(releases[1].tag, 'v1.0.0.20261201.1');
+  assert.match(offer.body, /上方项目位置不变[^。]*下方项目补位/);
+  assert.match(offer.body, /字号可在 85% 至 110%/);
+  assert.equal(releases[2].tag, 'v1.0.0.20261130.9010');
+  assert.equal(releases[2].deltas[0].from_tag, 'v1.0.0.20261130.9009');
+  assert.equal(releases[2].deltas[0].sha256, '63a963d14f7928f1dc832bfe152fdb205c675604a59842dab6037c1fe1ab40b1');
+  assert.equal(releases[3].sha256, 'c6a0ce73bfb5359da4826829071da023a32da438e1a5d438790a947df3f5aca7');
 });
 
 test('当前正式版稳定清单提供校验完整包和当前构建说明', async () => {
-  const tag = 'v1.0.0.20261201.1';
-  const name = 'WorkBox-1.0.0-Setup-x64-20261201-r1.exe';
+  const tag = 'v1.0.0.20261205.1';
+  const name = 'WorkBox-1.0.0-Setup-x64-20261205-r1.exe';
   const response = await handleRequest(new Request('https://example.com/updates/stable.json'), {});
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
@@ -46,7 +49,7 @@ test('当前正式版稳定清单提供校验完整包和当前构建说明', as
   assert.equal(metadata.prerelease, false);
   assert.equal(release.tag, tag);
   assert.equal(release.filename, name);
-  assert.match(metadata.body, /来源提交 0a125c91b6b91dfb44fe63182f2f24c41e86b8d6。/);
+  assert.match(metadata.body, /来源提交 fd7ef72dd431550acabf1d8f22590aa8324bf613。/);
   assert.match(metadata.body, /待开发[^。]*待交付[^。]*已完成[^。]*三栏/);
   assert.match(metadata.body, /同一行[^。]*编号项目/);
   assert.match(metadata.body, /完整安装包/);
@@ -64,12 +67,12 @@ test('当前正式版稳定清单提供校验完整包和当前构建说明', as
   });
 });
 
-test('11月25日r1保留原安装包和匹配增量，全部49项旧目录与下载路径保留', async () => {
+test('11月25日r1保留原安装包和匹配增量，全部50项旧目录与下载路径保留', async () => {
   const { deltas, ...full } = releases.find(item => item.tag === previousR1.tag);
   assert.deepEqual(full, previousR1);
   assert.equal(deltas.length, 2);
-  assert.equal(releases.length, 50);
-  assert.equal(createHash('sha256').update(JSON.stringify(releases.slice(3))).digest('hex'),
+  assert.equal(releases.length, 51);
+  assert.equal(createHash('sha256').update(JSON.stringify(releases.slice(4))).digest('hex'),
     '06dc7cbb67d33398d68767bd82bfcb39a31337c3fbb14d4e40bbb9c8991baab4');
   for (const old of releases.slice(1)) {
     const response = await handleRequest(new Request(`https://example.com/download/${old.filename}`, { method: 'HEAD' }), {},
@@ -104,7 +107,7 @@ test('下载页记录新版来源并保留11月23日r1说明及历史媒体归�
   const r3 = releases.find(item => item.tag === 'v1.0.0.20261126.3');
   assert.ok(history.indexOf(`/download/${r3.filename}`) >= 0);
   assert.ok(history.indexOf(`/download/${r3.filename}`) < history.indexOf(`/download/${r2.filename}`));
-  assert.match(history, /查看 49 个历史安装包/);
+  assert.match(history, /查看 50 个历史安装包/);
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const normalizedNotes = notes.replaceAll('\r\n', '\n');
   assert.doesNotMatch(normalizedNotes, /这是家/);
