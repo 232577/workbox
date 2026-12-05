@@ -88,6 +88,9 @@ void testWindow(const std::filesystem::path& source)
     search.setText(QStringLiteral("aLpHa"));
     QTest::qWait(250);
     check(table.model()->rowCount() == 1, "Search did not filter to the fixture row.");
+    check(table.model()->headerData(5, Qt::Horizontal).toString() == QStringLiteral("建项批次总数") &&
+              table.model()->index(0, 5).data().toLongLong() == 701,
+          "The batch total should count all eligible members, not the one visible search result.");
     search.clear();
     filter.setCurrentIndex(2);
     check(table.model()->rowCount() == 175, "The status filter did not show all 175 active rows.");

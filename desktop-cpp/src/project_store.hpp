@@ -31,6 +31,7 @@ struct Project {
     std::string batchName;
     bool blocked;
     std::optional<OriginalSiteBinding> originalSiteBinding;
+    std::int64_t intakeBatchTotal{};
 };
 
 struct ProjectListing {

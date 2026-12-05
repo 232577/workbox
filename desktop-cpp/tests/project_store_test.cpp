@@ -51,6 +51,16 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     const auto projects = store.listProjects();
     check(projectIds(projects) == std::vector<Id>{2, 3, 1, 8, 4},
           "The list must filter archive/delete/merge and keep priority ordering.");
+    const auto haveFullBatch = [](const ProjectListing& listing) {
+        return !listing.projects.empty() &&
+            std::all_of(listing.projects.begin(), listing.projects.end(), [](const Project& project) {
+                return project.intakeBatchTotal == 6;
+            });
+    };
+    check(haveFullBatch(projects) && haveFullBatch(store.listProjects("Alpha", Status::pending)) &&
+              haveFullBatch(store.listProjects({}, Status::active)) &&
+              haveFullBatch(store.listProjects({}, std::nullopt, true)),
+          "Intake totals include archived and canonical members, without search narrowing or duplicates.");
     const auto& directBinding = projects.projects[1].originalSiteBinding;
     check(directBinding && directBinding->taskId == "202" && directBinding->accountUsername == "fixture-material",
           "The directly linked project must display the saved task and account.");

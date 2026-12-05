@@ -15,10 +15,29 @@ namespace {
 
 constexpr std::array<std::string_view, 4> statusNames{"待开发", "开发中", "待交付", "已交付"};
 
+// Keep local creation-batch totals separate from result filters and any original-site batch.
+// UNION deduplicates paths to the same canonical project and also terminates corrupt cycles.
 constexpr const char* listingSql = R"sql(
-    WITH search(term) AS (SELECT lower(?))
-    SELECT p.id, p.name, p.status, p.urgent, d.due_date, b.name, pb.project_id IS NOT NULL
+    WITH RECURSIVE
+    search(term) AS (SELECT lower(?)),
+    intake_members(batch_id, project_id) AS (
+        SELECT batch_id, id FROM projects
+        UNION
+        SELECT im.batch_id, pm.target_id
+        FROM intake_members im JOIN project_merges pm ON pm.source_id=im.project_id
+    ),
+    intake_totals(batch_id, total) AS (
+        SELECT im.batch_id, COUNT(*)
+        FROM intake_members im JOIN projects valid ON valid.id=im.project_id
+        WHERE NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=valid.id)
+          AND NOT EXISTS (SELECT 1 FROM project_deletions gone
+                          WHERE gone.project_id=valid.id AND gone.deleted_at IS NOT NULL)
+        GROUP BY im.batch_id
+    )
+    SELECT p.id, p.name, p.status, p.urgent, d.due_date, b.name, pb.project_id IS NOT NULL,
+           COALESCE(bt.total, 0)
     FROM projects p JOIN batches b ON b.id=p.batch_id
+    LEFT JOIN intake_totals bt ON bt.batch_id=b.id
     LEFT JOIN project_details d ON d.project_id=p.id
     LEFT JOIN project_deletions x ON x.project_id=p.id
     LEFT JOIN project_change_blocks pb ON pb.project_id=p.id
@@ -302,7 +321,8 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                                        statement.integer(3) != 0, statement.text(4),
                                        statement.text(5), statement.integer(6) != 0,
                                        binding == originalSiteBindings_.end()
-                                           ? std::nullopt : std::optional{binding->second}});
+                                           ? std::nullopt : std::optional{binding->second},
+                                       statement.integer(7)});
         }
     }
     return result;

@@ -85,7 +85,7 @@ public:
 
     int columnCount(const QModelIndex& parent = {}) const override
     {
-        return parent.isValid() ? 0 : 5;
+        return parent.isValid() ? 0 : 6;
     }
 
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override
@@ -94,7 +94,8 @@ public:
             return {};
         }
         const std::array headers{QStringLiteral("项目名称"), QStringLiteral("状态"),
-                                 QStringLiteral("批次"), QStringLiteral("截止日期"), QStringLiteral("加急")};
+                                 QStringLiteral("建项批次"), QStringLiteral("截止日期"), QStringLiteral("加急"),
+                                 QStringLiteral("建项批次总数")};
         return headers[section];
     }
 
@@ -107,6 +108,9 @@ public:
         if (role == Qt::ToolTipRole && index.column() == 0) {
             return QStringLiteral("<qt>%1</qt>").arg(decode(project->name).toHtmlEscaped());
         }
+        if (role == Qt::ToolTipRole && index.column() == 5) {
+            return QStringLiteral("本地建项批次的全部未删除项目，包含归档项目；不受搜索或状态筛选影响。");
+        }
         if (role != Qt::DisplayRole) {
             return {};
         }
@@ -116,6 +120,7 @@ public:
         case 2: return decode(project->batchName);
         case 3: return decode(project->dueDate);
         case 4: return project->urgent ? QStringLiteral("是") : QString();
+        case 5: return QVariant::fromValue(static_cast<qlonglong>(project->intakeBatchTotal));
         default: return {};
         }
     }
@@ -207,6 +212,7 @@ public:
         table_->setColumnWidth(2, 128);
         table_->setColumnWidth(3, 104);
         table_->setColumnWidth(4, 56);
+        table_->setColumnWidth(5, 116);
         table_->verticalHeader()->hide();
         baseRowHeight_ = table_->verticalHeader()->defaultSectionSize();
         table_->verticalHeader()->setMinimumSectionSize(1);
