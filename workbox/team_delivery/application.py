@@ -495,10 +495,12 @@ class IntakeController(QObject):
         self._site_session = None
         self._pair_guard = None
         if gateway is None:
+            from workbox.team_delivery.operation_profile import CONFIG_NAME
             from workbox.team_delivery.qt_site import QtSiteSession, QtSiteGateway
             self._pair_guard = PairGuard()
             self._site_session = QtSiteSession(url, window, pair_guard=self._pair_guard,
-                                               profile_directory=original_site_profile)
+                                               profile_directory=original_site_profile,
+                                               operation_configuration=settings.parent / CONFIG_NAME)
             self._site_session.identity_invalidated.connect(self._original_identity_invalidated)
             self._site_session.restored.connect(self._original_session_loaded)
             self._site_session.saved_login_finished.connect(self._saved_original_login_finished)
