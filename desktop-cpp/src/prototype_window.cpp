@@ -540,6 +540,11 @@ private:
             details.append(QStringLiteral("这是家任务编号  %1").arg(decode(binding.taskId)));
             details.append(QStringLiteral("绑定账号  %1").arg(decode(binding.accountUsername)));
         }
+        if (project.originalSiteBatch) {
+            const auto& batch = *project.originalSiteBatch;
+            details.append(QStringLiteral("原站批次  %1（%2）· 共 %3 项")
+                .arg(decode(batch.label), decode(batch.id)).arg(static_cast<qlonglong>(batch.total)));
+        }
 
         bool blocked = false;
         for (const auto& index : rows) {

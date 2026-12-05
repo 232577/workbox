@@ -186,6 +186,38 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     return 0;
 }
 
+void checkOriginalBatch(const std::filesystem::path& source,
+                        const std::filesystem::path& deleted,
+                        const std::filesystem::path& restored)
+{
+    const auto expect = [](const ProjectListing& list, Id id, const std::string& batchId,
+                           Id total, Id delivered, Id pending) {
+        const auto selected = std::find_if(list.projects.begin(), list.projects.end(), [id](const auto& row) {
+            return row.id == id;
+        });
+        check(selected != list.projects.end() && selected->originalSiteBatch.has_value(),
+              "Missing verified original-site batch membership.");
+        const auto& batch = *selected->originalSiteBatch;
+        check(batch.id == batchId && batch.label == "同名批次" && batch.total == total &&
+                  batch.delivered == delivered && batch.pendingDelivery == pending,
+              "Original-site totals must follow verified identity across filters.");
+    };
+    const ProjectStore store(source);
+    const auto all = store.listProjects();
+    expect(all, 1, "orig-61", 3, 1, 1);
+    expect(all, 3, "orig-61", 3, 1, 1);
+    expect(all, 8, "orig-64", 1, 0, 0);
+    const auto nameOnly = std::find_if(all.projects.begin(), all.projects.end(), [](const auto& row) {
+        return row.id == 2;
+    });
+    check(nameOnly != all.projects.end() && !nameOnly->originalSiteBatch,
+          "An original-site display name cannot create membership without its verified ID.");
+    expect(store.listProjects("Alpha", Status::pending), 1, "orig-61", 3, 1, 1);
+    expect(store.listProjects({}, std::nullopt, true), 5, "orig-61", 3, 1, 1);
+    expect(ProjectStore(deleted).listProjects(), 1, "orig-61", 2, 1, 0);
+    expect(ProjectStore(restored).listProjects(), 1, "orig-61", 3, 1, 1);
+}
+
 }  // namespace
 
 #ifdef _WIN32
@@ -194,6 +226,10 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
     try {
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--original-site-batch-contract") {
+            checkOriginalBatch(argv[2], argv[3], argv[4]);
+            return 0;
+        }
         if (argc == 3 && std::filesystem::path(argv[1]) == "--historical-checkpoint") {
             const std::filesystem::path source(argv[2]);
             ProjectStore historical(source);

@@ -260,6 +260,14 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
             originalSiteBindings_.emplace(bindings.integer(0),
                                           OriginalSiteBinding{bindings.text(1), bindings.text(2)});
         }
+        // Older snapshots can expose task bindings without any site-batch metadata.
+        Statement columns(snapshot, "PRAGMA table_info(original_site_active_projects)");
+        bool haveId = false, haveName = false;
+        while (columns.next()) {
+            haveId = haveId || columns.text(1) == "source_batch_id";
+            haveName = haveName || columns.text(1) == "source_batch_name";
+        }
+        originalSiteBatchColumns_ = haveId && haveName;
     }
 }
 
@@ -307,6 +315,30 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
     if (search.size() > 4000) {
         throw std::invalid_argument("搜索文字过长。");
     }
+    std::unordered_map<std::int64_t, OriginalSiteBatch> siteBatchByProject;
+    if (originalSiteBatchColumns_) {
+        // Match the released board's authoritative active bindings, not title or guessed membership.
+        Statement batches(connection_.get(), R"sql(
+            WITH totals AS (
+                SELECT o.source_batch_id AS batch_id,
+                    MAX(NULLIF(TRIM(o.source_batch_name), '')) AS label,
+                    SUM(d.deleted_at IS NULL) AS total,
+                    SUM(d.deleted_at IS NULL AND p.status='已交付') AS delivered,
+                    SUM(d.deleted_at IS NULL AND p.status='待交付') AS pending
+                FROM original_site_active_projects o JOIN projects p ON p.id=o.active_project_id
+                LEFT JOIN project_deletions d ON d.project_id=p.id
+                WHERE o.source_batch_id!=''
+                GROUP BY o.source_batch_id
+            )
+            SELECT o.active_project_id, t.batch_id, COALESCE(t.label, '原站批次 ' || t.batch_id),
+                t.total, t.delivered, t.pending
+            FROM original_site_active_projects o JOIN totals t ON t.batch_id=o.source_batch_id
+        )sql");
+        while (batches.next()) {
+            siteBatchByProject.emplace(batches.integer(0), OriginalSiteBatch{
+                batches.text(1), batches.text(2), batches.integer(3), batches.integer(4), batches.integer(5)});
+        }
+    }
     Statement statement(connection_.get(), listingSql);
     statement.bind(1, search);
     statement.bind(2, static_cast<std::int64_t>(archivedOnly));
@@ -317,12 +349,15 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
         if (!status || state == *status) {
             const auto id = statement.integer(0);
             const auto binding = originalSiteBindings_.find(id);
+            const auto siteBatch = siteBatchByProject.find(id);
             result.projects.push_back({id, statement.text(1), state,
                                        statement.integer(3) != 0, statement.text(4),
                                        statement.text(5), statement.integer(6) != 0,
                                        binding == originalSiteBindings_.end()
                                            ? std::nullopt : std::optional{binding->second},
-                                       statement.integer(7)});
+                                       statement.integer(7),
+                                       siteBatch == siteBatchByProject.end()
+                                           ? std::nullopt : std::optional{siteBatch->second}});
         }
     }
     return result;

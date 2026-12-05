@@ -22,6 +22,14 @@ struct OriginalSiteBinding {
     std::string accountUsername;
 };
 
+struct OriginalSiteBatch {
+    std::string id;
+    std::string label;
+    std::int64_t total;
+    std::int64_t delivered;
+    std::int64_t pendingDelivery;
+};
+
 struct Project {
     std::int64_t id;
     std::string name;
@@ -32,6 +40,7 @@ struct Project {
     bool blocked;
     std::optional<OriginalSiteBinding> originalSiteBinding;
     std::int64_t intakeBatchTotal{};
+    std::optional<OriginalSiteBatch> originalSiteBatch;
 };
 
 struct ProjectListing {
@@ -61,6 +70,7 @@ private:
     };
     std::unique_ptr<sqlite3, CloseDatabase> connection_;
     bool editable_ = false;
+    bool originalSiteBatchColumns_ = false;
     std::unordered_map<std::int64_t, OriginalSiteBinding> originalSiteBindings_;
 };
 

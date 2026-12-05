@@ -167,6 +167,35 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool) ->
         if verify_native_save:
             verify_round_trip(source)
             verify_archive_round_trip(source)
+            exercise_original_batch_contract(executable, source.parent)
+
+
+def exercise_original_batch_contract(executable: Path, folder: Path) -> None:
+    source = folder / "original-batch.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE original_site_bindings SET source_batch_id='orig-61', "
+                   "source_batch_name='同名批次' WHERE task_id IN ('202','207')")
+        db.execute("UPDATE projects SET status='已交付' WHERE id=5")
+        db.executemany("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage,source_batch_id,source_batch_name)
+            VALUES ('fixture-batch',?,?,?,?,?,?,?)""", [
+            ("205", 5, "匿名已归档", "fixture-archived", "已完成", "orig-61", "同名批次"),
+            ("208", 8, "匿名等待恢复", "fixture-other", "进行中", "orig-64", "同名批次"),
+            ("209", 2, "匿名测试百分比%", "fixture-name-only", "进行中", "", "同名批次"),
+        ])
+    deleted, restored = folder / "original-deleted.db", folder / "original-restored.db"
+    with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(deleted)) as copy:
+        db.backup(copy)
+        with copy:
+            copy.execute("INSERT INTO project_deletions(project_id) VALUES(3)")
+    with closing(sqlite3.connect(deleted)) as db, closing(sqlite3.connect(restored)) as copy:
+        db.backup(copy)
+        with copy:
+            copy.execute("DELETE FROM project_deletions WHERE project_id=3")
+    snapshots = {file: sha256(file.read_bytes()).digest() for file in (source, deleted, restored)}
+    subprocess.run([str(executable), "--original-site-batch-contract", *map(str, snapshots)], check=True)
+    assert all(sha256(file.read_bytes()).digest() == digest for file, digest in snapshots.items())
 
 
 if __name__ == "__main__":
