@@ -317,9 +317,9 @@ void testBoardLanes(const std::filesystem::path& source)
     }
     auto& ready = *lanes[1];
     check(ready.model()->rowCount() == 2 && ready.model()->index(0, 0).data().toString() ==
-              QStringLiteral("Sample 测试批次  共 701 项") &&
+              QStringLiteral("未分批") &&
               !ready.model()->index(0, 0).flags().testFlag(Qt::ItemIsSelectable),
-          "A batch header must keep the full local count and never be treated as a project.");
+          "A bound project without a verified site batch must stay unassigned.");
     const auto chosen = ready.model()->index(1, 0);
     check(!ready.visualRect(chosen).isEmpty(), "The filtered card must be reachable.");
     QTest::mouseClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(chosen).center());
@@ -396,10 +396,10 @@ void testOriginalLaneGroups(const std::filesystem::path& source)
     auto& complete = control<QListView>(*window, QStringLiteral("已完成列"));
     const auto mainBatch = QStringLiteral("同名批次（orig-61）  共 3 项");
     const auto secondBatch = QStringLiteral("同名批次（orig-64）  共 1 项");
-    const auto localBatch = QStringLiteral("Sample 测试批次  共 6 项");
+    const auto unassigned = QStringLiteral("未分批");
     const auto groups = titles(pending);
     check(groups.size() == 3 && groups.contains(mainBatch) && groups.contains(secondBatch) &&
-              groups.contains(localBatch) && titles(ready) == QStringList{mainBatch} &&
+              groups.contains(unassigned) && titles(ready) == QStringList{mainBatch} &&
               titles(complete).empty(),
           "Two named site batches must remain separate and a label without an ID must not join them.");
     control<QLineEdit>(*window, QStringLiteral("搜索项目")).setText(QStringLiteral("匿名测试待交件"));

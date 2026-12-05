@@ -256,7 +256,7 @@ private:
         std::vector<Entry> next;
         std::vector<int> mapping(source_.rowCount(), -1);
         projectCount_ = 0;
-        enum class BatchSource { creation, receipt, original };
+        enum class BatchSource { creation, receipt, original, unassigned };
         std::map<std::pair<BatchSource, std::string>, std::size_t> groupPositions;
         std::vector<Group> groups;
         const auto appendProject = [this, &mapping, &next](int sourceRow) {
@@ -273,10 +273,12 @@ private:
                 continue;
             }
             const auto site = p.originalSiteBatch.has_value();
-            const auto receipt = !site && !p.originalSiteBinding.has_value() && !p.receiptBatches.empty()
+            const bool unassigned = !site && p.originalSiteBinding.has_value();
+            const auto receipt = !site && !unassigned && !p.receiptBatches.empty()
                 ? &p.receiptBatches.back() : nullptr;
             const auto key = site ? std::make_pair(BatchSource::original, p.originalSiteBatch->id)
                 : receipt ? std::make_pair(BatchSource::receipt, std::to_string(receipt->id))
+                : unassigned ? std::make_pair(BatchSource::unassigned, std::string{})
                 : std::make_pair(BatchSource::creation, std::to_string(p.intakeBatchId));
             auto [position, inserted] = groupPositions.emplace(key, groups.size());
             if (inserted) {
@@ -284,8 +286,9 @@ private:
                     ? QStringLiteral("%1（%2）").arg(decode(p.originalSiteBatch->label), decode(p.originalSiteBatch->id))
                     : receipt ? decode(receipt->label) : decode(p.batchName);
                 const auto total = site ? p.originalSiteBatch->total : receipt ? receipt->total : p.intakeBatchTotal;
-                groups.push_back({name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
-                    + QStringLiteral(" 项"),
+                groups.push_back({unassigned ? QStringLiteral("未分批")
+                    : name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
+                        + QStringLiteral(" 项"),
                     std::to_string(static_cast<int>(key.first)) + ":" + key.second, {}});
             }
             groups[position->second].sources.push_back(i);
