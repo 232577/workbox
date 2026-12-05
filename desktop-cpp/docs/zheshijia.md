@@ -41,6 +41,8 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 
 已在 Windows 用 MSVC C++20 编译独立的 `experiments/original_site_profile_probe.cpp`（不接浏览器、不执行动作）。使用 nlohmann/json 3.12.0（MIT），[固定源码](https://github.com/nlohmann/json/tree/55f93686c01528224f448c19128836e7df245f72) 的 `single_include/nlohmann/json.hpp` 与官方发布附件一致，SHA-256 为 `aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63`。构建试验时，将经核验的头文件放在隔离目录的 `include/nlohmann/json.hpp`，给编译器指定该 `include` 目录；不纳入默认构建、不随客户端分发。
 
-编译后运行 `python desktop-cpp/experiments/test_original_site_profile_parity.py <probe.exe> <含 Python 对照提交的仓库>`。用 #178 固定提交对照，151 条输入的接收、拒绝及归一化字段均一致（10 条接收，141 条拒绝）；其中含转义重复键、重复控件 ID、带或不带 BOM、非法 UTF-8、8 KiB 边界和尾随 NUL。这个探针仅验证配置内容，还未验证文件缺失、读取失败或浏览器中的定位和读取。
+使用 `-DWORKBOX_CPP_PROFILE_INCLUDE=<经核验的 include 目录>` 显式构建 `original_site_profile_probe`，CMake 会比对头文件的 SHA-256。默认构建不引入此依赖。运行 `python desktop-cpp/experiments/test_original_site_profile_parity.py <probe.exe> <含 Python 对照提交的仓库>`。对照 #178 的 151 条输入接收、拒绝和归一化字段一致（10 条接收、141 条拒绝）；其中含转义重复键、重复控件 ID、BOM、非法 UTF-8、8 KiB 边界和尾随 NUL。
+
+原生模块还区分配置缺失、有效、无效和无法读取。仅明确缺失时使用默认配置；空路径、目录、读失败以及显式无效配置均不提供网页操作权限。本地功能不变。一次测试操作采用同一份配置，在启动新的网页会话前重新读取。配置模块仍未连接桌面应用或正式站点。
 
 另有混合验收 `experiments/test_original_site_profile_browser.py`：配置从 C++ 探针输出，浏览器沿用 #178 的 Python Qt WebEngine 网关，只连接匿名本机站点。设置 `WORKBOX_PROFILE_PROBE` 为探针路径，`WORKBOX_PROFILE_REFERENCE` 为对照仓库路径，再用有 PySide6 WebEngine 的 Python 执行 `python -m pytest desktop-cpp/experiments/test_original_site_profile_browser.py`。默认、匹配及重复控件各验证刷新和翻页；仅匹配配置实际刷新一次、翻页一次并定位到正确任务编号。本人任务范围独立检查，保留“只看我的”，状态 POST 为零。此验收不代表浏览器已接入 C++ 应用。

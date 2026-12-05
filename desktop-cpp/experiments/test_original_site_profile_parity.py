@@ -64,11 +64,53 @@ def samples():
         yield good[:index] + bytes([mutations.randrange(256)]) + good[index + 1:]
 
 
+def check_windows_share_denial(exe, fixture):
+    if sys.platform != "win32":
+        return
+    from ctypes import WinDLL, get_last_error
+    from ctypes import wintypes
+
+    kernel = WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    open_file.restype = wintypes.HANDLE
+    close_file = kernel.CloseHandle
+    close_file.argtypes = (wintypes.HANDLE,)
+    close_file.restype = wintypes.BOOL
+    handle = open_file(str(fixture), 0x80000000, 0, None, 3, 0x80, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise OSError(get_last_error(), "unable to lock the anonymous fixture")
+    try:
+        locked = subprocess.run([exe, str(fixture)], capture_output=True, timeout=5)
+        assert locked.returncode == 3 and not locked.stdout, locked
+    finally:
+        if not close_file(handle):
+            raise OSError(get_last_error(), "unable to release the anonymous fixture")
+    reopened = subprocess.run([exe, str(fixture)], capture_output=True, timeout=5)
+    assert reopened.returncode == 0 and json.loads(reopened.stdout)["allowed_actions"] == ["reveal"], reopened
+    print("Windows file locked exclusively: refused while locked; correct profile accepted after release")
+
+
 def main(exe, repo):
     oracle = load_reference(repo)
     accepted = rejected = 0
     with tempfile.TemporaryDirectory(prefix="workbox-profile-fixture-") as temp:
-        fixture = Path(temp) / "profile.json"
+        fixture = Path(temp) / "\u539f\u7ad9\u64cd\u4f5c\u914d\u7f6e.json"
+        defaults = oracle.default_profile()
+        missing = subprocess.run([exe, str(fixture)], capture_output=True, timeout=5)
+        assert missing.returncode == 0 and json.loads(missing.stdout) == {
+            "locators": dict(defaults.locators), "allowed_actions": sorted(defaults.allowed_actions),
+        }, missing
+        unreadable = subprocess.run([exe, temp], capture_output=True, timeout=5)
+        assert unreadable.returncode == 3 and not unreadable.stdout, unreadable
+        empty_path = subprocess.run([exe, ""], capture_output=True, timeout=5)
+        assert empty_path.returncode == 3 and not empty_path.stdout, empty_path
+        initial, updated = Path(temp) / "initial.json", Path(temp) / "updated.json"
+        initial.write_text('{"version":1,"allowed_actions":["reveal"]}', encoding="utf-8")
+        updated.write_text('{"version":1,"allowed_actions":["reveal","reveal"]}', encoding="utf-8")
+        subprocess.run([exe, str(initial), str(updated)], capture_output=True, timeout=5, check=True)
+        check_windows_share_denial(exe, initial)
         for data in samples():
             try:
                 parsed = oracle.parse_profile(data)
@@ -84,6 +126,7 @@ def main(exe, repo):
                 assert actual.returncode == 0 and json.loads(actual.stdout) == expected, (data, expected, actual)
                 accepted += 1
     print(f"exact Python parity: {accepted} accepted and {rejected} rejected inputs")
+    print("native loader: missing defaults; folder rejected; valid snapshot retained while invalid next session denies operations")
 
 
 if __name__ == "__main__":
