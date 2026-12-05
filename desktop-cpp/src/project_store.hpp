@@ -60,6 +60,13 @@ struct ProjectListing {
     std::vector<IntakeReceiptBatch> receiptOptions;
 };
 
+enum class ZipDeliverySourceState { notReady, workspaceNeedsReview, noFiles, ambiguous, unsafe, singleZip };
+
+struct ZipDeliverySource {
+    ZipDeliverySourceState state;
+    std::optional<std::int64_t> zipId;
+};
+
 // The source is opened read-only. Edits apply to this process's private snapshot.
 class ProjectStore {
 public:
@@ -73,6 +80,9 @@ public:
                                 std::optional<Status> status = std::nullopt,
                                 bool archivedOnly = false,
                                 std::optional<std::int64_t> receiptId = std::nullopt) const;
+    // Read-only preflight inside an explicitly allowed folder; never extracts nor confirms a delivery.
+    ZipDeliverySource previewZipDelivery(std::int64_t projectId,
+                                         const std::filesystem::path& allowedRoot) const;
     void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});

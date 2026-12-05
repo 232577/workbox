@@ -218,6 +218,28 @@ void checkOriginalBatch(const std::filesystem::path& source,
     expect(ProjectStore(restored).listProjects(), 1, "orig-61", 3, 1, 1);
 }
 
+void checkZipPreflight(const std::filesystem::path& source, const std::filesystem::path& allowed)
+{
+    using State = workbox::prototype::ZipDeliverySourceState;
+    const ProjectStore store(source);
+    const auto yes = store.previewZipDelivery(1, allowed);
+    check(yes.state == State::singleZip && yes.zipId == 11,
+          "A single available ZIP should not count missing or unreviewed alternatives.");
+    const auto expect = [&](Id id, State state) {
+        const auto result = store.previewZipDelivery(id, allowed);
+        check(result.state == state && !result.zipId, "ZIP delivery preflight returned an unsafe choice.");
+    };
+    expect(2, State::ambiguous);
+    expect(3, State::unsafe);
+    expect(4, State::notReady);
+    expect(5, State::notReady);
+    expect(8, State::notReady);
+    expect(10, State::workspaceNeedsReview);
+    expect(13, State::noFiles);
+    expect(14, State::unsafe);
+    expect(999, State::notReady);
+}
+
 void checkIntakeReceipts(const std::filesystem::path& source)
 {
     const ProjectStore store(source);
@@ -254,6 +276,10 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
     try {
+        if (argc == 4 && std::filesystem::path(argv[1]) == "--zip-preflight-contract") {
+            checkZipPreflight(argv[2], argv[3]);
+            return 0;
+        }
         if (argc == 3 && std::filesystem::path(argv[1]) == "--receipt-batch-contract") {
             checkIntakeReceipts(argv[2]);
             return 0;

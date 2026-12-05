@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from workbox.projects.database import Database
@@ -169,11 +170,49 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             verify_round_trip(source)
             verify_archive_round_trip(source)
             exercise_receipt_contract(executable, source.parent)
+            exercise_zip_preflight_contract(executable, source.parent)
         if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
         if verify_original_groups:
             exercise_receipt_lane_contract(executable, source.parent)
             exercise_scrolled_lane_contract(executable, source.parent)
+
+
+def exercise_zip_preflight_contract(executable: Path, folder: Path) -> None:
+    source = folder / "zip-delivery-preflight.db"
+    allowed = folder / "delivery-allowed"
+    allowed.mkdir()
+    create_fixture(source, 12)
+    actual = []
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE projects SET status='待交付' WHERE id IN (1,2,3,5,8,10,13,14)")
+        db.execute("""CREATE TABLE IF NOT EXISTS project_workspaces (
+            project_id INTEGER PRIMARY KEY REFERENCES projects(id), path TEXT NOT NULL UNIQUE,
+            group_path TEXT NOT NULL, batch_id INTEGER NOT NULL REFERENCES batches(id))""")
+        db.execute("INSERT INTO project_workspaces VALUES (10,?,?,1)", (str(allowed / "work"), str(allowed)))
+        for row, project, file, make in [
+            (11, 1, allowed / "valid.zip", True),
+            (12, 1, allowed / "review.zip", True),
+            (13, 1, allowed / "missing.zip", False),
+            (21, 2, allowed / "choice-a.zip", True),
+            (22, 2, allowed / "choice-b.ZIP", True),
+            (31, 3, folder / "outside.zip", True),
+            (41, 14, allowed / "replaced.zip", True),
+        ]:
+            if make:
+                with ZipFile(file, "x") as archive:
+                    archive.writestr("anonymous.txt", "anonymous isolated delivery contract")
+                actual.append(file)
+            raw = file.read_bytes() if make else b"missing"
+            size = len(raw) + (row == 41)
+            db.execute("""INSERT INTO zips(id,project_id,path,filename,size,sha256,mtime_ns)
+                          VALUES(?,?,?,?,?,?,0)""",
+                       (row, project, str(file), file.name, size, sha256(raw).hexdigest()))
+        db.execute("""INSERT INTO zip_bundles(zip_id,member_names,match_state,reason)
+                      VALUES(12,'[]','needs-review','anonymous ambiguity')""")
+    before = {file: sha256(file.read_bytes()).digest() for file in [source, *actual]}
+    subprocess.run([str(executable), "--zip-preflight-contract", str(source), str(allowed)], check=True)
+    assert all(sha256(file.read_bytes()).digest() == digest for file, digest in before.items())
 
 
 def exercise_original_batch_contract(executable: Path, folder: Path) -> None:

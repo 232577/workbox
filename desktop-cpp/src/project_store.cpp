@@ -1,6 +1,10 @@
 #include "project_store.hpp"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <winsqlite/winsqlite3.h>
 #else
 #include <sqlite3.h>
@@ -9,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <iterator>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -17,6 +22,64 @@ namespace workbox::prototype {
 namespace {
 
 constexpr std::array<std::string_view, 4> statusNames{"待开发", "开发中", "待交付", "已交付"};
+
+enum class FileCheck { missing, regular, unsafe };
+
+bool validLocalPath(const std::filesystem::path& path)
+{
+    if (!path.is_absolute() || path != path.lexically_normal()) return false;
+#ifdef _WIN32
+    const auto drive = path.root_name().native();
+    if (drive.size() != 2 || drive[1] != L':' ||
+            !((drive[0] >= L'A' && drive[0] <= L'Z') || (drive[0] >= L'a' && drive[0] <= L'z'))) return false;
+#endif
+    for (const auto& part : path.relative_path()) {
+        const auto units = part.native();
+        if (units.empty() || part == "." || part == ".." ||
+                units.find(static_cast<std::filesystem::path::value_type>(':')) != units.npos ||
+                units.find(static_cast<std::filesystem::path::value_type>(0)) != units.npos) return false;
+#ifdef _WIN32
+        if (units.back() == L'.' || units.back() == L' ') return false;
+#endif
+    }
+    return true;
+}
+
+FileCheck checkCandidate(const std::filesystem::path& root, const std::filesystem::path& file, std::int64_t bytes)
+{
+    if (!validLocalPath(root) || !validLocalPath(file) || bytes <= 0) return FileCheck::unsafe;
+    const auto [remainingRoot, remainingFile] = std::mismatch(root.begin(), root.end(), file.begin(), file.end());
+    if (remainingRoot != root.end() || remainingFile == file.end()) return FileCheck::unsafe;
+    auto suffix = file.extension().string();
+    std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    });
+    if (suffix != ".zip") return FileCheck::unsafe;
+    std::filesystem::path current = file.root_path();
+    const auto parts = file.relative_path();
+    for (auto i = parts.begin(); i != parts.end(); ++i) {
+        current /= *i;
+        const bool last = std::next(i) == parts.end();
+#ifdef _WIN32
+        const auto attrs = GetFileAttributesW(current.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            const auto error = GetLastError();
+            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? FileCheck::missing : FileCheck::unsafe;
+        }
+        if (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) return FileCheck::unsafe;
+        if (static_cast<bool>(attrs & FILE_ATTRIBUTE_DIRECTORY) != !last) return FileCheck::unsafe;
+#else
+        std::error_code statusError;
+        const auto state = std::filesystem::symlink_status(current, statusError);
+        if (state.type() == std::filesystem::file_type::not_found) return FileCheck::missing;
+        if (statusError || (last ? !std::filesystem::is_regular_file(state) : !std::filesystem::is_directory(state)))
+            return FileCheck::unsafe;
+#endif
+    }
+    std::error_code sizeError;
+    const auto size = std::filesystem::file_size(file, sizeError);
+    return !sizeError && size == static_cast<std::uintmax_t>(bytes) ? FileCheck::regular : FileCheck::unsafe;
+}
 
 // Keep local creation-batch totals separate from result filters and any original-site batch.
 // UNION deduplicates paths to the same canonical project and also terminates corrupt cycles.
@@ -496,6 +559,46 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
         }
     }
     return result;
+}
+
+ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,
+                                                    const std::filesystem::path& allowedRoot) const {
+    using State = ZipDeliverySourceState;
+    if (!editable_ || projectId <= 0) return {State::notReady, std::nullopt};
+    Statement project(connection_.get(), R"sql(
+        SELECT p.status,
+          EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
+          OR EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+          OR EXISTS (SELECT 1 FROM project_change_blocks b WHERE b.project_id=p.id)
+        FROM projects p WHERE p.id=?
+    )sql");
+    project.bind(1, projectId);
+    if (!project.next() || parseStatus(project.text(0)) != Status::ready || project.integer(1))
+        return {State::notReady, std::nullopt};
+    Statement workspaces(connection_.get(), "SELECT 1 FROM project_workspaces WHERE project_id=?");
+    workspaces.bind(1, projectId);
+    if (workspaces.next()) return {State::workspaceNeedsReview, std::nullopt};
+    Statement zips(connection_.get(), R"sql(
+        SELECT z.id,z.path,z.size FROM zips z
+        JOIN zip_project_links l ON l.zip_id=z.id
+        LEFT JOIN zip_bundles b ON b.zip_id=z.id
+        WHERE l.project_id=? AND COALESCE(b.match_state,'matched')='matched'
+        ORDER BY z.id
+    )sql");
+    zips.bind(1, projectId);
+    std::optional<std::int64_t> chosen;
+    bool multiple = false;
+    while (zips.next()) {
+        const auto result = checkCandidate(allowedRoot, std::filesystem::u8path(zips.text(1)), zips.integer(2));
+        if (result == FileCheck::unsafe) return {State::unsafe, std::nullopt};
+        if (result == FileCheck::missing) continue;
+        if (chosen) multiple = true;
+        chosen = zips.integer(0);
+    }
+    if (multiple) return {State::ambiguous, std::nullopt};
+    return chosen ? ZipDeliverySource{State::singleZip, chosen}
+                  : ZipDeliverySource{State::noFiles, std::nullopt};
 }
 
 void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status target,
