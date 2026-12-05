@@ -53,7 +53,7 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
           "The list must filter archive/delete/merge and keep priority ordering.");
     const auto haveFullBatch = [](const ProjectListing& listing) {
         return !listing.projects.empty() &&
-            std::all_of(listing.projects.begin(), listing.projects.end(), [](const Project& project) {
+            std::all_of(listing.projects.begin(), listing.projects.end(), [](const auto& project) {
                 return project.intakeBatchTotal == 6;
             });
     };
