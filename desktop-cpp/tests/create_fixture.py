@@ -216,7 +216,8 @@ def exercise_zip_preflight_contract(executable: Path, folder: Path) -> None:
     assert alternate.stat().st_size == (allowed / "valid.zip").stat().st_size
     actual.append(alternate)
     before = {file: sha256(file.read_bytes()).digest() for file in [source, *actual]}
-    subprocess.run([str(executable), "--zip-preflight-contract", str(source), str(allowed)], check=True)
+    selected_hash = sha256((allowed / "valid.zip").read_bytes()).hexdigest()
+    subprocess.run([str(executable), "--zip-preflight-contract", str(source), str(allowed), selected_hash], check=True)
     assert all(sha256(file.read_bytes()).digest() == digest for file, digest in before.items())
 
 

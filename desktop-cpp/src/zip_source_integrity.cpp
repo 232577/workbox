@@ -8,6 +8,10 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 #endif
 
@@ -45,13 +49,11 @@ bool sameLocalName(HANDLE handle, const std::filesystem::path& path)
                                 static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
 }
 
-}  // namespace
-#endif
-
-bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,
-                             std::string_view expectedSha256, std::stop_token stop)
+template<class OnChunk, class OnVerified>
+bool visitRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,
+                            std::string_view expectedSha256, std::stop_token stop,
+                            OnChunk onChunk, OnVerified onVerified)
 {
-#ifdef _WIN32
     if (stop.stop_requested() || expectedSize <= 0 || expectedSha256.size() != 64 ||
             !std::all_of(expectedSha256.begin(), expectedSha256.end(), [](char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
@@ -83,7 +85,8 @@ bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t exp
         DWORD count = 0;
         if (!ReadFile(source.value, block.data(), static_cast<DWORD>(block.size()), &count, nullptr)) return false;
         if (!count) break;
-        if (expectedSize - bytes < count || BCryptHashData(digest.value, block.data(), count, 0) < 0) return false;
+        if (expectedSize - bytes < count || BCryptHashData(digest.value, block.data(), count, 0) < 0 ||
+                !onChunk(block.data(), count)) return false;
         bytes += count;
     }
     if (stop.stop_requested() || bytes != expectedSize) return false;
@@ -94,9 +97,101 @@ bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t exp
         if (hex[actual[i] >> 4] != expectedSha256[i * 2] || hex[actual[i] & 15] != expectedSha256[i * 2 + 1])
             return false;
     }
-    return true;
+    return !stop.stop_requested() && onVerified();
+}
+
+struct TrialFile {
+    HANDLE value;
+    bool published = false;
+    ~TrialFile() {
+        if (value == INVALID_HANDLE_VALUE) return;
+        if (!published) {
+            FILE_DISPOSITION_INFO info{TRUE};
+            SetFileInformationByHandle(value, FileDispositionInfo, &info, sizeof info);
+        }
+        CloseHandle(value);
+    }
+};
+
+std::wstring nextStageName()
+{
+    std::array<BYTE, 16> random{};
+    if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        return {};
+    std::wstring name = L".workbox-trial-";
+    constexpr std::wstring_view hex = L"0123456789abcdef";
+    for (const auto byte : random) {
+        name.push_back(hex[byte >> 4]);
+        name.push_back(hex[byte & 15]);
+    }
+    return name;
+}
+
+bool publishTrial(HANDLE staged, HANDLE directory, const std::wstring& filename)
+{
+    const auto nameBytes = filename.size() * sizeof(wchar_t);
+    const auto requestBytes = offsetof(FILE_RENAME_INFO, FileName) + nameBytes + sizeof(wchar_t);
+    const auto allocation = std::max(requestBytes, sizeof(FILE_RENAME_INFO));
+    auto blob = std::make_unique<std::byte[]>(allocation);
+    auto* rename = ::new (blob.get()) FILE_RENAME_INFO{};
+    rename->ReplaceIfExists = FALSE;
+    rename->RootDirectory = directory;
+    rename->FileNameLength = static_cast<DWORD>(nameBytes);
+    std::memcpy(blob.get() + offsetof(FILE_RENAME_INFO, FileName), filename.c_str(), nameBytes + sizeof(wchar_t));
+    return SetFileInformationByHandle(staged, FileRenameInfo, rename, static_cast<DWORD>(allocation)) != 0;
+}
+
+}  // namespace
+#endif
+
+bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,
+                             std::string_view expectedSha256, std::stop_token stop)
+{
+#ifdef _WIN32
+    return visitRecordedZipBytes(file, expectedSize, expectedSha256, stop,
+                                 [](const void*, DWORD) { return true; }, [] { return true; });
 #else
     (void)file; (void)expectedSize; (void)expectedSha256; (void)stop;
+    return false;
+#endif
+}
+
+bool copyRecordedZipForTrial(const std::filesystem::path& file, std::int64_t expectedSize,
+                             std::string_view expectedSha256, const std::filesystem::path& ownedArchiveDirectory,
+                             const std::filesystem::path& basename, std::stop_token stop)
+{
+#ifdef _WIN32
+    if (stop.stop_requested() || !ownedArchiveDirectory.is_absolute() || basename.has_parent_path() ||
+            basename.has_root_path() || basename.extension() != L".zip") return false;
+    const auto filename = basename.native();
+    if (filename.empty() || filename.size() > 240 || filename.find_first_of(L":/\\<>\"|?*") != filename.npos ||
+            filename.find(static_cast<wchar_t>(0)) != filename.npos) return false;
+    auto directory = ownedArchiveDirectory;
+    directory.make_preferred();
+    const File root{CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES | FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    BY_HANDLE_FILE_INFORMATION dir{};
+    if (root.value == INVALID_HANDLE_VALUE || !sameLocalName(root.value, directory) ||
+            !GetFileInformationByHandle(root.value, &dir) || (dir.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !(dir.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    const auto stageName = nextStageName();
+    if (stageName.empty()) return false;
+    const auto stagePath = directory / stageName;
+    TrialFile stage{CreateFileW(stagePath.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    if (stage.value == INVALID_HANDLE_VALUE || !sameLocalName(stage.value, stagePath)) return false;
+    return visitRecordedZipBytes(file, expectedSize, expectedSha256, stop,
+        [&](const void* block, DWORD count) {
+            DWORD written = 0;
+            return WriteFile(stage.value, block, count, &written, nullptr) && written == count;
+        }, [&] {
+            if (stop.stop_requested() || !FlushFileBuffers(stage.value) ||
+                    !sameLocalName(root.value, directory) || stop.stop_requested()) return false;
+            stage.published = publishTrial(stage.value, root.value, filename);
+            return stage.published;
+        });
+#else
+    (void)file; (void)expectedSize; (void)expectedSha256; (void)ownedArchiveDirectory; (void)basename; (void)stop;
     return false;
 #endif
 }

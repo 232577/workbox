@@ -1,4 +1,5 @@
 #include "project_store.hpp"
+#include "zip_source_integrity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -220,7 +221,8 @@ void checkOriginalBatch(const std::filesystem::path& source,
     expect(ProjectStore(restored).listProjects(), 1, "orig-61", 3, 1, 1);
 }
 
-void checkZipPreflight(const std::filesystem::path& source, const std::filesystem::path& allowed)
+void checkZipPreflight(const std::filesystem::path& source, const std::filesystem::path& allowed,
+                       const std::string& sourceSha)
 {
     using State = workbox::prototype::ZipDeliverySourceState;
     const ProjectStore store(source);
@@ -265,6 +267,24 @@ void checkZipPreflight(const std::filesystem::path& source, const std::filesyste
     std::stop_source stop;
     stop.request_stop();
     check(!store.verifyZipDeliverySource(1, 11, allowed, stop.get_token()), "A cancelled verification must not succeed.");
+    const auto archive = allowed.parent_path() / "archive-trial-output";
+    check(std::filesystem::create_directory(archive), "Expected a fresh anonymous archive directory");
+    check(write(archive / "existing.zip", "keep older copy"), "Could not prepare collision fixture.");
+    const auto copy = [&](const std::filesystem::path& from, const std::filesystem::path& name, std::stop_token token = {}) {
+        return workbox::prototype::copyRecordedZipForTrial(
+            from, static_cast<std::int64_t>(original.size()), sourceSha, archive, name, token);
+    };
+    check(!copy(path, "existing.zip") && read(archive / "existing.zip") == "keep older copy",
+          "An existing destination must never be overwritten.");
+    check(!copy(allowed / "same-size-replacement.zip", "rejected.zip") &&
+          !copy(path, "cancelled.zip", stop.get_token()) &&
+          !copy(path, "../escape.zip"), "Unsafe and stale copies must not publish.");
+    check(copy(path, "valid.zip") && read(archive / "valid.zip") == original,
+          "A validated archive copy must exactly match its locked source.");
+    const auto count = std::distance(std::filesystem::directory_iterator(archive), std::filesystem::directory_iterator());
+    check(count == 2, "A refused copy left a partial or temporary file in the archive.");
+#else
+    (void)sourceSha;
 #endif
 }
 
@@ -304,8 +324,8 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
     try {
-        if (argc == 4 && std::filesystem::path(argv[1]) == "--zip-preflight-contract") {
-            checkZipPreflight(argv[2], argv[3]);
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--zip-preflight-contract") {
+            checkZipPreflight(argv[2], argv[3], std::filesystem::path(argv[4]).string());
             return 0;
         }
         if (argc == 3 && std::filesystem::path(argv[1]) == "--receipt-batch-contract") {
