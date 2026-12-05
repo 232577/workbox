@@ -746,6 +746,12 @@ private:
         const bool currentSelected = focusedRow >= 0 && selectionModel->isRowSelected(focusedRow, {});
         const auto& project = *model_->projectAt(currentSelected ? focusedRow : rows.first().row());
         QStringList details{decode(project.name), statusName(project.status)};
+        switch (project.collaboration) {
+        case SyncState::pending: details.append(QStringLiteral("本机已保存，待在线确认")); break;
+        case SyncState::applied: details.append(QStringLiteral("在线已确认")); break;
+        case SyncState::review: details.append(QStringLiteral("在线未确认，待核对")); break;
+        case SyncState::absent: break;
+        }
         if (!project.batchName.empty()) {
             details.append(QStringLiteral("批次  %1").arg(decode(project.batchName)));
         }

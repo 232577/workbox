@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
+#include <QPair>
 #include <QPersistentModelIndex>
 #include <QPushButton>
 #include <QScrollBar>
@@ -547,6 +548,31 @@ void testRenderTiming(const std::filesystem::path& source)
           "Zoom changed the top board card or the scrollbar width.");
 }
 
+void testCollaborationState(const std::filesystem::path& source, const QString& status, const QString& screenshot)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    search.setText(QStringLiteral("匿名测试已交件"));
+    QTest::qWait(260);
+    check(table.model()->rowCount() == 1, "The collaboration fixture should select exactly one project.");
+    clickProject(table, 0, Qt::NoModifier);
+    const auto pending = QStringLiteral("本机已保存，待在线确认");
+    const auto applied = QStringLiteral("在线已确认");
+    const auto review = QStringLiteral("在线未确认，待核对");
+    for (const auto& pair : {qMakePair(QStringLiteral("pending"),pending),
+                             qMakePair(QStringLiteral("applied"),applied),
+                             qMakePair(QStringLiteral("review"),review)}) {
+        bool displayed = false;
+        for (const auto* label : window->findChildren<QLabel*>())
+            displayed = displayed || label->text().split(u'\n').contains(pair.second);
+        check(displayed == (status == pair.first), "The collaboration detail states were not separated.");
+    }
+    QApplication::processEvents();
+    check(window->grab().save(screenshot), "Unable to capture actual collaboration detail.");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -557,6 +583,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 5 && app.arguments().at(1) == QStringLiteral("--collaboration-state-contract")) {
+            testCollaborationState(nativePath(app.arguments().at(2)), app.arguments().at(3), app.arguments().at(4));
+            return 0;
+        }
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--render-timing-contract")) {
             testRenderTiming(nativePath(app.arguments().at(2)));
             return 0;

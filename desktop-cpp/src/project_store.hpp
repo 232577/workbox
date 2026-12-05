@@ -17,6 +17,7 @@ struct sqlite3;
 namespace workbox::prototype {
 
 enum class Status { pending, active, ready, delivered };
+enum class SyncState { absent, pending, applied, review };
 
 struct OriginalSiteBinding {
     std::string taskId;
@@ -52,6 +53,7 @@ struct Project {
     std::optional<OriginalSiteBatch> originalSiteBatch;
     std::int64_t intakeBatchId{};
     std::vector<IntakeReceiptBatch> receiptBatches;
+    SyncState collaboration{SyncState::absent};
 };
 
 struct ProjectListing {
@@ -99,6 +101,7 @@ private:
     bool editable_ = false;
     bool originalSiteBatchColumns_ = false;
     std::unordered_map<std::int64_t, OriginalSiteBinding> originalSiteBindings_;
+    std::unordered_map<std::int64_t, SyncState> collaborationByProject_;
 };
 
 }  // namespace workbox::prototype

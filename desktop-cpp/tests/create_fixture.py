@@ -176,6 +176,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
         if verify_original_groups:
             exercise_receipt_lane_contract(executable, source.parent)
             exercise_scrolled_lane_contract(executable, source.parent)
+            exercise_collaboration_status_contract(executable, source.parent)
             stress = source.with_name("scroll-and-font-876.db")
             create_fixture(stress, 871)
             stress_before = sha256(stress.read_bytes()).digest()
@@ -273,6 +274,36 @@ def exercise_scrolled_lane_contract(executable: Path, folder: Path) -> None:
     before = sha256(source.read_bytes()).digest()
     subprocess.run([str(executable), "--scrolled-lane-contract", str(source)], check=True)
     assert sha256(source.read_bytes()).digest() == before
+
+
+def exercise_collaboration_status_contract(executable: Path, folder: Path) -> None:
+    for status in ('pending','applied','review','stale'):
+        path = folder / f'collaboration-{status}.db'
+        create_fixture(path)
+        with closing(sqlite3.connect(path)) as db, db:
+            event, = db.execute('SELECT id FROM delivery_events WHERE project_id=4').fetchone()
+            db.executescript("""CREATE TABLE collaboration_deliveries(
+                request TEXT PRIMARY KEY,state TEXT, expected_revision INTEGER,
+                service_revision INTEGER,service_event INTEGER);
+                CREATE TABLE collaboration_zip_deliveries(event_id INTEGER, request TEXT);
+                CREATE TABLE collaboration_delivery_review(request TEXT);
+            """)
+            applied = status in ('applied','stale')
+            db.execute('INSERT INTO collaboration_deliveries VALUES (?,?,?,?,?)',
+                       ('anonymous', 'applied' if applied else 'pending', 1,
+                        2 if applied else None, 99 if applied else None))
+            db.execute('INSERT INTO collaboration_zip_deliveries VALUES (?,?)',(event,'anonymous'))
+            if status == 'review':
+                db.execute('INSERT INTO collaboration_delivery_review VALUES (?)',('anonymous',))
+            if status == 'stale':
+                db.execute("""INSERT INTO delivery_events(project_id,project_name,batch_name,kind,archive_path)
+                    SELECT project_id,project_name,batch_name,kind,archive_path FROM delivery_events WHERE id=?""",
+                           (event,))
+        snapshot = sha256(path.read_bytes()).digest()
+        figure = folder / f'collaboration-{status}.png'
+        subprocess.run([str(executable),'--collaboration-state-contract',str(path),status,str(figure)], check=True)
+        assert sha256(path.read_bytes()).digest() == snapshot
+        assert figure.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
 
 
 def exercise_receipt_lane_contract(executable: Path, folder: Path) -> None:

@@ -452,6 +452,37 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
         }
         originalSiteBatchColumns_ = haveId && haveName;
     }
+    Statement collaborationTables(snapshot, R"sql(
+        SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+            ('collaboration_zip_deliveries','collaboration_deliveries','collaboration_delivery_review')
+    )sql");
+    if (collaborationTables.next() && collaborationTables.integer(0) == 3) {
+        // Keep local delivery and online confirmation separate. A historical
+        // receipt cannot confirm a newer event on the same project.
+        try {
+            Statement states(snapshot, R"sql(
+                SELECT p.id, CASE
+                  WHEN r.request IS NOT NULL OR d.state IN ('conflict','missing') THEN 'review'
+                  WHEN d.state='applied' AND d.service_event>0
+                       AND d.service_revision=d.expected_revision+1 THEN 'applied'
+                  WHEN d.state='pending' THEN 'pending' ELSE 'review' END
+                FROM collaboration_zip_deliveries z
+                JOIN delivery_events e ON e.id=z.event_id JOIN projects p ON p.id=e.project_id
+                JOIN collaboration_deliveries d ON d.request=z.request
+                LEFT JOIN collaboration_delivery_review r ON r.request=d.request
+                WHERE p.status='已交付' AND e.id=(
+                    SELECT max(id) FROM delivery_events WHERE project_id=p.id)
+            )sql");
+            while (states.next()) {
+                const auto state = states.text(1);
+                collaborationByProject_.emplace(states.integer(0), state == "applied" ? SyncState::applied
+                    : state == "pending" ? SyncState::pending : SyncState::review);
+            }
+        } catch (const std::runtime_error&) {
+            // An incomplete optional schema must never produce a half-read status.
+            collaborationByProject_.clear();
+        }
+    }
 }
 
 std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& newDirectory) const {
@@ -546,6 +577,7 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
         if (!status || state == *status) {
             const auto binding = originalSiteBindings_.find(id);
             const auto siteBatch = siteBatchByProject.find(id);
+            const auto collaboration = collaborationByProject_.find(id);
             result.projects.push_back({id, statement.text(1), state,
                                        statement.integer(3) != 0, statement.text(4),
                                        statement.text(5), statement.integer(6) != 0,
@@ -556,7 +588,9 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                                            ? std::nullopt : std::optional{siteBatch->second},
                                        statement.integer(8),
                                        receipt == receipts.byProject.end()
-                                           ? std::vector<IntakeReceiptBatch>{} : std::move(receipt->second)});
+                                           ? std::vector<IntakeReceiptBatch>{} : std::move(receipt->second),
+                                       state == Status::delivered && collaboration != collaborationByProject_.end()
+                                           ? collaboration->second : SyncState::absent});
         }
     }
     return result;
