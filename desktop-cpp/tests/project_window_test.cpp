@@ -490,6 +490,8 @@ void testRenderTiming(const std::filesystem::path& source)
     std::array<double, 48> scroll{};
     std::array<double, 48> previewOnly{};
     std::array<double, 48> releasePaint{};
+    std::array<double, 48> releaseHandler{};
+    std::array<double, 48> afterHandler{};
     QElapsedTimer elapsed;
     for (std::size_t i = 0; i < scroll.size(); ++i) {
         const int row = static_cast<int>((i * 37 + 11) % 815);
@@ -509,9 +511,12 @@ void testRenderTiming(const std::filesystem::path& source)
         check(table.font() == heldFont, "Dragging the font slider repainted the full table.");
         elapsed.restart();
         slider.setSliderDown(false);
+        releaseHandler[i] = elapsed.nsecsElapsed() / 1e6;
+        elapsed.restart();
         QApplication::processEvents();
         check(!table.viewport()->grab().isNull(), "Cannot render the rescaled table.");
-        releasePaint[i] = elapsed.nsecsElapsed() / 1e6;
+        afterHandler[i] = elapsed.nsecsElapsed() / 1e6;
+        releasePaint[i] = releaseHandler[i] + afterHandler[i];
         check(table.rowAt(0) == row && table.selectionModel()->selectedRows().size() == 1 &&
               table.selectionModel()->selectedRows().first().row() == 19,
               "Font stress changed the scroll anchor or selection.");
@@ -523,6 +528,23 @@ void testRenderTiming(const std::filesystem::path& source)
     };
     std::cout << "Native 876-row Qt window p95 (offscreen action + paint): scroll " << p95(scroll)
               << " ms, preview " << p95(previewOnly) << " ms, release " << p95(releasePaint) << " ms\n";
+    std::cout << "Native zoom diagnostic p95: synchronous release handler " << p95(releaseHandler)
+              << " ms, event processing and offscreen paint " << p95(afterHandler) << " ms\n";
+    control<QComboBox>(*window, QStringLiteral("项目视图")).setCurrentIndex(1);
+    QTest::qWait(180);
+    auto& lane = control<QListView>(*window, QStringLiteral("待开发列"));
+    const auto row = lane.model()->index(24, 0);
+    lane.scrollTo(row, QAbstractItemView::PositionAtTop);
+    lane.verticalScrollBar()->setValue(lane.verticalScrollBar()->value() + 8);
+    QTest::qWait(50);
+    check(lane.visualRect(row).top() == -8, "The zoom fixture does not start from a clipped card.");
+    const auto width = lane.verticalScrollBar()->width();
+    slider.setSliderDown(true);
+    slider.setValue(85);
+    slider.setSliderDown(false);
+    QApplication::processEvents();
+    check(lane.visualRect(row).top() == -8 && lane.verticalScrollBar()->width() == width,
+          "Zoom changed the top board card or the scrollbar width.");
 }
 
 }  // namespace

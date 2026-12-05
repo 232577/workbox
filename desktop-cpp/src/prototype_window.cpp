@@ -15,6 +15,7 @@
 #include <QListView>
 #include <QMessageBox>
 #include <QPair>
+#include <QPersistentModelIndex>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
@@ -506,6 +507,17 @@ private:
     void applyFontScale(int percent, bool persist)
     {
         if (percent == activeScale_) return;
+        struct LaneAnchor {
+            QPersistentModelIndex item;
+            int offset{};
+        };
+        std::array<LaneAnchor, 3> visibleLanes{};
+        for (std::size_t i = 0; i < laneViews_.size(); ++i) {
+            auto* lane = laneViews_[i];
+            if (!lane || !lane->isVisible() || !lane->verticalScrollBar()->value()) continue;
+            const auto top = lane->indexAt(QPoint(lane->viewport()->width() / 2, 0));
+            if (top.isValid()) visibleLanes[i] = {QPersistentModelIndex(top), lane->visualRect(top).top()};
+        }
         const int anchor = table_->rowAt(0);
         const int offset = anchor < 0 ? 0 : table_->rowViewportPosition(anchor);
         const auto changed = scaledFont(baseFont_, percent);
@@ -518,6 +530,16 @@ private:
             const int clip = std::max(0, -offset);
             const int correction = std::max(0, clip - table_->rowHeight(anchor) + 1);
             table_->verticalScrollBar()->setValue(table_->verticalScrollBar()->value() + delta - correction);
+        }
+        for (std::size_t i = 0; i < visibleLanes.size(); ++i) {
+            const auto& saved = visibleLanes[i];
+            if (!saved.item.isValid()) continue;
+            auto* lane = laneViews_[i];
+            lane->scrollTo(saved.item, QAbstractItemView::PositionAtTop);
+            const auto rect = lane->visualRect(saved.item);
+            const int target = std::max(saved.offset, 1 - rect.height());
+            auto* scroll = lane->verticalScrollBar();
+            scroll->setValue(scroll->value() + rect.top() - target);
         }
         activeScale_ = percent;
         if (persist) settings_.setValue(QLatin1String(fontScaleKey), percent);
