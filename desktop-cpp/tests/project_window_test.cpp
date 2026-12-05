@@ -476,6 +476,55 @@ void testReceiptLaneGroups(const std::filesystem::path& source)
           "Clearing the receipt filter should restore verified site grouping.");
 }
 
+void testRenderTiming(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    QApplication::processEvents();
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& slider = control<QSlider>(*window, QStringLiteral("界面字号"));
+    auto& preview = control<QLabel>(*window, QStringLiteral("字号预览"));
+    check(table.model()->rowCount() == 876, "Expected the standard dense anonymous fixture.");
+    table.selectRow(19);
+    QSignalSpy reset(table.model(), &QAbstractItemModel::modelReset);
+    std::array<double, 48> scroll{};
+    std::array<double, 48> previewOnly{};
+    std::array<double, 48> releasePaint{};
+    QElapsedTimer elapsed;
+    for (std::size_t i = 0; i < scroll.size(); ++i) {
+        const int row = static_cast<int>((i * 37 + 11) % 815);
+        elapsed.restart();
+        table.scrollTo(table.model()->index(row, 0), QAbstractItemView::PositionAtTop);
+        QApplication::processEvents();
+        check(!table.viewport()->grab().isNull(), "Cannot render the visible rows.");
+        scroll[i] = elapsed.nsecsElapsed() / 1e6;
+        check(table.rowAt(0) == row, "Scrolling did not put the target at the viewport origin.");
+        slider.setSliderDown(true);
+        const auto heldFont = table.font();
+        elapsed.restart();
+        slider.setValue(i % 2 == 0 ? 85 : 110);
+        QApplication::processEvents();
+        check(!preview.grab().isNull(), "Cannot render the slider preview.");
+        previewOnly[i] = elapsed.nsecsElapsed() / 1e6;
+        check(table.font() == heldFont, "Dragging the font slider repainted the full table.");
+        elapsed.restart();
+        slider.setSliderDown(false);
+        QApplication::processEvents();
+        check(!table.viewport()->grab().isNull(), "Cannot render the rescaled table.");
+        releasePaint[i] = elapsed.nsecsElapsed() / 1e6;
+        check(table.rowAt(0) == row && table.selectionModel()->selectedRows().size() == 1 &&
+              table.selectionModel()->selectedRows().first().row() == 19,
+              "Font stress changed the scroll anchor or selection.");
+    }
+    check(reset.isEmpty(), "Scroll/zoom must not rebuild the underlying model.");
+    const auto p95 = [](auto samples) {
+        std::sort(samples.begin(), samples.end());
+        return samples[45];
+    };
+    std::cout << "Native 876-row Qt window p95 (offscreen action + paint): scroll " << p95(scroll)
+              << " ms, preview " << p95(previewOnly) << " ms, release " << p95(releasePaint) << " ms\n";
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -486,6 +535,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--render-timing-contract")) {
+            testRenderTiming(nativePath(app.arguments().at(2)));
+            return 0;
+        }
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--scrolled-lane-contract")) {
             testLaneCompaction(nativePath(app.arguments().at(2)), true);
             return 0;

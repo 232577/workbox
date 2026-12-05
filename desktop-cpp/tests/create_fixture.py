@@ -176,6 +176,11 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
         if verify_original_groups:
             exercise_receipt_lane_contract(executable, source.parent)
             exercise_scrolled_lane_contract(executable, source.parent)
+            stress = source.with_name("scroll-and-font-876.db")
+            create_fixture(stress, 871)
+            stress_before = sha256(stress.read_bytes()).digest()
+            subprocess.run([str(executable), "--render-timing-contract", str(stress)], check=True)
+            assert sha256(stress.read_bytes()).digest() == stress_before
 
 
 def exercise_zip_preflight_contract(executable: Path, folder: Path) -> None:
