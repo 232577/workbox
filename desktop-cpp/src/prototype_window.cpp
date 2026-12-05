@@ -208,7 +208,8 @@ private:
         entries_.clear();
         rowMapping_.assign(source_.rowCount(), -1);
         projectCount_ = 0;
-        std::map<std::pair<bool, std::string>, std::size_t> groupPositions;
+        enum class BatchSource { creation, receipt, original };
+        std::map<std::pair<BatchSource, std::string>, std::size_t> groupPositions;
         std::vector<Group> groups;
         const auto appendProject = [this](int sourceRow) {
             rowMapping_[sourceRow] = static_cast<int>(entries_.size());
@@ -223,13 +224,17 @@ private:
                 continue;
             }
             const auto site = p.originalSiteBatch.has_value();
-            const auto key = std::make_pair(site, site ? p.originalSiteBatch->id : std::to_string(p.intakeBatchId));
+            const auto receipt = !site && !p.originalSiteBinding.has_value() && !p.receiptBatches.empty()
+                ? &p.receiptBatches.back() : nullptr;
+            const auto key = site ? std::make_pair(BatchSource::original, p.originalSiteBatch->id)
+                : receipt ? std::make_pair(BatchSource::receipt, std::to_string(receipt->id))
+                : std::make_pair(BatchSource::creation, std::to_string(p.intakeBatchId));
             auto [position, inserted] = groupPositions.emplace(key, groups.size());
             if (inserted) {
                 const auto name = site
                     ? QStringLiteral("%1（%2）").arg(decode(p.originalSiteBatch->label), decode(p.originalSiteBatch->id))
-                    : decode(p.batchName);
-                const auto total = site ? p.originalSiteBatch->total : p.intakeBatchTotal;
+                    : receipt ? decode(receipt->label) : decode(p.batchName);
+                const auto total = site ? p.originalSiteBatch->total : receipt ? receipt->total : p.intakeBatchTotal;
                 groups.push_back({name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
                     + QStringLiteral(" 项"), {}});
             }

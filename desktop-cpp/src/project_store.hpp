@@ -35,6 +35,7 @@ struct IntakeReceiptBatch {
     std::int64_t total;
     std::int64_t delivered;
     std::int64_t pendingDelivery;
+    std::string label;
 };
 
 struct Project {

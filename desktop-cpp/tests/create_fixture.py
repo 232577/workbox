@@ -171,6 +171,8 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             exercise_receipt_contract(executable, source.parent)
         if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
+        if verify_original_groups:
+            exercise_receipt_lane_contract(executable, source.parent)
 
 
 def exercise_original_batch_contract(executable: Path, folder: Path) -> None:
@@ -201,15 +203,39 @@ def exercise_original_batch_contract(executable: Path, folder: Path) -> None:
     assert all(sha256(file.read_bytes()).digest() == digest for file, digest in snapshots.items())
 
 
+def create_receipt_table(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS intake_receipts (
+        id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, raw_text TEXT NOT NULL,
+        candidates TEXT NOT NULL, state TEXT NOT NULL, batch_name TEXT NOT NULL,
+        project_ids TEXT NOT NULL, batch_id INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+
+def exercise_receipt_lane_contract(executable: Path, folder: Path) -> None:
+    source = folder / "receipt-lanes.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("DELETE FROM original_site_bindings WHERE task_id='207'")
+        db.execute("UPDATE original_site_bindings SET source_batch_id='site-202', "
+                   "source_batch_name='Verified site' WHERE task_id='202'")
+        create_receipt_table(db)
+        db.executemany("""INSERT INTO intake_receipts
+                          (id,fingerprint,raw_text,candidates,state,batch_name,project_ids,batch_id,created_at)
+                          VALUES (?,?,?,'[]','committed','Anonymous fixture',?,1,?)""", [
+            (1, "receipt-recent", "recent", "[7, 1, 2, 3]", "2026-12-04T16:00:00Z"),
+            (2, "receipt-older", "older", "[7]", "2026-12-04T17:00:00+02:00"),
+            (3, "receipt-invalid", "malformed", "[false, 8]", "2026-12-05T12:00:00Z"),
+        ])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--receipt-lane-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
+
+
 def exercise_receipt_contract(executable: Path, folder: Path) -> None:
     source = folder / "intake-receipt-memberships.db"
     create_fixture(source)
     with closing(sqlite3.connect(source)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS intake_receipts (
-            id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, raw_text TEXT NOT NULL,
-            candidates TEXT NOT NULL, state TEXT NOT NULL, batch_name TEXT NOT NULL,
-            project_ids TEXT NOT NULL, batch_id INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )""")
+        create_receipt_table(db)
         db.executemany("""INSERT INTO intake_receipts
                           (id,fingerprint,raw_text,candidates,state,batch_name,project_ids,batch_id)
                           VALUES (?,?,?,'[]',?,'Anonymous fixture',?,1)""", [

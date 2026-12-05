@@ -255,7 +255,10 @@ ReceiptMemberships readReceiptMemberships(sqlite3* db)
         projects.emplace(identities.integer(0), Identity{
             identities.integer(1), parseStatus(identities.text(2)), identities.integer(3) != 0});
     }
-    Statement rows(db, "SELECT id,project_ids FROM intake_receipts WHERE state='committed' ORDER BY id");
+    Statement rows(db, R"sql(
+        SELECT id, project_ids, COALESCE(strftime('%Y%m%d', created_at, '+8 hours'), '')
+        FROM intake_receipts WHERE state='committed' ORDER BY julianday(created_at), id
+    )sql");
     while (rows.next()) {
         const auto receiptId = rows.integer(0);
         if (covered.contains(receiptId)) continue;
@@ -265,7 +268,9 @@ ReceiptMemberships readReceiptMemberships(sqlite3* db)
             continue;
         }
         std::unordered_set<std::int64_t> members;
-        IntakeReceiptBatch batch{receiptId, 0, 0, 0};
+        const auto day = rows.text(2);
+        IntakeReceiptBatch batch{receiptId, 0, 0, 0,
+            "R" + (day.empty() ? std::string("未知") : day.substr(2)) + "-" + std::to_string(receiptId)};
         bool missing = false;
         for (const auto id : *ids) {
             const auto found = projects.find(id);

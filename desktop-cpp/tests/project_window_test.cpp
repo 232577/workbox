@@ -362,6 +362,36 @@ void testOriginalLaneGroups(const std::filesystem::path& source)
           "Filtering a site batch to one project must not alter its actual total.");
 }
 
+void testReceiptLaneGroups(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    control<QComboBox>(*window, QStringLiteral("项目视图")).setCurrentIndex(1);
+    QTest::qWait(180);
+    const auto titles = [](const QListView& lane) {
+        QStringList result;
+        for (int i = 0; i < lane.model()->rowCount(); ++i) {
+            const auto row = lane.model()->index(i, 0);
+            if (!row.flags().testFlag(Qt::ItemIsSelectable)) result.append(row.data().toString());
+        }
+        return result;
+    };
+    auto& pending = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    const auto receipt = QStringLiteral("R261205-1  共 3 项");
+    const auto headers = titles(pending);
+    check(headers.size() == 2 && headers.contains(receipt) &&
+              headers.contains(QStringLiteral("Sample 测试批次  共 6 项")) &&
+              pending.model()->rowCount() == 5,
+          "The newer receipt should win by Shanghai intake date; no duplicates or malformed groups.");
+    check(titles(ready) == QStringList{QStringLiteral("Verified site（site-202）  共 1 项")},
+          "An authoritative site batch should not be replaced by a receipt.");
+    control<QLineEdit>(*window, QStringLiteral("搜索项目")).setText(QStringLiteral("Alpha"));
+    QTest::qWait(280);
+    check(titles(pending) == QStringList{receipt} && pending.model()->rowCount() == 2,
+          "Filtering to one receipt member must retain the whole receipt count.");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -372,6 +402,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--receipt-lane-contract")) {
+            testReceiptLaneGroups(nativePath(app.arguments().at(2)));
+            return 0;
+        }
         if (app.arguments().size() == 5 && app.arguments().at(1) == QStringLiteral("--original-site-batch-contract")) {
             testOriginalLaneGroups(nativePath(app.arguments().at(2)));
             return 0;
