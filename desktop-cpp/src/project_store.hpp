@@ -41,6 +41,7 @@ struct Project {
     std::optional<OriginalSiteBinding> originalSiteBinding;
     std::int64_t intakeBatchTotal{};
     std::optional<OriginalSiteBatch> originalSiteBatch;
+    std::int64_t intakeBatchId{};
 };
 
 struct ProjectListing {

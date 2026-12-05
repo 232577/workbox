@@ -129,7 +129,8 @@ def verify_archive_round_trip(source: Path) -> None:
     assert dumps[0] == dumps[1], "Archive/restore data or delivery history changed unexpectedly"
 
 
-def run_test(executable: Path, extra_projects: int, verify_native_save: bool) -> None:
+def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
+             verify_original_groups: bool = False) -> None:
     with TemporaryDirectory(prefix="workbox-cpp-") as folder:
         source = Path(folder) / "匿名项目.db"
         create_fixture(source, extra_projects)
@@ -167,6 +168,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool) ->
         if verify_native_save:
             verify_round_trip(source)
             verify_archive_round_trip(source)
+        if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
 
 
@@ -204,10 +206,12 @@ if __name__ == "__main__":
     parser.add_argument("--extra-projects", type=int, default=0)
     parser.add_argument("--test", type=Path)
     parser.add_argument("--verify-native-save", action="store_true")
+    parser.add_argument("--verify-original-groups", action="store_true")
     args = parser.parse_args()
     if args.test and args.path is None and args.extra_projects >= 0:
-        run_test(args.test, args.extra_projects, args.verify_native_save)
-    elif args.path and args.test is None and not args.verify_native_save and args.extra_projects >= 0:
+        run_test(args.test, args.extra_projects, args.verify_native_save, args.verify_original_groups)
+    elif (args.path and args.test is None and not args.verify_native_save and
+          not args.verify_original_groups and args.extra_projects >= 0):
         create_fixture(args.path, args.extra_projects)
     else:
         parser.error("Specify a fresh fixture path or --test with a C++ test executable.")

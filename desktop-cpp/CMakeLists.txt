@@ -51,7 +51,7 @@ if(BUILD_TESTING)
         target_link_libraries(project_window_test PRIVATE workbox_prototype_window Qt6::Test)
         add_test(NAME cpp_project_window_contract
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py"
-                    --test "$<TARGET_FILE:project_window_test>" --extra-projects 695)
+                    --test "$<TARGET_FILE:project_window_test>" --extra-projects 695 --verify-original-groups)
         set_tests_properties(cpp_project_window_contract PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         add_test(NAME cpp_first_project_list_paint
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/startup_probe.py"

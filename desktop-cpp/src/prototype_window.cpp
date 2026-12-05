@@ -2,6 +2,7 @@
 
 #include "project_store.hpp"
 
+#include <QAbstractListModel>
 #include <QAbstractTableModel>
 #include <QComboBox>
 #include <QFontMetrics>
@@ -17,7 +18,6 @@
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSlider>
-#include <QSortFilterProxyModel>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStringList>
@@ -29,6 +29,7 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <map>
 #include <numeric>
 #include <unordered_set>
 #include <utility>
@@ -42,7 +43,6 @@ constexpr int minFontScale = 85;
 constexpr int maxFontScale = 110;
 constexpr int defaultFontScale = 100;
 constexpr auto fontScaleKey = "appearance/fontScale";
-constexpr int projectStatusRole = Qt::UserRole + 1;
 
 QFont scaledFont(QFont font, int percent)
 {
@@ -109,9 +109,6 @@ public:
         if (!project) {
             return {};
         }
-        if (role == projectStatusRole) {
-            return static_cast<int>(project->status);
-        }
         if (role == Qt::ToolTipRole && index.column() == 0) {
             return QStringLiteral("<qt>%1</qt>").arg(decode(project->name).toHtmlEscaped());
         }
@@ -151,24 +148,106 @@ private:
     std::vector<Project> projects_;
 };
 
-class ProjectLaneFilter final : public QSortFilterProxyModel {
+class ProjectLaneModel final : public QAbstractListModel {
 public:
-    ProjectLaneFilter(Status primary, std::optional<Status> secondary, QObject* parent)
-        : QSortFilterProxyModel(parent), primary_(primary), secondary_(secondary) {}
-
-protected:
-    bool filterAcceptsRow(int row, const QModelIndex& parent) const override
+    ProjectLaneModel(ProjectModel& source, Status primary, std::optional<Status> secondary, QObject* parent)
+        : QAbstractListModel(parent), source_(source), primary_(primary), secondary_(secondary)
     {
-        const auto status = sourceModel()->index(row, 0, parent).data(projectStatusRole);
-        if (!status.isValid()) return false;
-        const auto value = status.toInt();
-        return value == static_cast<int>(primary_) ||
-               (secondary_ && value == static_cast<int>(*secondary_));
+        connect(&source_, &QAbstractItemModel::modelReset, this, [this] { rebuild(); });
+        rebuild();
+    }
+
+    int rowCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(entries_.size());
+    }
+
+    int projectCount() const { return projectCount_; }
+
+    QVariant data(const QModelIndex& index, int role) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return {};
+        const auto& entry = entries_[index.row()];
+        if (entry.sourceRow < 0) {
+            if (role == Qt::DisplayRole || role == Qt::AccessibleTextRole) return entry.title;
+            if (role == Qt::ToolTipRole) return QStringLiteral("批次总数不随当前筛选变化。");
+            return {};
+        }
+        return source_.index(entry.sourceRow, 0).data(role);
+    }
+
+    Qt::ItemFlags flags(const QModelIndex& index) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return Qt::NoItemFlags;
+        return entries_[index.row()].sourceRow < 0 ? Qt::ItemFlags(Qt::ItemIsEnabled)
+                                                   : Qt::ItemFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    }
+
+    QModelIndex mapToSource(const QModelIndex& index) const
+    {
+        if (index.model() != this || index.row() < 0 || index.row() >= rowCount()) return {};
+        const auto row = entries_[index.row()].sourceRow;
+        return row < 0 ? QModelIndex() : source_.index(row, 0);
+    }
+
+    QModelIndex mapFromSource(const QModelIndex& index) const
+    {
+        if (index.model() != &source_ || index.row() < 0 ||
+                static_cast<std::size_t>(index.row()) >= rowMapping_.size()) return {};
+        const auto row = rowMapping_[index.row()];
+        return row < 0 ? QModelIndex() : this->index(row, 0);
     }
 
 private:
+    struct Entry { int sourceRow; QString title; };
+    struct Group { QString title; std::vector<int> sources; };
+
+    void rebuild()
+    {
+        beginResetModel();
+        entries_.clear();
+        rowMapping_.assign(source_.rowCount(), -1);
+        projectCount_ = 0;
+        std::map<std::pair<bool, std::string>, std::size_t> groupPositions;
+        std::vector<Group> groups;
+        const auto appendProject = [this](int sourceRow) {
+            rowMapping_[sourceRow] = static_cast<int>(entries_.size());
+            entries_.push_back({sourceRow, {}});
+        };
+        for (int i = 0; i < source_.rowCount(); ++i) {
+            const auto& p = *source_.projectAt(i);
+            if (p.status != primary_ && (!secondary_ || p.status != *secondary_)) continue;
+            ++projectCount_;
+            if (primary_ == Status::delivered) {
+                appendProject(i);
+                continue;
+            }
+            const auto site = p.originalSiteBatch.has_value();
+            const auto key = std::make_pair(site, site ? p.originalSiteBatch->id : std::to_string(p.intakeBatchId));
+            auto [position, inserted] = groupPositions.emplace(key, groups.size());
+            if (inserted) {
+                const auto name = site
+                    ? QStringLiteral("%1（%2）").arg(decode(p.originalSiteBatch->label), decode(p.originalSiteBatch->id))
+                    : decode(p.batchName);
+                const auto total = site ? p.originalSiteBatch->total : p.intakeBatchTotal;
+                groups.push_back({name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
+                    + QStringLiteral(" 项"), {}});
+            }
+            groups[position->second].sources.push_back(i);
+        }
+        for (const auto& group : groups) {
+            entries_.push_back({-1, group.title});
+            for (const auto row : group.sources) appendProject(row);
+        }
+        endResetModel();
+    }
+
+    ProjectModel& source_;
     Status primary_;
     std::optional<Status> secondary_;
+    std::vector<Entry> entries_;
+    std::vector<int> rowMapping_;
+    int projectCount_ = 0;
 };
 
 class PrototypeWindow final : public QWidget {
@@ -383,8 +462,7 @@ private:
             column->addWidget(laneHeaders_[i]);
             auto* lane = new QListView(pane);
             lane->setAccessibleName(i == 2 ? QStringLiteral("已完成列") : statusName(keys[i]) + QStringLiteral("列"));
-            auto* proxy = new ProjectLaneFilter(keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
-            proxy->setSourceModel(model_);
+            auto* proxy = new ProjectLaneModel(*model_, keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
             lane->setModel(proxy);
             lane->setModelColumn(0);
             lane->setWordWrap(true);
@@ -425,7 +503,7 @@ private:
             ? model_->index(row, 0) : QModelIndex();
         const std::array titles{QStringLiteral("待开发"), QStringLiteral("待交付"), QStringLiteral("已完成")};
         for (std::size_t i = 0; i < laneViews_.size(); ++i) {
-            laneHeaders_[i]->setText(QStringLiteral("%1 · 当前 %2 项").arg(titles[i]).arg(laneModels_[i]->rowCount()));
+            laneHeaders_[i]->setText(QStringLiteral("%1 · 当前 %2 项").arg(titles[i]).arg(laneModels_[i]->projectCount()));
             const auto projected = laneModels_[i]->mapFromSource(current);
             auto* selection = laneViews_[i]->selectionModel();
             if (projected.isValid()) {
@@ -650,7 +728,7 @@ private:
     QStackedWidget* projectViews_{};
     std::array<QLabel*, 3> laneHeaders_{};
     std::array<QListView*, 3> laneViews_{};
-    std::array<ProjectLaneFilter*, 3> laneModels_{};
+    std::array<ProjectLaneModel*, 3> laneModels_{};
     QLabel* counts_{};
     QTableView* table_{};
     ProjectModel* model_{};

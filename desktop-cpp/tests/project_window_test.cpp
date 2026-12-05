@@ -12,6 +12,7 @@
 #include <QScrollBar>
 #include <QSettings>
 #include <QSlider>
+#include <QStringList>
 #include <QTableView>
 #include <QTest>
 #include <QTemporaryDir>
@@ -286,8 +287,15 @@ void testBoardLanes(const std::filesystem::path& source)
         else if (status == statuses[2]) ++fullCounts[2];
     }
     std::array<int, 3> fullWidths{};
+    const auto visibleProjects = [](const QListView& lane) {
+        int count = 0;
+        for (int i = 0; i < lane.model()->rowCount(); ++i) {
+            if (lane.model()->index(i, 0).flags().testFlag(Qt::ItemIsSelectable)) ++count;
+        }
+        return count;
+    };
     for (std::size_t i = 0; i < lanes.size(); ++i) {
-        check(lanes[i]->isVisible() && lanes[i]->model()->rowCount() == fullCounts[i],
+        check(lanes[i]->isVisible() && visibleProjects(*lanes[i]) == fullCounts[i],
               "A project should belong to exactly one relevant board lane.");
         check(lanes[i]->verticalScrollBar()->isVisible() && lanes[i]->verticalScrollBar()->width() == 16,
               "A populated lane needs the consistent narrow scrollbar.");
@@ -296,8 +304,8 @@ void testBoardLanes(const std::filesystem::path& source)
     auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
     search.setText(QStringLiteral("匿名测试待交件"));
     QTest::qWait(300);
-    check(lanes[0]->model()->rowCount() == 0 && lanes[1]->model()->rowCount() == 1 &&
-              lanes[2]->model()->rowCount() == 0,
+    check(visibleProjects(*lanes[0]) == 0 && visibleProjects(*lanes[1]) == 1 &&
+              visibleProjects(*lanes[2]) == 0,
           "The board did not share the same search filter.");
     for (std::size_t i = 0; i < lanes.size(); ++i) {
         const auto* bar = lanes[i]->verticalScrollBar();
@@ -306,7 +314,11 @@ void testBoardLanes(const std::filesystem::path& source)
               "Empty and non-scrollable lanes must preserve the gutter.");
     }
     auto& ready = *lanes[1];
-    const auto chosen = ready.model()->index(0, 0);
+    check(ready.model()->rowCount() == 2 && ready.model()->index(0, 0).data().toString() ==
+              QStringLiteral("Sample 测试批次  共 701 项") &&
+              !ready.model()->index(0, 0).flags().testFlag(Qt::ItemIsSelectable),
+          "A batch header must keep the full local count and never be treated as a project.");
+    const auto chosen = ready.model()->index(1, 0);
     check(!ready.visualRect(chosen).isEmpty(), "The filtered card must be reachable.");
     QTest::mouseClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(chosen).center());
     check(containsLabel(*window, QStringLiteral("匿名测试待交件\n待交付\n批次  Sample 测试批次\n"
@@ -319,6 +331,37 @@ void testBoardLanes(const std::filesystem::path& source)
           "Switching back to the table did not preserve the selected record.");
 }
 
+void testOriginalLaneGroups(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    control<QComboBox>(*window, QStringLiteral("项目视图")).setCurrentIndex(1);
+    QTest::qWait(180);
+    const auto titles = [](const QListView& lane) {
+        QStringList result;
+        for (int i = 0; i < lane.model()->rowCount(); ++i) {
+            const auto row = lane.model()->index(i, 0);
+            if (!row.flags().testFlag(Qt::ItemIsSelectable)) result.append(row.data().toString());
+        }
+        return result;
+    };
+    auto& pending = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& complete = control<QListView>(*window, QStringLiteral("已完成列"));
+    const auto mainBatch = QStringLiteral("同名批次（orig-61）  共 3 项");
+    const auto secondBatch = QStringLiteral("同名批次（orig-64）  共 1 项");
+    const auto localBatch = QStringLiteral("Sample 测试批次  共 6 项");
+    const auto groups = titles(pending);
+    check(groups.size() == 3 && groups.contains(mainBatch) && groups.contains(secondBatch) &&
+              groups.contains(localBatch) && titles(ready) == QStringList{mainBatch} &&
+              titles(complete).empty(),
+          "Two named site batches must remain separate and a label without an ID must not join them.");
+    control<QLineEdit>(*window, QStringLiteral("搜索项目")).setText(QStringLiteral("匿名测试待交件"));
+    QTest::qWait(280);
+    check(titles(ready) == QStringList{mainBatch} && ready.model()->rowCount() == 2,
+          "Filtering a site batch to one project must not alter its actual total.");
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -329,6 +372,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 5 && app.arguments().at(1) == QStringLiteral("--original-site-batch-contract")) {
+            testOriginalLaneGroups(nativePath(app.arguments().at(2)));
+            return 0;
+        }
         const auto fontPath = qEnvironmentVariable("WORKBOX_CPP_TEST_FONT");
         if (!fontPath.isEmpty()) {
             const auto font = QFontDatabase::addApplicationFont(fontPath);
