@@ -708,18 +708,26 @@ void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status ta
     transaction.commit();
 }
 
-bool ProjectStore::hasCurrentZipDeliveryEvent(std::int64_t projectId, std::int64_t eventId) const {
-    if (projectId <= 0 || eventId <= 0) return false;
+std::int64_t ProjectStore::latestDeliveryEventId(std::int64_t projectId) const {
+    Statement latest(connection_.get(), "SELECT coalesce(max(id),0) FROM delivery_events WHERE project_id=?");
+    latest.bind(1, projectId);
+    return latest.next() ? latest.integer(0) : 0;
+}
+
+std::optional<std::int64_t> ProjectStore::currentZipDeliveryEvent(std::int64_t projectId, std::int64_t zipId,
+                                                                std::int64_t afterEvent) const {
+    if (projectId <= 0 || zipId <= 0 || afterEvent < 0) return {};
     Statement check(connection_.get(), R"sql(
         SELECT e.id FROM delivery_events e JOIN projects p ON p.id=e.project_id
-        WHERE p.id=? AND e.id=? AND p.status='已交付' AND e.kind='manual-zip'
+        WHERE p.id=? AND e.zip_id=? AND e.id>? AND p.status='已交付' AND e.kind='manual-zip'
           AND p.delivered_zip_id=e.zip_id AND e.id=(
               SELECT max(past.id) FROM delivery_events past WHERE past.project_id=p.id
           )
     )sql");
     check.bind(1, projectId);
-    check.bind(2, eventId);
-    return check.next();
+    check.bind(2, zipId);
+    check.bind(3, afterEvent);
+    return check.next() ? std::optional{check.integer(0)} : std::nullopt;
 }
 
 void ProjectStore::setProjectArchived(std::span<const std::int64_t> ids, bool archived) {

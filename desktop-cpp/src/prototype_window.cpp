@@ -34,6 +34,7 @@
 #include <exception>
 #include <map>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -553,6 +554,18 @@ private:
         const auto* project = selectedDeliveryProject();
         if (!delivery_ || !project) return;
         const auto id = project->id;
+        std::pair<std::int64_t, std::int64_t> proof;
+        try {
+            const auto candidate = store_.previewZipDelivery(id, source_.parent_path());
+            if (candidate.state != ZipDeliverySourceState::singleZip || !candidate.zipId) {
+                deliveryNotice_->setText(QStringLiteral("未找到唯一可交付的 ZIP，请先核对材料。"));
+                return;
+            }
+            proof = {*candidate.zipId, store_.latestDeliveryEventId(id)};
+        } catch (const std::exception&) {
+            deliveryNotice_->setText(QStringLiteral("无法核对本机交付记录，未加入队列。"));
+            return;
+        }
         const auto admitted = delivery_->enqueue(id);
         if (admitted != DeliveryQueue::Enqueue::accepted) {
             deliveryNotice_->setText(admitted == DeliveryQueue::Enqueue::full
@@ -562,7 +575,7 @@ private:
         }
         if (pendingDelivery_.empty()) deliveryTotals_.fill(0);
         failedDelivery_.erase(id);
-        pendingDelivery_.insert(id);
+        pendingDelivery_.emplace(id, proof);
         showDeliveryTotals();
         if (!deliveryTimer_.isActive()) deliveryTimer_.start();
         updateDetails();
@@ -575,11 +588,14 @@ private:
         std::optional<ProjectStore> fresh;
         int verified = 0, failed = 0, review = 0;
         for (const auto& row : results) {
-            pendingDelivery_.erase(row.project);
-            if (row.outcome == DeliveryQueue::Outcome::committed && row.event) {
+            const auto attempt = pendingDelivery_.extract(row.project);
+            if (!attempt.empty() && (row.outcome == DeliveryQueue::Outcome::committed ||
+                                     row.outcome == DeliveryQueue::Outcome::awaitingVerification)) {
                 try {
                     if (!fresh) fresh.emplace(source_);
-                    if (fresh->hasCurrentZipDeliveryEvent(row.project, *row.event)) {
+                    const auto [zip, afterEvent] = attempt.mapped();
+                    const auto actual = fresh->currentZipDeliveryEvent(row.project, zip, afterEvent);
+                    if (actual && (!row.event || actual == row.event)) {
                         ++verified;
                         continue;
                     }
@@ -983,7 +999,8 @@ private:
     ProjectStore store_;
     std::filesystem::path source_;
     std::optional<DeliveryQueue> delivery_;
-    std::unordered_set<std::int64_t> pendingDelivery_, failedDelivery_, unverifiedDelivery_;
+    std::unordered_map<std::int64_t, std::pair<std::int64_t, std::int64_t>> pendingDelivery_;
+    std::unordered_set<std::int64_t> failedDelivery_, unverifiedDelivery_;
     std::array<int, 3> deliveryTotals_{};
     QTimer deliveryTimer_;
     QTimer searchTimer_;

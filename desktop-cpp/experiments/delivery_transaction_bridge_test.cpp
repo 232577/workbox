@@ -1,4 +1,5 @@
 #include "delivery_queue.hpp"
+#include "project_store.hpp"
 #include "prototype_window.hpp"
 
 #include <QApplication>
@@ -31,6 +32,10 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
 #else
     const std::filesystem::path source(path.toStdString());
 #endif
+    const workbox::prototype::ProjectStore before(source);
+    const auto pendingZip = before.previewZipDelivery(3, source.parent_path()).zipId;
+    const auto precedingEvent = before.latestDeliveryEventId(3);
+    if (!pendingZip) return 22;
     if (workbox::prototype::createPrototypeWindow(source)->findChild<QPushButton*>("trialDeliveryAction")) return 10;
     auto window = workbox::prototype::createDeliveryTrialWindow(source, archive);
     window->show();
@@ -73,6 +78,10 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     const auto failed = card(ready, 2);
     if (!card(done, 1).isValid() || !card(done, 3).isValid() || !failed.isValid() || card(done, 2).isValid())
         return 17;
+    const workbox::prototype::ProjectStore after(source);
+    const auto event = after.currentZipDeliveryEvent(3, *pendingZip, precedingEvent);
+    if (!event || after.currentZipDeliveryEvent(3, *pendingZip, *event) ||
+        after.currentZipDeliveryEvent(1, *pendingZip, 0)) return 23;
     QTest::mouseClick(ready->viewport(), Qt::LeftButton, Qt::NoModifier, ready->visualRect(failed).center());
     if (!action->isEnabled() || !notice->text().contains(QStringLiteral("已核对 2，失败 1"))) return 18;
     QProcess restore;
@@ -129,7 +138,7 @@ int main(int argc, char** argv)
         if (receipt.value(QStringLiteral("event")).isNull()) return std::nullopt;
         const auto event = receipt.value(QStringLiteral("event")).toInteger();
         // The test drops project 3's valid receipt after the actual worker commit.
-        if (event <= 0 || (!ui && id == 3)) throw DeliveryQueue::ReceiptUnavailable{};
+        if (event <= 0 || id == 3) throw DeliveryQueue::ReceiptUnavailable{};
         return event;
     };
     if (ui)

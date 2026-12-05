@@ -89,7 +89,9 @@ public:
     bool verifyZipDeliverySource(std::int64_t projectId, std::int64_t selectedZip,
                                  const std::filesystem::path& allowedRoot,
                                  std::stop_token stop = {}) const;
-    bool hasCurrentZipDeliveryEvent(std::int64_t projectId, std::int64_t eventId) const;
+    std::int64_t latestDeliveryEventId(std::int64_t projectId) const;
+    std::optional<std::int64_t> currentZipDeliveryEvent(std::int64_t projectId, std::int64_t zipId,
+                                                        std::int64_t afterEvent) const;
     void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});
