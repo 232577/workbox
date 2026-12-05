@@ -173,6 +173,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             exercise_original_batch_contract(executable, source.parent)
         if verify_original_groups:
             exercise_receipt_lane_contract(executable, source.parent)
+            exercise_scrolled_lane_contract(executable, source.parent)
 
 
 def exercise_original_batch_contract(executable: Path, folder: Path) -> None:
@@ -209,6 +210,19 @@ def create_receipt_table(db: sqlite3.Connection) -> None:
         candidates TEXT NOT NULL, state TEXT NOT NULL, batch_name TEXT NOT NULL,
         project_ids TEXT NOT NULL, batch_id INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""")
+
+
+def exercise_scrolled_lane_contract(executable: Path, folder: Path) -> None:
+    source = folder / "scrolled-lanes.db"
+    create_fixture(source, 80)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executemany("UPDATE projects SET name=? WHERE id=?", [
+            ("项目设备控制联动监测与设备状态复核运行记录台账" * 2 + str(pid), pid)
+            for pid in range(12, 89, 8)
+        ])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--scrolled-lane-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
 
 
 def exercise_receipt_lane_contract(executable: Path, folder: Path) -> None:

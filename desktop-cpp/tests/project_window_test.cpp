@@ -333,7 +333,7 @@ void testBoardLanes(const std::filesystem::path& source)
           "Switching back to the table did not preserve the selected record.");
 }
 
-void testLaneCompaction(const std::filesystem::path& source)
+void testLaneCompaction(const std::filesystem::path& source, bool scrolled = false)
 {
     const auto window = workbox::prototype::createPrototypeWindow(source);
     window->show();
@@ -343,9 +343,29 @@ void testLaneCompaction(const std::filesystem::path& source)
     auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
     auto& completed = control<QListView>(*window, QStringLiteral("已完成列"));
     auto* pendingModel = pending.model();
-    const QPersistentModelIndex above(pendingModel->index(2, 0));
-    const QPersistentModelIndex below(pendingModel->index(4, 0));
-    const auto moved = pendingModel->index(3, 0);
+    int pivot = 2;
+    if (scrolled) {
+        for (int i = 3; i + 3 < pendingModel->rowCount(); ++i) {
+            if (pendingModel->index(i, 0).data().toString().size() > 32 &&
+                    pendingModel->index(i + 1, 0).data().toString().size() < 32) {
+                pivot = i;
+                break;
+            }
+        }
+        check(pivot > 2, "Expected mixed long and short titles in the scroll fixture.");
+    }
+    const QPersistentModelIndex above(pendingModel->index(pivot, 0));
+    const QPersistentModelIndex below(pendingModel->index(pivot + 2, 0));
+    const auto moved = pendingModel->index(pivot + 1, 0);
+    if (scrolled) {
+        pending.scrollTo(above, QAbstractItemView::PositionAtTop);
+        QTest::qWait(50);
+        pending.verticalScrollBar()->setValue(pending.verticalScrollBar()->value() +
+                                               pending.visualRect(above).height() / 2);
+        QTest::qWait(50);
+        check(pending.visualRect(above).top() < 0 && pending.visualRect(above).bottom() >= 0,
+              "The mixed-title reading anchor must be clipped but still visible.");
+    }
     const auto movedTitle = moved.data().toString();
     const auto aboveRect = pending.visualRect(above);
     const auto belowRect = pending.visualRect(below);
@@ -369,7 +389,7 @@ void testLaneCompaction(const std::filesystem::path& source)
     check(pendingReset.isEmpty() && readyReset.isEmpty() && completedReset.isEmpty() &&
               removed.size() == 1 && inserted.size() == 1,
           "A single project move must not reset the board or reconstruct untouched rows.");
-    check(above.isValid() && below.isValid() && above.row() == 2 && below.row() == 3 &&
+    check(above.isValid() && below.isValid() && above.row() == pivot && below.row() == pivot + 1 &&
               pending.visualRect(above) == aboveRect &&
               pending.visualRect(below).top() == movedRect.top(),
           "The upper row must not move; the next row must close the gap.");
@@ -466,6 +486,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--scrolled-lane-contract")) {
+            testLaneCompaction(nativePath(app.arguments().at(2)), true);
+            return 0;
+        }
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--receipt-lane-contract")) {
             testReceiptLaneGroups(nativePath(app.arguments().at(2)));
             return 0;
