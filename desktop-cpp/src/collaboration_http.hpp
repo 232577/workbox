@@ -5,6 +5,7 @@
 #include <QUrl>
 #include <functional>
 #include <optional>
+#include <vector>
 
 class QNetworkAccessManager;
 
@@ -40,6 +41,19 @@ bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByt
 bool submitAdmittedZipDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
                               const QUuid& workspace, const DeliveryIntent& intent,
                               std::function<void(DeliveryResult)> completed, bool allowTestLoopback = false);
+
+struct VerifiedMaterialBlob {
+    QByteArray digest;
+    QByteArray contents;
+};
+
+// Call with a worker-owned network manager: validation hashes the whole batch
+// before asynchronous transfer. No bytes leave until the authenticated
+// workspace is admitted; an ambiguous upload stays retryable.
+bool submitAdmittedFolderDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                                  const QUuid& workspace, const DeliveryIntent& intent,
+                                  std::vector<VerifiedMaterialBlob> files,
+                                  std::function<void(DeliveryResult)> completed, bool allowTestLoopback = false);
 
 // Upload exactly one verified small blob without using a client-supplied filename.
 bool uploadMaterialBlob(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,

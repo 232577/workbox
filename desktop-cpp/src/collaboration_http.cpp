@@ -18,6 +18,15 @@
 namespace workbox::prototype {
 namespace {
 constexpr qsizetype maxReceipt = 4096;
+constexpr qsizetype maxMaterial = 4 * 1024 * 1024;
+
+bool validIntent(const DeliveryIntent& intent)
+{
+    static const QRegularExpression digest(QStringLiteral("\\A[a-f0-9]{64}\\z"));
+    return !intent.project.isNull() && !intent.request.isNull() && intent.expectedRevision > 0 &&
+        intent.expectedRevision < std::numeric_limits<qint64>::max() &&
+        digest.match(QString::fromLatin1(intent.digest)).hasMatch();
+}
 
 DeliveryResult decode(const QByteArray& bytes, const DeliveryIntent& intent)
 {
@@ -136,11 +145,7 @@ bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByt
                     const DeliveryIntent& intent, std::function<void(DeliveryResult)> completed,
                     bool allowTestLoopback, bool ordinaryMaterials)
 {
-    static const QRegularExpression digest(QStringLiteral("\\A[a-f0-9]{64}\\z"));
-    if (!validDestination(base, token, allowTestLoopback) ||
-            intent.project.isNull() || intent.request.isNull() || intent.expectedRevision < 1 ||
-            intent.expectedRevision == std::numeric_limits<qint64>::max() || !completed ||
-            !digest.match(QString::fromLatin1(intent.digest)).hasMatch())
+    if (!validDestination(base, token, allowTestLoopback) || !validIntent(intent) || !completed)
         return false;
 
     const auto route = ordinaryMaterials ? QStringLiteral("/v1/folder-deliveries") : QStringLiteral("/v1/deliveries");
@@ -163,7 +168,7 @@ bool submitAdmittedZipDelivery(QNetworkAccessManager& manager, const QUrl& base,
                               const QUuid& workspace, const DeliveryIntent& intent,
                               std::function<void(DeliveryResult)> completed, bool allowTestLoopback)
 {
-    if (!completed) return false;
+    if (!completed || !validIntent(intent)) return false;
     return checkAdmission(manager, base, token, workspace,
         [guard = QPointer<QNetworkAccessManager>(&manager), base, token, intent, completed = std::move(completed),
          allowTestLoopback](std::optional<bool> admission) {
@@ -180,7 +185,7 @@ bool uploadMaterialBlob(QNetworkAccessManager& manager, const QUrl& base, const 
                         const QByteArray& digest, const QByteArray& contents, std::function<void(bool)> completed,
                         bool allowTestLoopback)
 {
-    if (!validDestination(base, token, allowTestLoopback) || !completed || contents.size() > 4 * 1024 * 1024 ||
+    if (!validDestination(base, token, allowTestLoopback) || !completed || contents.size() > maxMaterial ||
         QCryptographicHash::hash(contents, QCryptographicHash::Sha256).toHex() != digest)
         return false;
     const auto request = authorized(base, token, QStringLiteral("/v1/folder-blobs/") + QString::fromLatin1(digest),
@@ -190,5 +195,62 @@ bool uploadMaterialBlob(QNetworkAccessManager& manager, const QUrl& base, const 
         completed(object.size() == 1 && object.value("sha256").toString().toLatin1() == digest);
     });
     return true;
+}
+namespace {
+struct FolderSubmission {
+    QPointer<QNetworkAccessManager> manager;
+    QUrl base;
+    QByteArray token;
+    DeliveryIntent intent;
+    std::vector<VerifiedMaterialBlob> files;
+    std::function<void(DeliveryResult)> completed;
+    bool allowTestLoopback;
+    std::size_t next = 0;
+};
+
+void sendNextBlob(const std::shared_ptr<FolderSubmission>& state)
+{
+    auto* manager = state->manager.data();
+    if (manager) {
+        if (state->next == state->files.size()) {
+            if (submitDelivery(*manager, state->base, state->token, state->intent, state->completed,
+                               state->allowTestLoopback, true))
+                return;
+        } else {
+            const auto& blob = state->files[state->next++];
+            if (uploadMaterialBlob(*manager, state->base, state->token, blob.digest, blob.contents,
+                                   [state](bool verified) {
+                if (verified) sendNextBlob(state);
+                else state->completed({RemoteDisposition::unverified, {}, {}});
+            }, state->allowTestLoopback))
+                return;
+        }
+    }
+    state->completed({RemoteDisposition::unverified, {}, {}});
+}
+}
+
+bool submitAdmittedFolderDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                                  const QUuid& workspace, const DeliveryIntent& intent,
+                                  std::vector<VerifiedMaterialBlob> files,
+                                  std::function<void(DeliveryResult)> completed, bool allowTestLoopback)
+{
+    if (!completed || !validIntent(intent) || files.empty() || files.size() > 32)
+        return false;
+    for (const auto& blob : files) {
+        if (blob.contents.size() > maxMaterial ||
+                QCryptographicHash::hash(blob.contents, QCryptographicHash::Sha256).toHex() != blob.digest)
+            return false;
+    }
+    const auto state = std::make_shared<FolderSubmission>(FolderSubmission{
+        QPointer<QNetworkAccessManager>(&manager), base, token, intent, std::move(files),
+        std::move(completed), allowTestLoopback});
+    return checkAdmission(manager, base, token, workspace, [state](std::optional<bool> admission) {
+        if (admission.value_or(false))
+            sendNextBlob(state);
+        else
+            state->completed({admission.has_value() ? RemoteDisposition::review : RemoteDisposition::unverified,
+                              {}, {}});
+    }, allowTestLoopback);
 }
 } // namespace workbox::prototype

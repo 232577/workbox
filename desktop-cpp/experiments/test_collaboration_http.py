@@ -121,6 +121,8 @@ def run_folder(executable, persist_blob=None, persist_folder=None):
     accepted = {}
     events = []
     attempts = []
+    operations = []
+    workspace = '00000000-0000-0000-0000-000000000090'
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -137,12 +139,27 @@ def run_folder(executable, persist_blob=None, persist_folder=None):
         def body(self):
             return self.rfile.read(int(self.headers['Content-Length']))
 
+        def do_GET(self):
+            operations.append('admission')
+            assert self.path == '/v1/capabilities'
+            assert self.headers.get('Authorization') == 'Bearer anonymous-fixture-token-2026'
+            check = operations.count('admission')
+            if check == 2:
+                self.respond(503, {'error':'temporarily-unavailable'})
+                return
+            self.respond(200, dict(workspace=workspace if check != 1 else workspace[:-1]+'1', protocol=1,
+                features=['delivery-read', 'request-replay', 'zip-delivery', 'folder-delivery']))
+
         def do_PUT(self):
+            operations.append('upload')
             item = self.body()
             digest = sha256(item).hexdigest()
             if (self.headers.get('Authorization') != 'Bearer anonymous-fixture-token-2026'
                     or self.path != '/v1/folder-blobs/'+digest or intended.get(digest) != item):
                 self.respond(403, {'error':'rejected'})
+                return
+            if operations.count('upload') == 1:
+                self.respond(503, {'error':'temporarily-unavailable'})
                 return
             accepted[digest] = item
             if persist_blob is not None:
@@ -150,6 +167,7 @@ def run_folder(executable, persist_blob=None, persist_folder=None):
             self.respond(200, {'sha256':digest})
 
         def do_POST(self):
+            operations.append('confirm')
             item = json.loads(self.body())
             attempts.append(item)
             assert self.path == '/v1/folder-deliveries'
@@ -172,7 +190,9 @@ def run_folder(executable, persist_blob=None, persist_folder=None):
             server.shutdown()
             worker.join(3)
     assert intended == accepted and len(events) == 1 and len(attempts) == 2 and attempts[0] == attempts[1]
-    print('Native client verified ordinary-file bytes and used the separate folder confirmation route.')
+    assert operations == ['confirm', 'admission', 'admission', 'admission', 'upload',
+                          'admission', 'upload', 'upload', 'confirm']
+    print('Native client held ordinary files until admission, and only confirmed after both verified uploads.')
 
 
 def run_capabilities(executable):

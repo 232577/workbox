@@ -60,19 +60,30 @@ int main(int argc, char** argv)
             return received && received->disposition == expected;
         };
         if (!confirm(RemoteDisposition::review)) return 14;
-        for (const auto& body : {QByteArray("anonymous file 1"), QByteArray("anonymous file 2")}) {
-            const auto digest = QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex();
+        const auto workspace = QUuid("00000000-0000-0000-0000-000000000090");
+        std::vector<VerifiedMaterialBlob> files;
+        for (const auto& body : {QByteArray("anonymous file 1"), QByteArray("anonymous file 2")})
+            files.push_back({QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex(), body});
+        auto invalid = files;
+        invalid[1].contents.replace("file", "fake");
+        if (submitAdmittedFolderDelivery(manager, destination, token, workspace, intent, invalid, noop, true) ||
+            submitAdmittedFolderDelivery(manager, destination, token, workspace, intent, {}, noop, true))
+            return 15;
+        for (const auto expected : {RemoteDisposition::review, RemoteDisposition::unverified,
+                                    RemoteDisposition::unverified, RemoteDisposition::applied}) {
             QEventLoop loop;
-            QTimer::singleShot(6800, &loop, &QEventLoop::quit);
-            std::optional<bool> uploaded;
-            const auto result = [&](bool success) { uploaded = success; loop.quit(); };
-            if (uploadMaterialBlob(manager, destination, token, digest, QByteArray(body.size(), 'x'), result, true))
-                return 15;
-            if (!uploadMaterialBlob(manager, destination, token, digest, body, result, true)) return 16;
+            QTimer::singleShot(21000, &loop, &QEventLoop::quit);
+            std::optional<DeliveryResult> received;
+            if (!submitAdmittedFolderDelivery(manager, destination, token, workspace, intent, files,
+                                              [&](DeliveryResult result) {
+                received = result;
+                loop.quit();
+            }, true)) return 16;
             loop.exec();
-            if (uploaded != true) return 17;
+            if (!received || received->disposition != expected) return 17;
+            if (expected == RemoteDisposition::applied && (received->revision != 5 || !received->event)) return 18;
         }
-        return confirm(RemoteDisposition::applied) ? 0 : 18;
+        return 0;
     }
     if (args.size() == 5) {
         if (args[2] != "--journal-roundtrip") return 2;
