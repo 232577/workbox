@@ -80,23 +80,27 @@ int main(int argc, char** argv)
         if (path.filename() != "anonymous-attempts.db") return 2;
         workbox::experiment::Journal journal(path);
         const workbox::experiment::Attempt key{
-            "00000000-0000-0000-0000-000000000001", "workspace",
+            "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000090",
             "00000000-0000-0000-0000-000000000002",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2};
+        const bool denied = args[4] == "denied";
+        const bool unavailable = args[4] == "unavailable";
         const bool first = args[4] == "first";
-        if (!first && args[4] != "second") return 2;
-        if (first) journal.remember(key);
+        if (!denied && !unavailable && !first && args[4] != "second") return 2;
+        if (denied) journal.remember(key);
         if (journal.event(key) != 0) return 8;
         QEventLoop loop;
-        QTimer::singleShot(6800, &loop, &QEventLoop::quit);
+        QTimer::singleShot(11200, &loop, &QEventLoop::quit);
         std::optional<DeliveryResult> answer;
-        if (!submitDelivery(manager, destination, token, intent, [&](DeliveryResult result) {
+        if (!submitAdmittedZipDelivery(manager, destination, token, QUuid("00000000-0000-0000-0000-000000000090"),
+                                      intent, [&](DeliveryResult result) {
             answer = result;
             loop.quit();
         }, true)) return 9;
         loop.exec();
         if (!answer) return 10;
-        if (first) return answer->disposition == RemoteDisposition::unverified && journal.event(key) == 0 ? 0 : 11;
+        if (denied) return answer->disposition == RemoteDisposition::review && journal.event(key) == 0 ? 0 : 22;
+        if (first || unavailable) return answer->disposition == RemoteDisposition::unverified && journal.event(key) == 0 ? 0 : 11;
         if (answer->disposition != RemoteDisposition::applied || answer->event != 99 || answer->revision != 5)
             return 12;
         return journal.confirm(key, key, *answer->event) && journal.event(key) == 99 ? 0 : 13;

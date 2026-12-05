@@ -54,10 +54,25 @@ def run(executable, persist=None):
 
     requests = []
     events = {}
+    admissions = []
 
     class ReplayHandler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
+
+        def do_GET(self):
+            assert self.path == '/v1/capabilities'
+            assert self.headers.get('Authorization') == 'Bearer anonymous-fixture-token-2026'
+            admissions.append(self.path)
+            count = len(admissions)
+            workspace = '00000000-0000-0000-0000-000000000091' if count == 1 else '00000000-0000-0000-0000-000000000090'
+            payload = json.dumps(dict(workspace=workspace, protocol=1,
+                               features=['delivery-read', 'request-replay', 'zip-delivery', 'folder-delivery'])).encode()
+            self.send_response(503 if count == 2 else 200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_POST(self):
             item = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -84,19 +99,21 @@ def run(executable, persist=None):
             worker = Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                for phase in ('first', 'second'):
+                for phase in ('denied', 'unavailable', 'first', 'second'):
                     subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}',
-                                    '--journal-roundtrip', str(journal), phase], timeout=9, check=True)
+                                    '--journal-roundtrip', str(journal), phase], timeout=14, check=True)
+                    if phase in ('denied', 'unavailable'):
+                        assert not requests and not events, 'No write before a successful workspace check'
             finally:
                 server.shutdown()
                 worker.join(3)
-        assert len(requests) == 2 and requests[0] == requests[1] and len(events) == 1
+        assert len(admissions) == 4 and len(requests) == 2 and requests[0] == requests[1] and len(events) == 1
         db = sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)
         try:
             assert db.execute('SELECT event FROM attempt').fetchall() == [(99,)]
         finally:
             db.close()
-    print('Native SQLite journal reopened across two processes and sent the same request after losing a receipt.')
+    print('Workspace mismatch and temporary outage sent nothing; the reopened journal replayed one online delivery.')
 
 
 def run_folder(executable, persist_blob=None, persist_folder=None):

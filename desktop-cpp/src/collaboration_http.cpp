@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
 #include <QTimer>
@@ -83,16 +84,22 @@ void receive(QNetworkReply* reply, std::function<void(int, bool, const QByteArra
 }
 }
 
-bool checkCollaborationService(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
-                               const QUuid& workspace, std::function<void(bool)> completed, bool allowTestLoopback)
+namespace {
+// true/false reflects an authoritative capability check; null means retry later.
+bool checkAdmission(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                    const QUuid& workspace, std::function<void(std::optional<bool>)> completed, bool allowTestLoopback)
 {
     if (!validDestination(base, token, allowTestLoopback) || workspace.isNull() || !completed)
         return false;
     auto request = authorized(base, token, QStringLiteral("/v1/capabilities"), QStringLiteral("application/json"));
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
     request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
-    receive(manager.get(request), [workspace, completed = std::move(completed)](int, bool valid, const QByteArray& body) {
-        const auto object = valid ? QJsonDocument::fromJson(body).object() : QJsonObject{};
+    receive(manager.get(request), [workspace, completed = std::move(completed)](int status, bool valid, const QByteArray& body) {
+        if (!valid) {
+            completed(status == 401 || status == 403 ? std::optional<bool>{false} : std::optional<bool>{});
+            return;
+        }
+        const auto object = QJsonDocument::fromJson(body).object();
         if (object.value("protocol").toInteger(-1) != 1 ||
             object.value("workspace").toString() != workspace.toString(QUuid::WithoutBraces) ||
             !object.value("features").isArray()) {
@@ -112,6 +119,17 @@ bool checkCollaborationService(QNetworkAccessManager& manager, const QUrl& base,
                   known.contains(QStringLiteral("zip-delivery")) && known.contains(QStringLiteral("folder-delivery")));
     });
     return true;
+}
+
+} // namespace
+
+bool checkCollaborationService(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                               const QUuid& workspace, std::function<void(bool)> completed, bool allowTestLoopback)
+{
+    if (!completed) return false;
+    return checkAdmission(manager, base, token, workspace, [completed = std::move(completed)](std::optional<bool> result) {
+        completed(result.value_or(false));
+    }, allowTestLoopback);
 }
 
 bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
@@ -139,6 +157,23 @@ bool submitDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByt
         completed(result);
     });
     return true;
+}
+
+bool submitAdmittedZipDelivery(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
+                              const QUuid& workspace, const DeliveryIntent& intent,
+                              std::function<void(DeliveryResult)> completed, bool allowTestLoopback)
+{
+    if (!completed) return false;
+    return checkAdmission(manager, base, token, workspace,
+        [guard = QPointer<QNetworkAccessManager>(&manager), base, token, intent, completed = std::move(completed),
+         allowTestLoopback](std::optional<bool> admission) {
+            if (!admission.value_or(false)) {
+                completed({admission.has_value() ? RemoteDisposition::review : RemoteDisposition::unverified, {}, {}});
+                return;
+            }
+            if (!guard || !submitDelivery(*guard.data(), base, token, intent, completed, allowTestLoopback))
+                completed({RemoteDisposition::unverified, {}, {}});
+        }, allowTestLoopback);
 }
 
 bool uploadMaterialBlob(QNetworkAccessManager& manager, const QUrl& base, const QByteArray& token,
