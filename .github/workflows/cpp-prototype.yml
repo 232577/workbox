@@ -50,6 +50,11 @@ jobs:
         run: cmake --build .local/cpp-ci --config Release --parallel 1
       - name: Run the data and Qt regression tests
         run: ctest --test-dir .local/cpp-ci -C Release --verbose
+      - name: Replay native delivery requests against isolated PostgreSQL
+        shell: pwsh
+        run: |
+          if (-not $env:PGBIN) { throw 'The hosted Windows image did not provide PGBIN.' }
+          python desktop-cpp/experiments/test_collaboration_postgres.py "$env:PGBIN" .local/cpp-ci/Release/collaboration_http_test.exe
       - name: Read historical schema at verified release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

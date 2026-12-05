@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 
-def run(executable):
+def run(executable, persist=None):
     seen = []
     outcomes = ('applied', 'wrong-project', 'denied', 'redirect', 'oversize', 'missing')
 
@@ -66,6 +66,8 @@ def run(executable):
             requests.append(item)
             record = events.setdefault(item['request'], item)
             assert item == record
+            if persist is not None:
+                persist(item)
             receipt = json.dumps(dict(request=item['request'], project=item['project'],
                                       state='applied', revision=5, event=99)).encode()
             self.send_response(200)
