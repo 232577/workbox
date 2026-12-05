@@ -36,6 +36,13 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    find_package(Threads REQUIRED)
+    add_executable(delivery_queue_test tests/delivery_queue_test.cpp src/delivery_queue.cpp)
+    target_include_directories(delivery_queue_test PRIVATE src)
+    target_compile_features(delivery_queue_test PRIVATE cxx_std_20)
+    target_link_libraries(delivery_queue_test PRIVATE Threads::Threads)
+    add_test(NAME cpp_delivery_queue_contract COMMAND delivery_queue_test)
+    set_tests_properties(cpp_delivery_queue_contract PROPERTIES TIMEOUT 15)
     add_executable(project_store_test tests/project_store_test.cpp)
     target_link_libraries(project_store_test PRIVATE workbox_project_store)
     add_test(NAME cpp_project_store_contract
