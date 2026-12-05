@@ -1,4 +1,5 @@
 #include "prototype_window.hpp"
+#include "project_store.hpp"
 
 #include <QApplication>
 #include <QComboBox>
