@@ -1,24 +1,89 @@
 #include "delivery_queue.hpp"
+#include "prototype_window.hpp"
 
-#include <QCoreApplication>
+#include <QApplication>
+#include <QComboBox>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QListView>
 #include <QProcess>
+#include <QPushButton>
+#include <QTest>
+#include <QWidget>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <type_traits>
 
 using workbox::prototype::DeliveryQueue;
 using namespace std::chrono_literals;
 
+namespace {
+int exerciseBoard(const QString& path, std::atomic_bool& start, const DeliveryQueue::Archive& archive)
+{
+#ifdef _WIN32
+    const std::filesystem::path source(path.toStdWString());
+#else
+    const std::filesystem::path source(path.toStdString());
+#endif
+    if (workbox::prototype::createPrototypeWindow(source)->findChild<QPushButton*>("trialDeliveryAction")) return 10;
+    auto window = workbox::prototype::createDeliveryTrialWindow(source, archive);
+    window->show();
+    const auto find = [&](const auto& widgets, const QString& name) {
+        using Pointer = typename std::decay_t<decltype(widgets)>::value_type;
+        for (const auto widget : widgets)
+            if (widget->accessibleName() == name) return widget;
+        return Pointer{};
+    };
+    auto* view = find(window->findChildren<QComboBox*>(), QStringLiteral("项目视图"));
+    auto* action = window->findChild<QPushButton*>("trialDeliveryAction");
+    if (!view || !action) return 11;
+    view->setCurrentIndex(1);
+    QTest::qWait(30);
+    auto* ready = find(window->findChildren<QListView*>(), QStringLiteral("待交付列"));
+    auto* done = find(window->findChildren<QListView*>(), QStringLiteral("已完成列"));
+    if (!ready || !done) return 12;
+    const auto card = [](QListView* lane, int id) {
+        const auto name = QStringLiteral("Anonymous reference ZIP %1").arg(id);
+        for (int row = 0; row < lane->model()->rowCount(); ++row) {
+            const auto index = lane->model()->index(row, 0);
+            if (index.data(Qt::DisplayRole).toString().startsWith(name)) return index;
+        }
+        return QModelIndex{};
+    };
+    for (const int id : {1, 2, 3}) {
+        const auto index = card(ready, id);
+        if (!index.isValid()) return 13;
+        QTest::mouseClick(ready->viewport(), Qt::LeftButton, Qt::NoModifier, ready->visualRect(index).center());
+        if (!action->isEnabled()) return 14;
+        QTest::mouseClick(action, Qt::LeftButton);
+        if (action->isEnabled()) return 15;
+    }
+    if (card(done, 1).isValid() || card(done, 3).isValid()) return 16;
+    start.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + 25s;
+    while ((!card(done, 1).isValid() || !card(done, 3).isValid()) &&
+            std::chrono::steady_clock::now() < deadline) QTest::qWait(20);
+    const auto failed = card(ready, 2);
+    if (!card(done, 1).isValid() || !card(done, 3).isValid() || !failed.isValid() || card(done, 2).isValid())
+        return 17;
+    QTest::mouseClick(ready->viewport(), Qt::LeftButton, Qt::NoModifier, ready->visualRect(failed).center());
+    return action->isEnabled() ? 0 : 18;
+}
+}
+
 int main(int argc, char** argv)
 {
-    QCoreApplication app(argc, argv);
+    QApplication app(argc, argv);
     const auto values = app.arguments();
-    if (values.size() != 5) return 2;
+    const bool ui = values.size() == 6 && values[5] == "--ui";
+    if (values.size() != 5 && !ui) return 2;
+    std::atomic_bool start{!ui};
     const auto archive = [&](std::int64_t id, std::stop_token stop) -> std::optional<std::int64_t> {
+        while (!start.load() && !stop.stop_requested()) std::this_thread::sleep_for(5ms);
         if (stop.stop_requested()) return std::nullopt;
         QProcess process;
         process.setProgram(values[1]);
@@ -46,9 +111,11 @@ int main(int argc, char** argv)
         if (receipt.value(QStringLiteral("event")).isNull()) return std::nullopt;
         const auto event = receipt.value(QStringLiteral("event")).toInteger();
         // The test drops project 3's valid receipt after the actual worker commit.
-        if (event <= 0 || id == 3) throw DeliveryQueue::ReceiptUnavailable{};
+        if (event <= 0 || (!ui && id == 3)) throw DeliveryQueue::ReceiptUnavailable{};
         return event;
     };
+    if (ui)
+        return exerciseBoard(values[3] + QStringLiteral("/fixture.sqlite3"), start, archive);
     DeliveryQueue queue(archive);
     using E = DeliveryQueue::Enqueue;
     using O = DeliveryQueue::Outcome;

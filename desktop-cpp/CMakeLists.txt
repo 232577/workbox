@@ -30,6 +30,7 @@ endif()
 
 if(WORKBOX_CPP_BUILD_GUI)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Core Widgets)
+    find_package(Threads REQUIRED)
     add_library(workbox_original_site_snapshot STATIC src/original_site_snapshot.cpp)
     target_include_directories(workbox_original_site_snapshot PUBLIC src)
     target_compile_features(workbox_original_site_snapshot PUBLIC cxx_std_20)
@@ -38,8 +39,8 @@ if(WORKBOX_CPP_BUILD_GUI)
         target_compile_options(workbox_original_site_snapshot PUBLIC /utf-8)
     endif()
 
-    add_library(workbox_prototype_window STATIC src/prototype_window.cpp)
-    target_link_libraries(workbox_prototype_window PUBLIC workbox_project_store Qt6::Widgets)
+    add_library(workbox_prototype_window STATIC src/prototype_window.cpp src/delivery_queue.cpp)
+    target_link_libraries(workbox_prototype_window PUBLIC workbox_project_store Qt6::Widgets PRIVATE Threads::Threads)
     qt_add_executable(WorkBoxCppPrototype src/main.cpp)
     target_link_libraries(WorkBoxCppPrototype PRIVATE workbox_prototype_window)
     set_target_properties(WorkBoxCppPrototype PROPERTIES WIN32_EXECUTABLE TRUE)
@@ -91,14 +92,21 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_collaboration_http.py"
                     "$<TARGET_FILE:collaboration_http_test>")
         set_tests_properties(cpp_collaboration_http_contract PROPERTIES TIMEOUT 55)
-        add_executable(delivery_transaction_bridge_test experiments/delivery_transaction_bridge_test.cpp src/delivery_queue.cpp)
+        add_executable(delivery_transaction_bridge_test experiments/delivery_transaction_bridge_test.cpp)
         target_include_directories(delivery_transaction_bridge_test PRIVATE src)
         target_compile_features(delivery_transaction_bridge_test PRIVATE cxx_std_20)
-        target_link_libraries(delivery_transaction_bridge_test PRIVATE Qt6::Core Threads::Threads)
+        if(MSVC)
+            target_compile_options(delivery_transaction_bridge_test PRIVATE /utf-8)
+        endif()
+        target_link_libraries(delivery_transaction_bridge_test PRIVATE workbox_prototype_window Qt6::Test)
         add_test(NAME cpp_legacy_delivery_transaction_bridge
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
                     --exercise "$<TARGET_FILE:delivery_transaction_bridge_test>")
-        set_tests_properties(cpp_legacy_delivery_transaction_bridge PROPERTIES TIMEOUT 60)
+        add_test(NAME cpp_legacy_delivery_board_trial
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
+                    --exercise-ui "$<TARGET_FILE:delivery_transaction_bridge_test>")
+        set_tests_properties(cpp_legacy_delivery_transaction_bridge cpp_legacy_delivery_board_trial
+            PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         add_executable(original_site_snapshot_test tests/original_site_snapshot_test.cpp)
         target_link_libraries(original_site_snapshot_test PRIVATE workbox_original_site_snapshot)
         add_test(NAME cpp_original_site_snapshot_contract COMMAND original_site_snapshot_test)

@@ -341,8 +341,8 @@ private:
 
 class PrototypeWindow final : public QWidget {
 public:
-    explicit PrototypeWindow(const std::filesystem::path& source)
-        : store_(source)
+    explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {})
+        : store_(source), source_(source)
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
         resize(1010, 620);
@@ -451,6 +451,20 @@ public:
         archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
         archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
         sideLayout->addWidget(archiveAction_);
+        if (trial && store_.canEdit()) {
+            delivery_.emplace(std::move(trial));
+            deliveryAction_ = new QPushButton(QStringLiteral("交付所选项目"));
+            deliveryAction_->setObjectName(QStringLiteral("trialDeliveryAction"));
+            sideLayout->addWidget(deliveryAction_);
+            deliveryNotice_ = new QLabel;
+            deliveryNotice_->setObjectName(QStringLiteral("trialDeliveryResult"));
+            deliveryNotice_->setTextFormat(Qt::PlainText);
+            deliveryNotice_->setWordWrap(true);
+            sideLayout->addWidget(deliveryNotice_);
+            connect(deliveryAction_, &QPushButton::clicked, this, [this] { queueSelectedDelivery(); });
+            deliveryTimer_.setInterval(35);
+            connect(&deliveryTimer_, &QTimer::timeout, this, [this] { readDeliveryResults(); });
+        }
         splitter->addWidget(side);
         splitter->setStretchFactor(0, 1);
         splitter->setCollapsible(0, false);
@@ -524,6 +538,64 @@ private:
         scalePreview_->setText(QStringLiteral("预览 %1%").arg(percent));
     }
 
+    const Project* selectedDeliveryProject() const
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.size() != 1 || archivedView() || searchTimer_.isActive()) return nullptr;
+        const auto* project = model_->projectAt(rows.first().row());
+        return project && project->status == Status::ready && !project->blocked &&
+            !pendingDelivery_.contains(project->id) && !unverifiedDelivery_.contains(project->id)
+            ? project : nullptr;
+    }
+
+    void queueSelectedDelivery()
+    {
+        const auto* project = selectedDeliveryProject();
+        if (!delivery_ || !project) return;
+        const auto id = project->id;
+        if (delivery_->enqueue(id) != DeliveryQueue::Enqueue::accepted) return;
+        failedDelivery_.erase(id);
+        pendingDelivery_.insert(id);
+        deliveryNotice_->setText(QStringLiteral("已加入后台队列，可继续处理其他项目。"));
+        if (!deliveryTimer_.isActive()) deliveryTimer_.start();
+        updateDetails();
+    }
+
+    void readDeliveryResults()
+    {
+        const auto results = delivery_->takeResults();
+        if (results.empty()) return;
+        std::optional<ProjectStore> fresh;
+        int verified = 0, failed = 0, review = 0;
+        for (const auto& row : results) {
+            pendingDelivery_.erase(row.project);
+            if (row.outcome == DeliveryQueue::Outcome::committed && row.event) {
+                try {
+                    if (!fresh) fresh.emplace(source_);
+                    if (fresh->hasCurrentZipDeliveryEvent(row.project, *row.event)) {
+                        ++verified;
+                        continue;
+                    }
+                } catch (const std::exception&) {
+                    // No advance when the committed event cannot be read back.
+                }
+            }
+            if (row.outcome == DeliveryQueue::Outcome::failed || row.outcome == DeliveryQueue::Outcome::cancelled) {
+                ++failed;
+                failedDelivery_.insert(row.project);
+            } else {
+                ++review;
+                unverifiedDelivery_.insert(row.project);
+            }
+        }
+        if (verified) {
+            store_ = std::move(*fresh);
+            reload();
+        }
+        deliveryNotice_->setText(QStringLiteral("已核对 %1，失败 %2，待核对 %3。").arg(verified).arg(failed).arg(review));
+        if (pendingDelivery_.empty()) deliveryTimer_.stop();
+        updateDetails();
+    }
     void applyFontScale(int percent, bool persist)
     {
         if (percent == activeScale_) return;
@@ -757,6 +829,7 @@ private:
         apply_->setEnabled(false);
         archiveAction_->setText(archivedView() ? QStringLiteral("恢复所选项目") : QStringLiteral("归档所选项目"));
         archiveAction_->setEnabled(false);
+        if (deliveryAction_) deliveryAction_->setEnabled(selectedDeliveryProject() != nullptr);
         if (rows.isEmpty()) {
             details_->setText(QStringLiteral("选择项目查看摘要。按 Ctrl 或 Shift 可选择多项。"));
             return;
@@ -766,6 +839,9 @@ private:
         const bool currentSelected = focusedRow >= 0 && selectionModel->isRowSelected(focusedRow, {});
         const auto& project = *model_->projectAt(currentSelected ? focusedRow : rows.first().row());
         QStringList details{decode(project.name), statusName(project.status)};
+        if (pendingDelivery_.contains(project.id)) details.append(QStringLiteral("后台交付中"));
+        else if (unverifiedDelivery_.contains(project.id)) details.append(QStringLiteral("交付结果待核对，暂不重试"));
+        else if (failedDelivery_.contains(project.id)) details.append(QStringLiteral("交付失败，可以重试"));
         const auto sync = syncStatusLabel(project.collaboration);
         if (!sync.isEmpty()) details.append(sync);
         if (!project.batchName.empty()) {
@@ -808,7 +884,7 @@ private:
             details.append(QStringLiteral("所选项目中有工作目录需要恢复的项目。"));
         } else if (rows.size() > 500) {
             details.append(QStringLiteral("一次最多更新 500 项。"));
-        } else if (!searchTimer_.isActive()) {
+        } else if (!searchTimer_.isActive() && !delivery_) {
             target_->setEnabled(store_.canEdit() && !archivedView() && !unresolvedDelivery);
             apply_->setEnabled(store_.canEdit() && !archivedView() && !unresolvedDelivery);
             archiveAction_->setEnabled(store_.canEdit());
@@ -819,7 +895,8 @@ private:
     void applyStatus()
     {
         const auto rows = table_->selectionModel()->selectedRows();
-        if (!store_.canEdit() || archivedView() || searchTimer_.isActive() || rows.isEmpty() || rows.size() > 500) {
+        if (delivery_ || !store_.canEdit() || archivedView() || searchTimer_.isActive() ||
+                rows.isEmpty() || rows.size() > 500) {
             return;
         }
         const auto target = statuses[target_->currentIndex()];
@@ -888,6 +965,10 @@ private:
     }
 
     ProjectStore store_;
+    std::filesystem::path source_;
+    std::optional<DeliveryQueue> delivery_;
+    std::unordered_set<std::int64_t> pendingDelivery_, failedDelivery_, unverifiedDelivery_;
+    QTimer deliveryTimer_;
     QTimer searchTimer_;
     QSettings settings_{QSettings::IniFormat, QSettings::UserScope,
                         QStringLiteral("WorkBox"), QStringLiteral("CppPrototype")};
@@ -914,6 +995,8 @@ private:
     QComboBox* target_{};
     QPushButton* apply_{};
     QPushButton* archiveAction_{};
+    QPushButton* deliveryAction_{};
+    QLabel* deliveryNotice_{};
     QLabel* message_{};
 };
 }
@@ -923,6 +1006,11 @@ namespace workbox::prototype {
 std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source)
 {
     return std::make_unique<PrototypeWindow>(source);
+}
+
+std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive)
+{
+    return std::make_unique<PrototypeWindow>(source, std::move(archive));
 }
 
 }  // namespace workbox::prototype

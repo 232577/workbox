@@ -86,14 +86,17 @@ def readback(root: Path, token: str, project: int) -> dict:
     return {"project":project,"event":rows[0][0],"site_pending":rows[0][2]=="pending"}
 
 
-def exercise(executable: Path) -> None:
+def exercise(executable: Path, *, ui: bool = False) -> None:
     with TemporaryDirectory(prefix="wb-native-delivery-oracle-") as directory:
         root=Path(directory).resolve(strict=True)
         token=uuid4().hex
         (root / marker_name).write_text(token,encoding="ascii")
         box, ids=test_snapshot(root)
         before={p:sha256(p.read_bytes()).digest() for p in root.glob("*.zip")}
-        completed=subprocess.run([str(executable),sys.executable,str(Path(__file__).resolve()),str(root),token],
+        arguments = [str(executable),sys.executable,str(Path(__file__).resolve()),str(root),token]
+        if ui:
+            arguments.append("--ui")
+        completed=subprocess.run(arguments,
                                  capture_output=True,text=True,timeout=40)
         assert completed.returncode==0, (completed.stdout,completed.stderr)
         with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
@@ -109,8 +112,8 @@ def exercise(executable: Path) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv)==3 and sys.argv[1]=="--exercise":
-        exercise(Path(sys.argv[2]).resolve(strict=True))
+    if len(sys.argv)==3 and sys.argv[1] in ("--exercise", "--exercise-ui"):
+        exercise(Path(sys.argv[2]).resolve(strict=True), ui=sys.argv[1]=="--exercise-ui")
     elif len(sys.argv)==5 and sys.argv[1]=="--worker":
         print(json.dumps(worker(Path(sys.argv[2]).resolve(strict=True),sys.argv[3],int(sys.argv[4]))))
     elif len(sys.argv)==5 and sys.argv[1]=="--readback":
