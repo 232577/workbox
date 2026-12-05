@@ -277,7 +277,7 @@ def exercise_scrolled_lane_contract(executable: Path, folder: Path) -> None:
 
 
 def exercise_collaboration_status_contract(executable: Path, folder: Path) -> None:
-    for status in ('pending','applied','review','stale'):
+    for status in ('pending','applied','review','stale','missing-entry','wrong-revision','pending-with-receipt','noninteger-event'):
         path = folder / f'collaboration-{status}.db'
         create_fixture(path)
         with closing(sqlite3.connect(path)) as db, db:
@@ -288,10 +288,13 @@ def exercise_collaboration_status_contract(executable: Path, folder: Path) -> No
                 CREATE TABLE collaboration_zip_deliveries(event_id INTEGER, request TEXT);
                 CREATE TABLE collaboration_delivery_review(request TEXT);
             """)
-            applied = status in ('applied','stale')
-            db.execute('INSERT INTO collaboration_deliveries VALUES (?,?,?,?,?)',
-                       ('anonymous', 'applied' if applied else 'pending', 1,
-                        2 if applied else None, 99 if applied else None))
+            applied = status in ('applied','stale','wrong-revision','noninteger-event')
+            if status != 'missing-entry':
+                db.execute('INSERT INTO collaboration_deliveries VALUES (?,?,?,?,?)',
+                           ('anonymous', 'applied' if applied else 'pending', 1,
+                            3 if status == 'wrong-revision' else 2 if applied else None,
+                            'not-a-number' if status == 'noninteger-event' else
+                            99 if applied or status == 'pending-with-receipt' else None))
             db.execute('INSERT INTO collaboration_zip_deliveries VALUES (?,?)',(event,'anonymous'))
             if status == 'review':
                 db.execute('INSERT INTO collaboration_delivery_review VALUES (?)',('anonymous',))
@@ -301,7 +304,8 @@ def exercise_collaboration_status_contract(executable: Path, folder: Path) -> No
                            (event,))
         snapshot = sha256(path.read_bytes()).digest()
         figure = folder / f'collaboration-{status}.png'
-        subprocess.run([str(executable),'--collaboration-state-contract',str(path),status,str(figure)], check=True)
+        expected = status if status in ('pending','applied','stale') else 'review'
+        subprocess.run([str(executable),'--collaboration-state-contract',str(path),expected,str(figure)], check=True)
         assert sha256(path.read_bytes()).digest() == snapshot
         assert figure.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
 

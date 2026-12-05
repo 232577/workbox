@@ -462,13 +462,16 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
         try {
             Statement states(snapshot, R"sql(
                 SELECT p.id, CASE
-                  WHEN r.request IS NOT NULL OR d.state IN ('conflict','missing') THEN 'review'
-                  WHEN d.state='applied' AND d.service_event>0
+                  WHEN d.request IS NULL OR r.request IS NOT NULL THEN 'review'
+                  WHEN typeof(d.expected_revision)<>'integer' OR d.expected_revision<0 THEN 'review'
+                  WHEN d.state='applied' AND typeof(d.service_event)='integer' AND d.service_event>0
+                       AND typeof(d.service_revision)='integer'
                        AND d.service_revision=d.expected_revision+1 THEN 'applied'
-                  WHEN d.state='pending' THEN 'pending' ELSE 'review' END
+                  WHEN d.state='pending' AND d.service_revision IS NULL
+                       AND d.service_event IS NULL THEN 'pending' ELSE 'review' END
                 FROM collaboration_zip_deliveries z
                 JOIN delivery_events e ON e.id=z.event_id JOIN projects p ON p.id=e.project_id
-                JOIN collaboration_deliveries d ON d.request=z.request
+                LEFT JOIN collaboration_deliveries d ON d.request=z.request
                 LEFT JOIN collaboration_delivery_review r ON r.request=d.request
                 WHERE p.status='已交付' AND e.id=(
                     SELECT max(id) FROM delivery_events WHERE project_id=p.id)
