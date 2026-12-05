@@ -210,6 +210,11 @@ def exercise_zip_preflight_contract(executable: Path, folder: Path) -> None:
                        (row, project, str(file), file.name, size, sha256(raw).hexdigest()))
         db.execute("""INSERT INTO zip_bundles(zip_id,member_names,match_state,reason)
                       VALUES(12,'[]','needs-review','anonymous ambiguity')""")
+    alternate = allowed / "same-size-replacement.zip"
+    with ZipFile(alternate, "x") as archive:
+        archive.writestr("anonymous.txt", "anonymous isolated delivery contracx")
+    assert alternate.stat().st_size == (allowed / "valid.zip").stat().st_size
+    actual.append(alternate)
     before = {file: sha256(file.read_bytes()).digest() for file in [source, *actual]}
     subprocess.run([str(executable), "--zip-preflight-contract", str(source), str(allowed)], check=True)
     assert all(sha256(file.read_bytes()).digest() == digest for file, digest in before.items())

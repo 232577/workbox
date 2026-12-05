@@ -1,4 +1,5 @@
 #include "project_store.hpp"
+#include "zip_source_integrity.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -599,6 +600,19 @@ ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,
     if (multiple) return {State::ambiguous, std::nullopt};
     return chosen ? ZipDeliverySource{State::singleZip, chosen}
                   : ZipDeliverySource{State::noFiles, std::nullopt};
+}
+
+bool ProjectStore::verifyZipDeliverySource(std::int64_t projectId, std::int64_t selectedZip,
+                                           const std::filesystem::path& allowedRoot,
+                                           std::stop_token stop) const {
+    if (stop.stop_requested() || selectedZip <= 0) return false;
+    const auto source = previewZipDelivery(projectId, allowedRoot);
+    if (source.state != ZipDeliverySourceState::singleZip || source.zipId != selectedZip) return false;
+    Statement row(connection_.get(), "SELECT path,size,sha256 FROM zips WHERE id=?");
+    row.bind(1, selectedZip);
+    if (!row.next()) return false;
+    auto file = std::filesystem::u8path(row.text(0));
+    return matchesRecordedZipBytes(file.make_preferred(), row.integer(1), row.text(2), stop);
 }
 
 void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status target,

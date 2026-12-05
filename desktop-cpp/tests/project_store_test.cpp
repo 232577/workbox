@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -238,6 +240,32 @@ void checkZipPreflight(const std::filesystem::path& source, const std::filesyste
     expect(13, State::noFiles);
     expect(14, State::unsafe);
     expect(999, State::notReady);
+#ifdef _WIN32
+    check(store.verifyZipDeliverySource(1, 11, allowed), "Original ZIP must match its recorded bytes.");
+    const auto read = [](const std::filesystem::path& file) {
+        std::ifstream stream(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto write = [](const std::filesystem::path& file, const std::string& raw) {
+        std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+        stream.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        return stream.good();
+    };
+    const auto path = allowed / "valid.zip";
+    const auto original = read(path);
+    const auto replacement = read(allowed / "same-size-replacement.zip");
+    check(!original.empty() && original.size() == replacement.size() && original != replacement,
+          "The replacement must be a different ZIP with an identical byte count.");
+    check(write(path, replacement), "Could not substitute the anonymous ZIP.");
+    const auto selectedBySize = store.previewZipDelivery(1, allowed);
+    const auto wronglyVerified = store.verifyZipDeliverySource(1, 11, allowed);
+    check(write(path, original), "Could not reset the anonymous fixture.");
+    check(selectedBySize.state == State::singleZip && !wronglyVerified &&
+          store.verifyZipDeliverySource(1, 11, allowed), "Queued same-size content replacement was not detected.");
+    std::stop_source stop;
+    stop.request_stop();
+    check(!store.verifyZipDeliverySource(1, 11, allowed, stop.get_token()), "A cancelled verification must not succeed.");
+#endif
 }
 
 void checkIntakeReceipts(const std::filesystem::path& source)
