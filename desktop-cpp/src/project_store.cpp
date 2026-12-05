@@ -7,8 +7,10 @@
 #endif
 
 #include <array>
+#include <charconv>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 namespace workbox::prototype {
 namespace {
@@ -172,6 +174,115 @@ std::string_view trimSearch(std::string_view query) {
         return {};
     }
     return query.substr(first, query.find_last_not_of(whitespace) - first + 1);
+}
+
+std::optional<std::vector<std::int64_t>> parseReceiptProjectIds(std::string_view json)
+{
+    // The stored contract is a nonempty JSON array of positive integer SQLite IDs.
+    if (json.size() > 4 * 1024 * 1024) return std::nullopt;
+    const auto spaces = [&] {
+        while (!json.empty() && std::string_view(" \t\r\n").find(json.front()) != std::string_view::npos)
+            json.remove_prefix(1);
+    };
+    spaces();
+    if (json.empty() || json.front() != '[') return std::nullopt;
+    json.remove_prefix(1);
+    std::vector<std::int64_t> ids;
+    for (;;) {
+        spaces();
+        if (json.empty() || json.front() < '1' || json.front() > '9') return std::nullopt;
+        std::int64_t id = 0;
+        const auto begin = json.data();
+        const auto result = std::from_chars(begin, begin + json.size(), id);
+        if (result.ec != std::errc{} || id <= 0) return std::nullopt;
+        ids.push_back(id);
+        json.remove_prefix(result.ptr - begin);
+        spaces();
+        if (json.empty()) return std::nullopt;
+        const auto separator = json.front();
+        json.remove_prefix(1);
+        if (separator == ']') {
+            spaces();
+            if (json.empty()) return ids;
+            return std::nullopt;
+        }
+        if (separator != ',') return std::nullopt;
+    }
+}
+
+struct ReceiptMemberships {
+    std::unordered_map<std::int64_t, std::vector<IntakeReceiptBatch>> byProject;
+    std::size_t warnings = 0;
+};
+
+ReceiptMemberships readReceiptMemberships(sqlite3* db)
+{
+    ReceiptMemberships result;
+    bool receipts = false, canonicalView = false, groupMessages = false;
+    Statement objects(db, R"sql(
+        SELECT name FROM sqlite_master
+        WHERE type IN ('table','view') AND name IN ('intake_receipts','project_canonical','task_group_messages')
+    )sql");
+    while (objects.next()) {
+        const auto name = objects.text(0);
+        receipts = receipts || name == "intake_receipts";
+        canonicalView = canonicalView || name == "project_canonical";
+        groupMessages = groupMessages || name == "task_group_messages";
+    }
+    if (!receipts) return result;
+    if (!canonicalView) {
+        ++result.warnings;
+        return result;
+    }
+    std::unordered_set<std::int64_t> covered;
+    if (groupMessages) {
+        Statement claimed(db, R"sql(
+            SELECT receipt_id FROM task_group_messages WHERE receipt_id IS NOT NULL
+            UNION
+            SELECT r.id FROM task_group_messages g JOIN messages m ON m.id=g.history_message_id
+            JOIN intake_receipts r ON r.batch_id=m.batch_id AND r.raw_text=m.raw_text WHERE r.state='committed'
+        )sql");
+        while (claimed.next()) covered.insert(claimed.integer(0));
+    }
+    struct Identity { std::int64_t canonical; Status status; bool deleted; };
+    std::unordered_map<std::int64_t, Identity> projects;
+    Statement identities(db, R"sql(
+        SELECT c.project_id, c.canonical_id, p.status, d.deleted_at IS NOT NULL
+        FROM project_canonical c JOIN projects p ON p.id=c.canonical_id
+        LEFT JOIN project_deletions d ON d.project_id=p.id
+    )sql");
+    while (identities.next()) {
+        projects.emplace(identities.integer(0), Identity{
+            identities.integer(1), parseStatus(identities.text(2)), identities.integer(3) != 0});
+    }
+    Statement rows(db, "SELECT id,project_ids FROM intake_receipts WHERE state='committed' ORDER BY id");
+    while (rows.next()) {
+        const auto receiptId = rows.integer(0);
+        if (covered.contains(receiptId)) continue;
+        const auto ids = parseReceiptProjectIds(rows.text(1));
+        if (!ids) {
+            ++result.warnings;
+            continue;
+        }
+        std::unordered_set<std::int64_t> members;
+        IntakeReceiptBatch batch{receiptId, 0, 0, 0};
+        bool missing = false;
+        for (const auto id : *ids) {
+            const auto found = projects.find(id);
+            if (found == projects.end()) {
+                missing = true;
+                continue;
+            }
+            const auto& project = found->second;
+            if (!members.insert(project.canonical).second || project.deleted) continue;
+            ++batch.total;
+            batch.delivered += project.status == Status::delivered;
+            batch.pendingDelivery += project.status == Status::ready;
+        }
+        if (missing) ++result.warnings;
+        for (const auto id : members) result.byProject[id].push_back(batch);
+    }
+    return result;
 }
 
 void validateProjectIds(std::span<const std::int64_t> ids) {
@@ -343,6 +454,14 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
     statement.bind(1, search);
     statement.bind(2, static_cast<std::int64_t>(archivedOnly));
     ProjectListing result;
+    ReceiptMemberships receipts;
+    try {
+        receipts = readReceiptMemberships(connection_.get());
+    } catch (const std::runtime_error&) {
+        // Optional receipt metadata must not make the verified base project list unreadable.
+        receipts.warnings = 1;
+    }
+    result.receiptWarnings = receipts.warnings;
     while (statement.next()) {
         const auto state = parseStatus(statement.text(2));
         ++result.statusCounts[static_cast<std::size_t>(state)];
@@ -350,6 +469,7 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
             const auto id = statement.integer(0);
             const auto binding = originalSiteBindings_.find(id);
             const auto siteBatch = siteBatchByProject.find(id);
+            auto receipt = receipts.byProject.find(id);
             result.projects.push_back({id, statement.text(1), state,
                                        statement.integer(3) != 0, statement.text(4),
                                        statement.text(5), statement.integer(6) != 0,
@@ -358,7 +478,9 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                                        statement.integer(7),
                                        siteBatch == siteBatchByProject.end()
                                            ? std::nullopt : std::optional{siteBatch->second},
-                                       statement.integer(8)});
+                                       statement.integer(8),
+                                       receipt == receipts.byProject.end()
+                                           ? std::vector<IntakeReceiptBatch>{} : std::move(receipt->second)});
         }
     }
     return result;

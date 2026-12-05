@@ -30,6 +30,13 @@ struct OriginalSiteBatch {
     std::int64_t pendingDelivery;
 };
 
+struct IntakeReceiptBatch {
+    std::int64_t id;
+    std::int64_t total;
+    std::int64_t delivered;
+    std::int64_t pendingDelivery;
+};
+
 struct Project {
     std::int64_t id;
     std::string name;
@@ -42,11 +49,13 @@ struct Project {
     std::int64_t intakeBatchTotal{};
     std::optional<OriginalSiteBatch> originalSiteBatch;
     std::int64_t intakeBatchId{};
+    std::vector<IntakeReceiptBatch> receiptBatches;
 };
 
 struct ProjectListing {
     std::vector<Project> projects;
     std::array<int, 4> statusCounts{};
+    std::size_t receiptWarnings{};
 };
 
 // The source is opened read-only. Edits apply to this process's private snapshot.

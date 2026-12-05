@@ -168,6 +168,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
         if verify_native_save:
             verify_round_trip(source)
             verify_archive_round_trip(source)
+            exercise_receipt_contract(executable, source.parent)
         if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
 
@@ -198,6 +199,30 @@ def exercise_original_batch_contract(executable: Path, folder: Path) -> None:
     snapshots = {file: sha256(file.read_bytes()).digest() for file in (source, deleted, restored)}
     subprocess.run([str(executable), "--original-site-batch-contract", *map(str, snapshots)], check=True)
     assert all(sha256(file.read_bytes()).digest() == digest for file, digest in snapshots.items())
+
+
+def exercise_receipt_contract(executable: Path, folder: Path) -> None:
+    source = folder / "intake-receipt-memberships.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS intake_receipts (
+            id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, raw_text TEXT NOT NULL,
+            candidates TEXT NOT NULL, state TEXT NOT NULL, batch_name TEXT NOT NULL,
+            project_ids TEXT NOT NULL, batch_id INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        db.executemany("""INSERT INTO intake_receipts
+                          (id,fingerprint,raw_text,candidates,state,batch_name,project_ids,batch_id)
+                          VALUES (?,?,?,'[]',?,'Anonymous fixture',?,1)""", [
+            (1, "receipt-one", "anonymous text 1", "committed", "[7, 1, 7]"),
+            (2, "receipt-two", "anonymous text 2", "committed", "[7, 3]"),
+            (3, "bad-bool", "anonymous text 3", "committed", "[false, 2]"),
+            (4, "bad-comma", "anonymous text 4", "committed", "[2,]"),
+            (5, "ignored", "anonymous text 5", "dismissed", "[2]"),
+            (6, "missing-reference", "anonymous text 6", "committed", "[999, 3]"),
+        ])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--receipt-batch-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
 
 
 if __name__ == "__main__":

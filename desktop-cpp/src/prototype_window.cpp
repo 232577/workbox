@@ -585,6 +585,9 @@ private:
             counts.append(QStringLiteral("%1 %2").arg(statusName(statuses[i])).arg(listing.statusCounts[i]));
         }
         counts_->setText(counts.join(QStringLiteral("  ·  ")));
+        if (listing.receiptWarnings != 0) {
+            counts_->setText(counts_->text() + QStringLiteral("  ·  有收件回执无法核实，保留已确认的批次依据"));
+        }
         updateDetails();
     }
 
@@ -622,6 +625,17 @@ private:
             const auto& batch = *project.originalSiteBatch;
             details.append(QStringLiteral("原站批次  %1（%2）· 共 %3 项")
                 .arg(decode(batch.label), decode(batch.id)).arg(static_cast<qlonglong>(batch.total)));
+        }
+        if (!project.receiptBatches.empty()) {
+            QStringList receiptSummaries;
+            const auto visibleCount = std::min<std::size_t>(project.receiptBatches.size(), 4);
+            for (std::size_t i = 0; i < visibleCount; ++i) {
+                const auto& batch = project.receiptBatches[i];
+                receiptSummaries.append(QStringLiteral("#%1 共 %2 项")
+                    .arg(static_cast<qlonglong>(batch.id)).arg(static_cast<qlonglong>(batch.total)));
+            }
+            if (visibleCount < project.receiptBatches.size()) receiptSummaries.append(QStringLiteral("…"));
+            details.append(QStringLiteral("收件回执  ") + receiptSummaries.join(QStringLiteral("、")));
         }
 
         bool blocked = false;

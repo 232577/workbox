@@ -218,6 +218,34 @@ void checkOriginalBatch(const std::filesystem::path& source,
     expect(ProjectStore(restored).listProjects(), 1, "orig-61", 3, 1, 1);
 }
 
+void checkIntakeReceipts(const std::filesystem::path& source)
+{
+    const ProjectStore store(source);
+    const auto list = store.listProjects();
+    const auto project = [](const ProjectListing& listing, Id id) -> const auto& {
+        const auto row = std::find_if(listing.projects.begin(), listing.projects.end(),
+                                      [id](const auto& value) { return value.id == id; });
+        check(row != listing.projects.end(), "Missing project in the receipt fixture.");
+        return *row;
+    };
+    const auto& canonical = project(list, 1);
+    check(canonical.receiptBatches.size() == 2 && canonical.receiptBatches[0].id == 1 &&
+              canonical.receiptBatches[0].total == 1 && canonical.receiptBatches[1].id == 2 &&
+              canonical.receiptBatches[1].total == 2 && canonical.receiptBatches[1].pendingDelivery == 1,
+          "Each committed receipt must count the canonical project once without collapsing other receipts.");
+    const auto filtered = store.listProjects("Alpha", Status::pending);
+    check(project(filtered, 1).receiptBatches[1].total == 2,
+          "Project filters must not narrow the receipt batch total.");
+    const auto& safeFallback = project(list, 2);
+    check(safeFallback.receiptBatches.empty() && safeFallback.intakeBatchTotal == 6 &&
+              list.receiptWarnings == 3 && filtered.receiptWarnings == 3,
+          "Malformed or dismissed receipts must not invent membership or change the local fallback.");
+    const auto& partial = project(list, 3);
+    check(partial.receiptBatches.size() == 2 && partial.receiptBatches[1].id == 6 &&
+              partial.receiptBatches[1].total == 1,
+          "A missing ID must not hide the other verified members of a valid receipt.");
+}
+
 }  // namespace
 
 #ifdef _WIN32
@@ -226,6 +254,10 @@ int wmain(int argc, wchar_t* argv[]) {
 int main(int argc, char* argv[]) {
 #endif
     try {
+        if (argc == 3 && std::filesystem::path(argv[1]) == "--receipt-batch-contract") {
+            checkIntakeReceipts(argv[2]);
+            return 0;
+        }
         if (argc == 5 && std::filesystem::path(argv[1]) == "--original-site-batch-contract") {
             checkOriginalBatch(argv[2], argv[3], argv[4]);
             return 0;
