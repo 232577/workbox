@@ -14,7 +14,7 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 ## C++ 实现选型
 
 - Qt Widgets 继续负责项目界面。Qt Core 提供 JSON 解码、Unicode 处理和 SHA-256；SQLite 沿用现有项目绑定和交付队列表结构。
-- 原站浏览器首选 Qt WebEngine。复用现版已测试的同源操作规则、脚本隔离与身份核对。网页登录仍由用户亲自完成。浏览器无持久配置的会话方案、脚本世界和完整部署清单以 Qt 文档为准。[浏览器会话配置](https://doc.qt.io/qt-6.8/qwebengineprofile.html) · [脚本执行环境](https://doc.qt.io/qt-6.8/qwebenginescript.html) · [Windows 部署要求](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)
+- 原站浏览器首选 Qt WebEngine。复用现版已测试的同源操作规则、脚本隔离与身份核对。匿名试验采用无持久配置；正式迁移还需达到现用版的会话恢复、用户主动保存账号时的原生表单登录，以及失败后手动登录的对等要求。[浏览器会话配置](https://doc.qt.io/qt-6.8/qwebengineprofile.html) · [脚本执行环境](https://doc.qt.io/qt-6.8/qwebenginescript.html) · [Windows 部署要求](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)
 - 浏览器移植先采用匿名本地站点，验证凭据只留在浏览器会话、限于原站来源和身份。正式构建单独核对 WebEngine 子进程、运行库、资源和中英文包，并比较打开联动前后的启动与内存占用。
 
 ## 迁移进度
@@ -52,3 +52,9 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 官方 [Qt 6.8.3 MSVC x64 WebEngine 扩展](https://download.qt.io/online/qtsdkrepository/windows_x86/extensions/qtwebengine/683/msvc2022_64/) 不在基础 SDK 的下载目录。已在 Windows 用官方 Qt Base、Declarative、Positioning、WebChannel 与 WebEngine 的 6.8.3 x64 包，在隔离目录按官方公布的 SHA-256 逐个校验后解包。未安装系统组件，未更改本机运行版本。
 
 用隔离 Qt SDK 作为 `CMAKE_PREFIX_PATH`，设置 `WORKBOX_CPP_WEBENGINE_PROBE=ON`、`WORKBOX_CPP_BUILD_GUI=OFF`、`WORKBOX_CPP_PROFILE_INCLUDE`，构建 `native_webengine_probe`。测试进程将 SDK 的 bin、plugins 与 QtWebEngineProcess 指向同一版本；可用 `QT_QPA_PLATFORM=offscreen` 跑 `python desktop-cpp/experiments/test_native_webengine_probe.py <probe.exe>`。4 个用例通过：匹配自定义 ID 时读到匿名任务 201；默认或错误 ID 读不到该节点；无效配置不启动页面。页面由内嵌数据生成，请求拦截器不允许外部资源，浏览器配置不持久化，也没有账号、提交或状态写入。下一步是原生进程在匿名本机站点独立验证账号和任务范围，而不是直接接通线上站点。
+
+### 登录恢复与自动同步的发布门槛
+
+以现用版 v1.0.0.20261205.1 的[会话恢复](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_session_restore.py#L126-L175)和[保存账号登录](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_saved_login.py#L164-L277)用例为对照。正式客户端必须分别验证：专用数据目录跨进程恢复会话，换数据目录或登出后不误用；只有用户已经明确保存账号时才走原生登录表单；手动输入优先；超时或失败回到手动入口，迟到结果不得提交或修改看板。
+
+在用户现有 Windows 电脑的独立测试目录启动实际 C++ 应用，使用匿名站和独立数据。先保留一条已绑定项目和一条待同步本地记录，重启时让测试站暂时不可用；测试站恢复后新增一条本人任务。只点一次重试，验收原窗口正常显示、账号重验、新任务自动入看板且不重复、旧待同步记录保留，不需要再点同步。追加注销、切号和旧请求延迟回来的用例，旧清单不得覆盖新账号。单独检查重试栏只占一行。启动时清除开发 SDK 相关搜索路径，验证包内浏览器子进程、资源及语言文件，无实站或真账号参与此阶段。
