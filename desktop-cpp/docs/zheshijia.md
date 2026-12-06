@@ -61,6 +61,8 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 
 匿名会话恢复试验使用 `test_native_webengine_session.py`（或 CTest 的 `cpp_optional_native_webengine_session_recovery`）。每次启动都是独立 C++ 进程；一次性测试站只发匿名持久 Cookie。正常退出后仅同一临时配置、同一测试端口可恢复；全新配置、无痕进程、不同端口及服务端撤销均读不到任务。参见 [Qt 的持久会话配置](https://doc.qt.io/qt-6.8/qwebengineprofile.html#persistentCookiesPolicy-prop)。此试验不验证正式 HTTPS 登录、保存密码、跨重启安装目录或正常桌面启动流程。
 
+网页定位 JSON 和浏览器数据目录分别验收。保持同一个浏览器数据目录和同一个测试站，改网页列表控件 ID 且不再发 Cookie：旧定位找不到控件，但登录没有失效；只改 JSON 后能找到新控件。无效 JSON 不访问测试站，恢复有效配置后会话仍可用。换浏览器数据目录则不能恢复原登录，即使定位配置有效。
+
 Windows 隔离看板的 `cpp_optional_native_webengine_board_recovery` 同时覆盖无痕及已登录两条链路。先由独立进程取得测试会话，退出后启动看板；站点首次响应 503，恢复后不再下发登录 Cookie，并提供一项新待办。点击一次重试即在同一窗口自动刷新只读列表，源项目状态、选择以及数据库均不变。已验证同名不同编号、重复刷新、切换匿名身份和合法空清单，尚未将线上待办导入项目库。
 
 Windows 上可运行 `python desktop-cpp/experiments/test_native_webengine_portable.py <隔离 Qt SDK> <构建目录> <新输出目录>`，用官方 `windeployqt` 备齐依赖，再移动试验包，用只有系统目录的 PATH 重跑匿名登录和看板测试。使用相对路径配置浏览器子进程、资源、插件、语言包，并核对关键文件与 SDK 散列一致。故意拿掉试验包的子进程时，由探针启动预检报错，不借用 SDK 中的程序。参考 [Qt WebEngine 部署说明](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)。试验仍使用宿主 Windows 已有的 VC 运行库，未验证干净系统、真实登录或正式安装。

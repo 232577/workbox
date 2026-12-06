@@ -17,6 +17,7 @@ def run(probe):
     credential = secrets.token_urlsafe()
     request = local()
     mode = "seed"
+    control = "work-items-v2"
 
     def observe(_path, headers):
         cookies = SimpleCookie(headers.get("Cookie", ""))
@@ -27,7 +28,7 @@ def run(probe):
             return 405, media, {}
         if path == "/material-fixture":
             page = (f'<meta charset="utf-8"><header id="who">Alias · {MATERIAL}</header>'
-                    '<section id="work-items-v2">Tasks</section>').encode()
+                    f'<section id="{control}">Tasks</section>').encode()
             headers = (("Set-Cookie", f"workbox_fixture={credential}; Path=/; Max-Age=600; HttpOnly; SameSite=Strict"),)
             return (200, "text/html; charset=utf-8", page, *headers) if mode == "seed" else (
                 200, "text/html; charset=utf-8", page)
@@ -41,11 +42,14 @@ def run(probe):
     with ExitStack() as stack:
         paths = [Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="wb-native-session-"))) for _ in range(2)]
         config = paths[0] / "profile.json"
-        config.write_text('{"version":1,"locators":{"materialList":"work-items-v2"}}', encoding="utf-8")
+        def write_locator(value):
+            config.write_text(json.dumps({"version": 1, "locators": {"materialList": value}}), encoding="utf-8")
+
+        write_locator(control)
         port, calls = stack.enter_context(serve(respond, observe))
         another_port, other_calls = stack.enter_context(serve(respond, observe))
 
-        def attempt(case, profile, authenticated, used_port=port, observed=calls):
+        def attempt(case, profile, authenticated, used_port=port, observed=calls, *, listed=True):
             args = [probe, str(config), str(used_port)]
             if profile is not None:
                 args.append(str(profile))
@@ -58,6 +62,7 @@ def run(probe):
             if authenticated:
                 reply = json.loads(result.stdout)
                 assert reply["account"] == "fixture-a" and reply["tasks"] == ["201"], case
+                assert reply["listed"] is listed, case
             else:
                 assert not result.stdout, case
             print(case)
@@ -65,6 +70,18 @@ def run(probe):
         attempt("seeded session", paths[0], True)
         mode = "restart"
         attempt("same profile recovers after process exit", paths[0], True)
+        control = "work-items-v3"
+        attempt("old locator misses renamed control without losing the verified account", paths[0], True, listed=False)
+        write_locator(control)
+        attempt("changed locator finds renamed control without needing a new cookie", paths[0], True)
+        before = len(calls)
+        config.write_text('{"version":99}', encoding="utf-8")
+        invalid = subprocess.run([probe, str(config), str(port), str(paths[0])],
+                                 capture_output=True, timeout=18)
+        assert invalid.returncode == 3 and not invalid.stdout and len(calls) == before, "invalid locator opened a session"
+        write_locator(control)
+        print("bad locator stops before opening the test site")
+        attempt("valid locator restores access after invalid config", paths[0], True)
         attempt("new profile cannot use previous session", paths[1], False)
         attempt("off-the-record profile cannot use previous session", None, False)
         attempt("different test port cannot use previous session", paths[0], False, another_port, other_calls)
@@ -76,7 +93,7 @@ def run(probe):
                                 capture_output=True, timeout=18)
         assert result.returncode == 2 and not result.stdout, "unsafe profile root must be rejected"
         assert len(calls) == before, "unsafe profile root must not open the fixture"
-    print("7 tests passed; no production profile, foreign request, or state write")
+    print("11 tests passed; no production profile, foreign request, or state write")
 
 
 if __name__ == "__main__":
