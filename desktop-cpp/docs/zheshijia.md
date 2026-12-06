@@ -46,3 +46,9 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 原生模块还区分配置缺失、有效、无效和无法读取。仅明确缺失时使用默认配置；空路径、目录、读失败以及显式无效配置均不提供网页操作权限。本地功能不变。一次测试操作采用同一份配置，在启动新的网页会话前重新读取。配置模块仍未连接桌面应用或正式站点。
 
 另有混合验收 `experiments/test_original_site_profile_browser.py`：配置从 C++ 探针输出，浏览器沿用 #178 的 Python Qt WebEngine 网关，只连接匿名本机站点。设置 `WORKBOX_PROFILE_PROBE` 为探针路径，`WORKBOX_PROFILE_REFERENCE` 为对照仓库路径，再用有 PySide6 WebEngine 的 Python 执行 `python -m pytest desktop-cpp/experiments/test_original_site_profile_browser.py`。默认、匹配及重复控件各验证刷新和翻页；仅匹配配置实际刷新一次、翻页一次并定位到正确任务编号。本人任务范围独立检查，保留“只看我的”，状态 POST 为零。此验收不代表浏览器已接入 C++ 应用。
+
+### 原生浏览器离线试验
+
+官方 [Qt 6.8.3 MSVC x64 WebEngine 扩展](https://download.qt.io/online/qtsdkrepository/windows_x86/extensions/qtwebengine/683/msvc2022_64/) 不在基础 SDK 的下载目录。已在 Windows 用官方 Qt Base、Declarative、Positioning、WebChannel 与 WebEngine 的 6.8.3 x64 包，在隔离目录按官方公布的 SHA-256 逐个校验后解包。未安装系统组件，未更改本机运行版本。
+
+用隔离 Qt SDK 作为 `CMAKE_PREFIX_PATH`，设置 `WORKBOX_CPP_WEBENGINE_PROBE=ON`、`WORKBOX_CPP_BUILD_GUI=OFF`、`WORKBOX_CPP_PROFILE_INCLUDE`，构建 `native_webengine_probe`。测试进程将 SDK 的 bin、plugins 与 QtWebEngineProcess 指向同一版本；可用 `QT_QPA_PLATFORM=offscreen` 跑 `python desktop-cpp/experiments/test_native_webengine_probe.py <probe.exe>`。4 个用例通过：匹配自定义 ID 时读到匿名任务 201；默认或错误 ID 读不到该节点；无效配置不启动页面。页面由内嵌数据生成，请求拦截器不允许外部资源，浏览器配置不持久化，也没有账号、提交或状态写入。下一步是原生进程在匿名本机站点独立验证账号和任务范围，而不是直接接通线上站点。
