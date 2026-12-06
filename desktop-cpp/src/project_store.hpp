@@ -32,6 +32,7 @@ struct VerifiedZipSiteDelivery {
     std::string task;
     std::string title;
     std::string revision;
+    std::string returnRevision;
 };
 
 struct OriginalSiteBatch {

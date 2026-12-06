@@ -815,7 +815,7 @@ std::optional<VerifiedZipSiteDelivery> ProjectStore::verifyPendingZipSiteDeliver
     if (projectId <= 0 || zipId <= 0 || eventId <= 0 || !validLocalPath(archiveRoot)) return {};
     const auto read = [&]() -> std::optional<std::tuple<VerifiedZipSiteDelivery, std::string, std::int64_t, std::string>> {
         Statement row(connection_.get(), R"sql(
-          SELECT b.round,b.account_username,b.task_id,s.title,b.revision,e.archive_path,z.size,z.sha256
+          SELECT b.round,b.account_username,b.task_id,s.title,b.revision,e.archive_path,z.size,z.sha256,b.return_revision
           FROM delivery_events e JOIN projects p ON p.id=e.project_id
           JOIN zips z ON z.id=e.zip_id
           JOIN original_site_deliveries s ON s.event_id=e.id
@@ -841,7 +841,7 @@ std::optional<VerifiedZipSiteDelivery> ProjectStore::verifyPendingZipSiteDeliver
         row.bind(2, zipId);
         row.bind(3, eventId);
         if (!row.next()) return {};
-        return std::tuple(VerifiedZipSiteDelivery{eventId,row.integer(0),row.text(1),row.text(2),row.text(3),row.text(4)},
+        return std::tuple(VerifiedZipSiteDelivery{eventId,row.integer(0),row.text(1),row.text(2),row.text(3),row.text(4),row.text(8)},
                           row.text(5),row.integer(6),row.text(7));
     };
     try {

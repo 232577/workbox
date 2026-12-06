@@ -22,13 +22,18 @@ def scenario(tool, case, expected, sent):
         (root / marker_name).write_text(token,encoding="ascii")
         _, ids=make_snapshot(root)
         database=root/"fixture.sqlite3"
+        if case=="returned":
+            with closing(sqlite3.connect(database)) as db,db:
+                db.execute("UPDATE original_site_bindings SET round=2,return_revision=revision,stage='预审退回' WHERE project_id=3")
         event=1 if case=="no-archive" else worker(root,token,3)["event"]
         if case!="no-archive":
             assert readback(root,token,3)["site_pending"]
         identity={"id":"301","account":"fixture-account","owner":"fixture-account",
                   "title":"Anonymous reference ZIP 3","revision":"fixture-revision"}
-        stage="working"
+        stage=("returned" if case in ("returned","returned-old")
+            else "ready" if case in ("ready-lost","start-unchanged","revoke-between") else "working")
         posts=[]
+        starts=[]
         reads=[]
 
         class Site(BaseHTTPRequestHandler):
@@ -47,14 +52,15 @@ def scenario(tool, case, expected, sent):
                 if self.path=="/fixture/page":
                     owner="other-account" if case=="wrong-page" else identity["owner"]
                     title=escape(identity["title"])
+                    action="start" if stage in ("ready","returned") else "complete"
                     page=f"""<!doctype html><meta charset='utf-8'>
 <meta http-equiv='Content-Security-Policy' content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'">
 <section data-bound-task data-id='301' data-account='fixture-account' data-owner='{owner}'
  data-revision='fixture-revision' data-event='{event}' data-stage='{stage}'>
- <h1 class='title'>{title}</h1><button id='confirm'>Complete 301</button></section>
+ <h1 class='title'>{title}</h1><button id='confirm' data-action='{action}'>{action} 301</button></section>
 <section data-bound-task data-id='302'><h1 class='title'>{title}</h1><button id='alternate'>Complete 302</button></section>
 <script>
-const click = (button, id) => {{ button.onclick=()=>fetch('/fixture/complete-material',{{method:'POST',
+const click = (button, id) => {{ button.onclick=()=>fetch('/fixture/{action}-material',{{method:'POST',
  headers:{{'Content-Type':'application/json','X-WorkBox-Test-Scope':'anonymous-status-v1'}},
  body:JSON.stringify({{id,event:{event}}}),redirect:'error'}}); }};
 click(document.getElementById('confirm'),'301');click(document.getElementById('alternate'),'302');
@@ -66,14 +72,25 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
                 if case=="revoked-after-read" and len(reads)==1:
                     with closing(sqlite3.connect(database)) as db,db:
                         db.execute("INSERT INTO delivery_event_actions(event_id,voided,reason) VALUES(?,1,'anonymous fixture')",(event,))
+                if case=="revoke-between" and stage=="working" and reads.count("working")==1:
+                    with closing(sqlite3.connect(database)) as db,db:
+                        db.execute("INSERT INTO delivery_event_actions(event_id,voided,reason) VALUES(?,1,'between phases')",(event,))
                 self.respond(200,json.dumps({**identity,"stage":stage}).encode(),"application/json")
 
             def do_POST(self):
                 nonlocal stage
                 body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                posts.append(body)
-                assert self.path=="/fixture/complete-material"
                 assert body=={"id":"301","event":event}
+                if self.path=="/fixture/start-material":
+                    starts.append(body)
+                    assert json.loads((root/"archive-status-start.json").read_bytes())==[identity,str(event)]
+                    assert stage in ("ready","returned")
+                    if case!="start-unchanged":
+                        stage="working"
+                    self.respond(503 if case in ("ready-lost","start-unchanged") else 200,b"{}","application/json")
+                    return
+                posts.append(body)
+                assert self.path=="/fixture/complete-material" and stage=="working"
                 marker=json.loads((root/"archive-status-attempt.json").read_bytes())
                 assert marker==[identity,str(event)]
                 if case!="lost-unchanged":
@@ -85,14 +102,17 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
             t.start()
             env={**os.environ,**dict.fromkeys(("TMPDIR","TMP","TEMP"),str(root.parent))}
             try:
-                for _ in range(2):
+                for run in range(2):
                     output=subprocess.run([str(tool),str(root),str(server.server_port),"--actual-zip",
                                            str(ids[3]),str(event)],cwd=root,env=env,capture_output=True,text=True,
                                           timeout=8,check=True)
-                    assert output.stdout.strip()==expected, output
+                    assert output.stdout.strip()==(expected[run] if isinstance(expected,tuple) else expected), output
                 assert len(posts)==sent, posts
                 assert (root/"archive-status-attempt.json").exists()==(sent==1 or case=="wrong-page")
                 assert (bool(reads))==(case!="no-archive")
+                assert len(starts)==(1 if case in ("ready-lost","start-unchanged","returned","revoke-between") else 0)
+                if starts and posts:
+                    assert reads.index("working")>reads.index("ready" if case=="ready-lost" else "returned")
             finally:
                 server.shutdown()
                 t.join()
@@ -101,6 +121,9 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
 if __name__=="__main__":
     for name,expected,posts in (("success","verified",1),("lost-applied","verified",1),
                                  ("lost-unchanged","pending",1),("no-archive","refused",0),
-                                 ("wrong-page","pending",0),("revoked-after-read","refused",0)):
+                                 ("wrong-page","pending",0),("revoked-after-read","refused",0),
+                                 ("ready-lost","verified",1),("start-unchanged","pending",0),
+                                 ("revoke-between",("pending","refused"),0),
+                                 ("returned","verified",1),("returned-old","refused",0)):
         scenario(Path(sys.argv[1]).resolve(strict=True),name,expected,posts)
-    print("Real isolated ZIP linked to Windows browser: six cases verified; no production site.")
+    print("Real isolated ZIP linked to Windows browser: eleven cases including two-stage readback.")

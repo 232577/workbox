@@ -27,19 +27,21 @@
 namespace {
 class LocalStatusRequests final : public QWebEngineUrlRequestInterceptor {
 public:
-    explicit LocalStatusRequests(int port) : port_(port) {}
+    LocalStatusRequests(int port, bool actual) : port_(port), actual_(actual) {}
     void interceptRequest(QWebEngineUrlRequestInfo& info) override {
         const auto url = info.requestUrl();
         const auto method = info.requestMethod();
         if (url.scheme() != QStringLiteral("http") || url.host() != QStringLiteral("127.0.0.1") ||
             url.port() != port_ || !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment() ||
             !((method == "GET" && url.path() == QStringLiteral("/fixture/page")) ||
-              (method == "POST" && url.path() == QStringLiteral("/fixture/complete-material") &&
+              (method == "POST" && (url.path() == QStringLiteral("/fixture/complete-material") ||
+                (actual_ && url.path() == QStringLiteral("/fixture/start-material"))) &&
                info.firstPartyUrl() == QUrl(QStringLiteral("http://127.0.0.1:%1/fixture/page").arg(port_)))))
             info.block(true);
     }
 private:
     int port_;
+    bool actual_;
 };
 
 class StatusPage final : public QWebEnginePage {
@@ -127,30 +129,52 @@ const char* realArchiveTrial(QWebEnginePage& page, const QUrl& entry, const QDir
     QLockFile lock(root.filePath("archive-status-trial.lock"));
     lock.setStaleLockTime(0);
     if (!lock.tryLock()) return "pending";
-    const auto stage=readStage(entry.port(),identity);
-    if (stage=="completed") return "verified";
-    if (stage!="working") return "refused";
-    const QFileInfo marker(root.filePath("archive-status-attempt.json"));
-    if (marker.exists() || marker.isSymLink()) return "pending";
-    const auto fresh=read();
-    if (!fresh || siteIdentity(*fresh)!=identity || fresh->round!=first->round) return "refused";
     const auto authorization=QJsonDocument(QJsonArray{identity,QString::number(event)}).toJson(QJsonDocument::Compact);
-    QSaveFile attempt(marker.absoluteFilePath());
-    if (!attempt.open(QIODevice::WriteOnly) || attempt.write(authorization)!=authorization.size() || !attempt.commit())
-        return "pending";
-    if (page.url()!=entry) return "pending";
-    page.runJavaScript(QStringLiteral(R"JS((()=>{
-      const [want,event]=%1
-      const rows=[...document.querySelectorAll('[data-bound-task]')].filter(row=>row.dataset.id===want.id)
-      if(rows.length!==1)return
-      const row=rows[0], button=row.querySelector('button')
-      if(row.dataset.account===want.account && row.dataset.owner===want.owner && row.dataset.revision===want.revision
-          && row.dataset.event===event && row.dataset.stage==='working' && button && !button.disabled
-          && row.querySelector('.title')?.textContent===want.title)button.click()
-    })())JS").arg(QString::fromUtf8(authorization)));
-    QEventLoop loop;
-    QTimer::singleShot(650,&loop,&QEventLoop::quit);
-    loop.exec();
+    const auto freshMatches = [&] {
+        const auto fresh=read();
+        return fresh && siteIdentity(*fresh)==identity && fresh->round==first->round &&
+            fresh->returnRevision==first->returnRevision;
+    };
+    const auto dispatch = [&](const char* key, const QString& previous, const QString& action) {
+        const QFileInfo marker(root.filePath(QLatin1StringView(key)));
+        if (marker.exists() || marker.isSymLink() || page.url()!=entry || !freshMatches()) return false;
+        QSaveFile attempt(marker.absoluteFilePath());
+        if (!attempt.open(QIODevice::WriteOnly) || attempt.write(authorization)!=authorization.size() || !attempt.commit())
+            return false;
+        const auto args=QJsonDocument(QJsonArray{identity,QString::number(event),previous,action}).toJson(QJsonDocument::Compact);
+        page.runJavaScript(QStringLiteral(R"JS((()=>{
+          const [want,event,stage,action]=%1
+          const rows=[...document.querySelectorAll('[data-bound-task]')].filter(row=>row.dataset.id===want.id)
+          if(rows.length!==1)return
+          const row=rows[0], button=row.querySelector('button')
+          if(row.dataset.account===want.account && row.dataset.owner===want.owner && row.dataset.revision===want.revision
+              && row.dataset.event===event && row.dataset.stage===stage && button && button.dataset.action===action &&
+              !button.disabled && row.querySelector('.title')?.textContent===want.title)button.click()
+        })())JS").arg(QString::fromUtf8(args)));
+        QEventLoop loop;
+        QTimer::singleShot(650,&loop,&QEventLoop::quit);
+        loop.exec();
+        return true;
+    };
+    auto stage=readStage(entry.port(),identity);
+    if (stage=="completed") return "verified";
+    if (stage=="ready" || stage=="returned") {
+        // A returned task can only start against its own new local round, never a prior ZIP event.
+        if (stage=="returned" && (first->round<2 || first->returnRevision!=first->revision)) return "refused";
+        if (!dispatch("archive-status-start.json",stage,QStringLiteral("start"))) return "pending";
+        stage=readStage(entry.port(),identity);
+        if (stage!="working" || !freshMatches()) return "pending";
+        // Force a fresh same-origin DOM so the next button is never the stale 'start' control.
+        bool loaded=false;
+        QEventLoop reload;
+        QObject::connect(&page,&QWebEnginePage::loadFinished,&reload,[&](bool ok){loaded=ok;reload.quit();},Qt::SingleShotConnection);
+        QTimer::singleShot(1500,&reload,&QEventLoop::quit);
+        page.load(entry);
+        reload.exec();
+        if (!loaded || page.url()!=entry || readStage(entry.port(),identity)!="working" || !freshMatches()) return "pending";
+    } else if (stage!="working") return "refused";
+    if (!freshMatches()) return "refused";
+    if (!dispatch("archive-status-attempt.json",QStringLiteral("working"),QStringLiteral("complete"))) return "pending";
     return readStage(entry.port(),identity)=="completed" ? "verified" : "pending";
 }
 }
@@ -177,7 +201,7 @@ int main(int argc, char** argv)
     if (!root) return 2;
 
     const QUrl entry(QStringLiteral("http://127.0.0.1:%1/fixture/page").arg(port));
-    LocalStatusRequests interceptor(port);
+    LocalStatusRequests interceptor(port,actual);
     QWebEngineProfile profile;
     profile.setUrlRequestInterceptor(&interceptor);
     profile.setHttpCacheType(QWebEngineProfile::NoCache);
