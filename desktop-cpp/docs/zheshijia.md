@@ -61,6 +61,8 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 
 匿名会话恢复试验使用 `test_native_webengine_session.py`（或 CTest 的 `cpp_optional_native_webengine_session_recovery`）。每次启动都是独立 C++ 进程；一次性测试站只发匿名持久 Cookie。正常退出后仅同一临时配置、同一测试端口可恢复；全新配置、无痕进程、不同端口及服务端撤销均读不到任务。参见 [Qt 的持久会话配置](https://doc.qt.io/qt-6.8/qwebengineprofile.html#persistentCookiesPolicy-prop)。此试验不验证正式 HTTPS 登录、保存密码、跨重启安装目录或正常桌面启动流程。
 
+Windows 隔离看板的 `cpp_optional_native_webengine_board_recovery` 同时覆盖无痕及已登录两条链路。先由独立进程取得测试会话，退出后启动看板；站点首次响应 503，恢复后不再下发登录 Cookie，并提供一项新待办。点击一次重试即在同一窗口自动刷新只读列表，源项目状态、选择以及数据库均不变。已验证同名不同编号、重复刷新、切换匿名身份和合法空清单，尚未将线上待办导入项目库。
+
 以现用版 v1.0.0.20261205.1 的[会话恢复](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_session_restore.py#L126-L175)和[保存账号登录](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_saved_login.py#L164-L277)用例为对照。正式客户端必须分别验证：专用数据目录跨进程恢复会话，换数据目录或登出后不误用；只有用户已经明确保存账号时才走原生登录表单；手动输入优先；超时或失败回到手动入口，迟到结果不得提交或修改看板。
 
 在用户现有 Windows 电脑的独立测试目录启动实际 C++ 应用，使用匿名站和独立数据。先保留一条已绑定项目和一条待同步本地记录，重启时让测试站暂时不可用；测试站恢复后新增一条本人任务。只点一次重试，验收原窗口正常显示、账号重验、新任务自动入看板且不重复、旧待同步记录保留，不需要再点同步。追加注销、切号和旧请求延迟回来的用例，旧清单不得覆盖新账号。单独检查重试栏只占一行。启动时清除开发 SDK 相关搜索路径，验证包内浏览器子进程、资源及语言文件，无实站或真账号参与此阶段。

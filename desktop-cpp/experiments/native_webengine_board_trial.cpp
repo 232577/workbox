@@ -29,7 +29,7 @@ int main(int argc, char** argv)
     QApplication app(argc, argv);
     const auto args = app.arguments();
     bool portOk = false;
-    const auto port = args.size() == 4 ? args[3].toInt(&portOk) : 0;
+    const auto port = (args.size() == 4 || args.size() == 5) ? args[3].toInt(&portOk) : 0;
     if (!portOk || port < 1024 || port > 65535)
         return 2;
     QTemporaryDir settings;
@@ -65,7 +65,10 @@ int main(int argc, char** argv)
     layout->insertWidget(1, online);
     QProcess browser;
     browser.setProgram(QDir(QCoreApplication::applicationDirPath()).filePath(program));
-    browser.setArguments({args[2], QString::number(port)});
+    QStringList browserArguments{args[2], QString::number(port)};
+    if (args.size() == 5)
+        browserArguments.append(args[4]); // Validated by the fixture-only browser helper.
+    browser.setArguments(browserArguments);
     const auto failed = [&] {
         status->setText(QStringLiteral("测试站不可用"));
         online->setRowCount(0);
@@ -128,6 +131,15 @@ int main(int argc, char** argv)
     if (!table || !table->model() || table->model()->rowCount() < 1)
         return 3;
     const auto rowCount = table->model()->rowCount();
+    const auto localStates = [&] {
+        QStringList states;
+        for (int row = 0; row < table->model()->rowCount(); ++row)
+            states.append(table->model()->index(row, 1).data().toString());
+        return states;
+    };
+    const auto initialLocalStates = localStates();
+    if (args.size() == 5 && !initialLocalStates.contains(QStringLiteral("待交付")))
+        return 10;
     const auto first = table->model()->index(0, 0);
     const auto firstTitle = first.data();
     if (firstTitle != QStringLiteral("Shared title"))
@@ -135,7 +147,7 @@ int main(int argc, char** argv)
     table->setCurrentIndex(first);
     const auto matchesLocalSelection = [&] {
         return table->model()->rowCount() == rowCount && table->currentIndex() == first &&
-               table->currentIndex().data() == firstTitle;
+               table->currentIndex().data() == firstTitle && localStates() == initialLocalStates;
     };
     const auto expectedOnline = [&] {
         if (online->rowCount() != 2)
