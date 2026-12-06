@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 
 class QWidget;
 
@@ -36,6 +38,18 @@ struct VerifiedTrialDelivery {
 };
 // Optional continuation for isolated fixture windows only. It must not block the UI.
 using DeliveryTrialContinuation = std::function<void(VerifiedTrialDelivery)>;
+struct SupplementalTrialPreview {
+    std::int64_t project, zip, event, round;
+    std::string account, task, revision;
+    bool operator==(const SupplementalTrialPreview&) const = default;
+};
+// No production caller supplies these fixture capabilities; lookup reads a fresh snapshot.
+struct SupplementalTrialActions {
+    std::function<std::optional<SupplementalTrialPreview>(std::int64_t)> lookup;
+    std::function<void(const SupplementalTrialPreview&)> submit;
+};
+std::unique_ptr<QWidget> createSupplementalTrialWindow(const std::filesystem::path& source,
+                                                        SupplementalTrialActions actions);
 enum class TrialSiteState { pending, verified, review };
 bool setDeliveryTrialSiteState(QWidget& window, VerifiedTrialDelivery receipt, TrialSiteState state);
 enum class DeliveryTrialWake { poll, queued, fallbackOnly };

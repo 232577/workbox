@@ -601,9 +601,10 @@ public:
                              DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll,
                              std::unique_ptr<StartupStore> startupStore = {},
                              PrototypeLayout layoutMode = PrototypeLayout::projectList,
-                             bool importTrial = false, DeliveryTrialContinuation afterVerified = {})
+                             bool importTrial = false, DeliveryTrialContinuation afterVerified = {},
+                             SupplementalTrialActions supplemental = {})
         : store_(source), source_(source), observeDelivery_(std::move(observer)),
-          afterVerified_(std::move(afterVerified)),
+          afterVerified_(std::move(afterVerified)), supplemental_(std::move(supplemental)),
           boardFirst_(layoutMode == PrototypeLayout::boardFirst), importTrial_(importTrial)
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
@@ -806,6 +807,12 @@ public:
         materialFiles_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
         materialFiles_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
         sideLayout->addWidget(materialFiles_, 1);
+        if (supplemental_.lookup && supplemental_.submit) {
+            supplementalAction_ = new QPushButton(QStringLiteral("补同步到原站…"), side);
+            supplementalAction_->setObjectName(QStringLiteral("trialSupplementalAction"));
+            sideLayout->addWidget(supplementalAction_);
+            connect(supplementalAction_, &QPushButton::clicked, this, [this] { confirmSupplemental(); });
+        }
         auto* targetLabel = new QLabel(QStringLiteral("设置选中项目的状态"));
         target_ = new QComboBox;
         target_->setAccessibleName(targetLabel->text());
@@ -972,6 +979,61 @@ protected:
     }
 
 private:
+    std::optional<SupplementalTrialPreview> supplementalPreview(std::int64_t project) const
+    {
+        try {
+            const auto proof = supplemental_.lookup(project);
+            if (!proof || proof->project != project || proof->zip <= 0 || proof->event <= 0 ||
+                proof->round != 1 || proof->account.empty() || proof->task.empty() || proof->revision.empty()) return {};
+            return proof;
+        } catch (const std::exception&) { return {}; }
+    }
+
+    std::int64_t selectedSupplementalProject() const
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.size() != 1) return 0;
+        const auto* project = model_->projectAt(rows.first().row());
+        return project && project->status == Status::delivered && !project->blocked &&
+            project->originalSiteBinding ? project->id : 0;
+    }
+
+    void confirmSupplemental()
+    {
+        const auto project = selectedSupplementalProject();
+        if (!project || supplementalBusy_) return;
+        const auto shown = supplementalPreview(project);
+        if (!shown) {
+            message_->setText(QStringLiteral("原站关联或归档已变化，未提交。"));
+            return;
+        }
+        supplementalBusy_ = true;
+        supplementalAction_->setEnabled(false);
+        QMessageBox dialog(QMessageBox::Question, QStringLiteral("补同步到原站"),
+            QStringLiteral("原站任务 #%1（账号 %2）。沿用已有本机归档和首次交付记录，不重新归档。")
+                .arg(decode(shown->task), decode(shown->account)),
+            QMessageBox::Yes | QMessageBox::No, this);
+        dialog.setObjectName(QStringLiteral("trialSupplementalConfirm"));
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.button(QMessageBox::Yes)->setText(QStringLiteral("确认补同步"));
+        dialog.button(QMessageBox::No)->setText(QStringLiteral("取消"));
+        dialog.setDefaultButton(QMessageBox::No);
+        dialog.setEscapeButton(QMessageBox::No);
+        if (dialog.exec() != QMessageBox::Yes) {
+            supplementalBusy_ = false;
+            updateDetails();
+            return;
+        }
+        QTimer::singleShot(0, this, [this, project, shown] {
+            supplementalBusy_ = false;
+            if (selectedSupplementalProject() == project && supplementalPreview(project) == shown)
+                supplemental_.submit(*shown);
+            else
+                message_->setText(QStringLiteral("原站关联或归档已变化，未提交。"));
+            updateDetails();
+        });
+    }
+
     void previewFontScale(int percent)
     {
         scalePreview_->setFont(scaledFont(baseFont_, percent));
@@ -1539,6 +1601,11 @@ private:
         archiveAction_->setEnabled(false);
         if (deliveryAction_) deliveryAction_->setEnabled(selectedDeliveryProject() != nullptr);
         if (deliveryRecheck_) deliveryRecheck_->setEnabled(selectedRecheckProject() != 0);
+        if (supplementalAction_) {
+            const bool eligible = selectedSupplementalProject() > 0;
+            supplementalAction_->setVisible(eligible);
+            supplementalAction_->setEnabled(eligible && !supplementalBusy_);
+        }
         if (rows.isEmpty()) {
             detailsProject_.reset();
             updateMaterials();
@@ -1694,6 +1761,8 @@ private:
     std::optional<DeliveryQueue> delivery_;
     DeliveryTrialObserver observeDelivery_;
     DeliveryTrialContinuation afterVerified_;
+    SupplementalTrialActions supplemental_;
+    bool supplementalBusy_{};
     std::unordered_map<std::int64_t, std::pair<VerifiedTrialDelivery,TrialSiteState>> siteResults_;
     int nextProbeAttempt_ = 0;
     std::unordered_map<std::int64_t, PendingDelivery> pendingDelivery_;
@@ -1741,6 +1810,7 @@ private:
     QPushButton* archiveAction_{};
     QPushButton* deliveryAction_{};
     QPushButton* deliveryRecheck_{};
+    QPushButton* supplementalAction_{};
     QLabel* deliveryNotice_{};
     QLabel* message_{};
 };
@@ -1785,6 +1855,14 @@ bool setDeliveryTrialSiteState(QWidget& window, VerifiedTrialDelivery receipt, T
 {
     auto* prototype=dynamic_cast<PrototypeWindow*>(&window);
     return prototype && prototype->setTrialSiteState(receipt,state);
+}
+
+std::unique_ptr<QWidget> createSupplementalTrialWindow(const std::filesystem::path& source,
+                                                        SupplementalTrialActions actions)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+        DeliveryTrialWake::poll, nullptr, PrototypeLayout::boardFirst, false,
+        DeliveryTrialContinuation{}, std::move(actions));
 }
 
 }  // namespace workbox::prototype

@@ -11,6 +11,8 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QListView>
+#include <QMessageBox>
+#include <QPixmap>
 #include <QProcess>
 #include <QTimer>
 #include <QPushButton>
@@ -221,6 +223,70 @@ int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const
                !notice->text().contains(QStringLiteral("已核对 2"))) return 48;
     std::cout << "proof=" << mode.constData()
               << " platform=" << QGuiApplication::platformName().toStdString() << '\n';
+    return 0;
+}
+
+int exerciseSupplemental(const QStringList& args, int port, qlonglong zip, qlonglong event)
+{
+    using namespace workbox::prototype;
+    const auto source = fixturePath(args);
+    int changed = 0;
+    std::vector<SupplementalTrialPreview> dispatches;
+    QProcess browser;
+    auto window = createSupplementalTrialWindow(source, {
+        [&](std::int64_t project) -> std::optional<SupplementalTrialPreview> {
+            const ProjectStore fresh(source);
+            const auto proof = fresh.verifyPendingZipSiteDelivery(project, zip, event, source.parent_path());
+            if (!proof) return {};
+            return SupplementalTrialPreview{project, zip, event, changed == 3 ? 2 : proof->round,
+                changed == 1 ? "other-account" : proof->account, proof->task,
+                changed == 2 ? "new-revision" : proof->revision};
+        },
+        [&](const SupplementalTrialPreview& proof) {
+            dispatches.push_back(proof);
+            browser.setProgram(QCoreApplication::applicationDirPath()+"/native_webengine_status_trial.exe");
+            browser.setWorkingDirectory(QCoreApplication::applicationDirPath());
+            browser.setArguments({args[3], QString::number(port), QStringLiteral("--actual-zip"),
+                                  QString::number(proof.zip), QString::number(proof.event)});
+            browser.start();
+        }
+    });
+    window->show();
+    if (!QTest::qWaitForWindowExposed(window.get())) return 81;
+    QListView* done = nullptr;
+    for (auto* lane : window->findChildren<QListView*>())
+        if (lane->accessibleName() == QStringLiteral("已完成列")) done = lane;
+    auto* button = window->findChild<QPushButton*>("trialSupplementalAction");
+    if (!done || !button || done->model()->rowCount() != 1) return 82;
+    const auto card = done->model()->index(0, 0);
+    if (!card.data().toString().startsWith(QStringLiteral("Anonymous reference ZIP 3"))) return 83;
+    QTest::mouseDClick(done->viewport(), Qt::LeftButton, Qt::NoModifier, done->visualRect(card).center());
+    if (!button->isVisible() || !button->isEnabled()) return 84;
+    for (int mode=0; mode<5; ++mode) {
+        changed = 0;
+        bool inspected = false;
+        QTimer modal;
+        modal.setSingleShot(true);
+        QObject::connect(&modal, &QTimer::timeout, window.get(), [&] {
+            auto* box = window->findChild<QMessageBox*>("trialSupplementalConfirm");
+            if (!box) return;
+            inspected = box->defaultButton() == box->button(QMessageBox::No) &&
+                box->text().contains(QStringLiteral("#301")) && box->text().contains(QStringLiteral("fixture-account"));
+            if (mode==4)
+                inspected = inspected && box->grab().save(args[3]+QStringLiteral("/supplemental-confirmation.png"));
+            if (mode>0 && mode<4) changed = mode;
+            if (mode == 0) QTest::keyClick(box, Qt::Key_Return);
+            else QTest::mouseClick(box->button(QMessageBox::Yes), Qt::LeftButton);
+        });
+        modal.start(35);
+        QTest::mouseClick(button, Qt::LeftButton);
+        QTest::qWait(35);
+        if (!inspected || dispatches.size()!=(mode==4 ? 1U : 0U)) return 85+mode;
+    }
+    if (browser.state() != QProcess::NotRunning && !browser.waitForFinished(10000)) return 90;
+    if (browser.exitStatus() != QProcess::NormalExit || browser.exitCode() != 0 ||
+            browser.readAllStandardOutput().trimmed() != "verified" || dispatches.front().event!=event) return 91;
+    std::cout << "proof=supplemental-ui platform=windows\n";
     return 0;
 }
 
@@ -524,11 +590,20 @@ int main(int argc, char** argv)
     const auto values = app.arguments();
     const bool logged = values.size() == 6 && values[5] == "--ui-logged";
     const bool site = values.size() == 7 && values[5] == "--ui-site";
-    const bool ui = (values.size() == 6 && values[5] == "--ui") || logged || site;
+    const bool supplement = values.size() == 9 && values[5] == "--ui-supplement";
+    const bool ui = (values.size() == 6 && values[5] == "--ui") || logged || site || supplement;
     if (values.size() != 5 && !ui) return 2;
     const QTemporaryDir preferences;
     if (!preferences.isValid()) return 25;
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
+    if (supplement) {
+        bool portOk=false, zipOk=false, eventOk=false;
+        const auto port=values[6].toInt(&portOk);
+        const auto zip=values[7].toLongLong(&zipOk);
+        const auto event=values[8].toLongLong(&eventOk);
+        if (!portOk || port<1024 || port>65535 || !zipOk || zip<1 || !eventOk || event<1) return 2;
+        return exerciseSupplemental(values,port,zip,event);
+    }
     std::atomic_bool start{!ui};
     const auto archive = [&](std::int64_t id, std::stop_token stop) -> std::optional<std::int64_t> {
         while (!start.load() && !stop.stop_requested()) std::this_thread::sleep_for(5ms);

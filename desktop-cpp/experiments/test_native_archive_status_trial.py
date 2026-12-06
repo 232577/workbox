@@ -151,12 +151,21 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
                 if board:
                     reference=Path(__file__).with_name("delivery_transaction_reference.py").resolve(strict=True)
                     assert board.parent==tool.parent and board.name=="delivery_transaction_bridge_test.exe"
-                    result=subprocess.run([str(board),sys.executable,str(reference),str(root),token,"--ui-site",str(server.server_port)],
+                    flag="--ui-supplement" if supplement else "--ui-site"
+                    arguments=[str(board),sys.executable,str(reference),str(root),token,flag,str(server.server_port)]
+                    if supplement:
+                        arguments.extend((str(ids[3]),str(event)))
+                    result=subprocess.run(arguments,
                                           cwd=root,env={**env,"QT_QPA_PLATFORM":"windows"},capture_output=True,text=True,timeout=35)
-                    assert result.returncode==0 and result.stdout.strip()=="proof=inline-site platform=windows", result
+                    mode="supplemental-ui" if supplement else "inline-site"
+                    assert result.returncode==0 and result.stdout.strip()==f"proof={mode} platform=windows", result
                     assert readback(root,token,3)=={"project":3,"event":event,"site_pending":True}
                     with closing(sqlite3.connect(database)) as db:
-                        assert db.execute("SELECT project_id FROM delivery_events ORDER BY id").fetchall()==[(1,),(3,)]
+                        assert db.execute("SELECT project_id FROM delivery_events ORDER BY id").fetchall()==(
+                            [(3,)] if supplement else [(1,),(3,)])
+                    if supplement:
+                        capture=(root/"supplemental-confirmation.png").read_bytes()
+                        assert capture[:8]==b"\x89PNG\r\n\x1a\n" and len(capture)>2000
                 else:
                     for run in range(2):
                         output=subprocess.run([str(tool),str(root),str(server.server_port),"--actual-zip",
@@ -189,7 +198,10 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
 
 if __name__=="__main__":
     if len(sys.argv)==3:
-        scenario(Path(sys.argv[1]).resolve(strict=True),"success","verified",1,Path(sys.argv[2]).resolve(strict=True))
+        browser=Path(sys.argv[1]).resolve(strict=True)
+        board=Path(sys.argv[2]).resolve(strict=True)
+        scenario(browser,"success","verified",1,board)
+        scenario(browser,"supplement-confirmed","verified",1,board)
         print("A native board click drove background site confirmation while the other details stayed selected.")
         raise SystemExit(0)
     for name,expected,posts in (("success","verified",1),("lost-applied","verified",1),
