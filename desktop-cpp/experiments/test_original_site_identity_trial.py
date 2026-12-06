@@ -189,7 +189,73 @@ def run(probe):
             assert db.execute("SELECT project_id,archive_path FROM delivery_events WHERE project_id=2").fetchall() == [
                 (2, "fixture-sample.zip")]
         assert all(hashlib.sha256(file.read_bytes()).digest() == hash_before[file] for file in (source, content))
-    print("Anonymous identity trials passed: concurrent metadata apply once; no workspace/history changes")
+
+        new_task = {**data[0], "id": "991001", "title": "Anonymous import retry"}
+        create = [probe, copy, packet, "--create-fixture"]
+        with closing(sqlite3.connect(copy)) as db, db:
+            next_id = db.execute("SELECT COALESCE(MAX(id),0)+1 FROM projects").fetchone()[0]
+            project_count = db.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+            db.execute("CREATE TRIGGER fail_fixture_import BEFORE INSERT ON original_site_bindings "
+                       "WHEN NEW.task_id='991001' BEGIN SELECT RAISE(ABORT,'fixture rejection'); END")
+
+        def creation(outcome=None):
+            result = subprocess.run(create, env=env, capture_output=True, timeout=15)
+            if outcome is None:
+                assert result.returncode != 0 and not result.stdout, result
+            else:
+                expected = {"workspace": outcome}
+                if outcome != "review":
+                    expected["project"] = str(next_id)
+                assert result.returncode == 0 and json.loads(result.stdout) == [expected], result
+
+        write_packet([new_task])
+        during_failure = hashlib.sha256(copy.read_bytes()).digest()
+        creation()  # With a fault after prior inserts, the entire import must roll back.
+        assert hashlib.sha256(copy.read_bytes()).digest() == during_failure
+        with closing(sqlite3.connect(copy)) as db, db:
+            db.execute("DROP TRIGGER fail_fixture_import")
+        write_packet([{**new_task, "title": "Duplicate title"}])
+        creation("review")
+        write_packet([new_task], {**account, "username": "fixture-b"})
+        creation()
+        write_packet([new_task])
+        path = root / f"fixture-project-{next_id}"
+        path.write_bytes(b"unrelated file")
+        creation("directory-pending")
+        assert path.read_bytes() == b"unrelated file"
+        with closing(sqlite3.connect(copy)) as db:
+            assert db.execute("SELECT project_id FROM original_site_bindings "
+                              "WHERE account_username='fixture-a' AND task_id='991001'").fetchone() == (next_id,)
+            assert db.execute("SELECT COUNT(*) FROM projects").fetchone() == (project_count + 1,)
+            assert not db.execute("SELECT path FROM project_workspaces WHERE project_id=?", (next_id,)).fetchone()
+        path.unlink()
+        path.mkdir()
+        creation("directory-pending")  # Never adopt a directory the experiment did not create.
+        path.rmdir()
+
+        with subprocess.Popen(create, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p1, \
+             subprocess.Popen(create, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p2:
+            results = [p.communicate(timeout=15) for p in (p1, p2)]
+            assert p1.returncode == p2.returncode == 0, results
+            assert all(json.loads(stdout) == [{"project": str(next_id), "workspace": "ready"}]
+                       for stdout, _ in results), results
+        assert path.is_dir()
+        generated = path / "keep.txt"
+        generated.write_bytes(b"keep completed work")
+        final_hash = hashlib.sha256(copy.read_bytes()).digest()
+        creation("ready")
+        assert generated.read_bytes() == b"keep completed work"
+        assert hashlib.sha256(copy.read_bytes()).digest() == final_hash
+        with closing(sqlite3.connect(copy)) as db:
+            assert db.execute("SELECT COUNT(*) FROM projects").fetchone() == (project_count + 1,)
+            assert db.execute("SELECT project_id FROM site_task_project_links WHERE task_id='991001'").fetchone() == (next_id,)
+            assert db.execute("SELECT COUNT(*) FROM batches WHERE name='Anonymous retry fixture #991001'").fetchone() == (1,)
+            stored = db.execute("SELECT path FROM project_workspaces WHERE project_id=?", (next_id,)).fetchone()
+            assert Path(stored[0]) == path
+            assert db.execute("SELECT project_id,archive_path FROM delivery_events WHERE project_id=2").fetchall() == [
+                (2, "fixture-sample.zip")]
+        assert all(hashlib.sha256(file.read_bytes()).digest() == hash_before[file] for file in (source, content))
+    print("Anonymous identity trials passed: one binding, one workspace, no lost files on retry")
 
 
 if __name__ == "__main__":

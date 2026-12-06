@@ -16,6 +16,7 @@
 #include <QSet>
 
 #include <iostream>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 
@@ -83,12 +84,16 @@ QJsonObject reconcile(sqlite3* db, const QString& account, const Task& task) {
     return result;
 }
 
-QString applyObservation(sqlite3* db, const QString& account, const Task& task,
-                         const QString& expectedRevision) {
+void requireFixture(sqlite3* db) {
     const auto marker = query(db, "SELECT token FROM workbox_identity_test_fixture");
     if (!next(marker.get()) || QByteArray(reinterpret_cast<const char*>(
             sqlite3_column_text(marker.get(), 0))) != "anonymous-copy-v1" || next(marker.get()))
         throw std::runtime_error("Not an anonymous replay fixture");
+}
+
+QString applyObservation(sqlite3* db, const QString& account, const Task& task,
+                         const QString& expectedRevision) {
+    requireFixture(db);
     if (reconcile(db, account, task).value("disposition").toString() != "existing")
         return QStringLiteral("ignored");
     const auto existing = query(db, R"SQL(
@@ -160,6 +165,72 @@ QJsonArray planAbsences(sqlite3* db, const Snapshot& snapshot) {
     }
     return rows;
 }
+
+qint64 insertRow(sqlite3* db, const char* sql, std::initializer_list<QString> params) {
+    const auto stmt = query(db, sql);
+    int index = 1;
+    for (const auto& value : params) bind(stmt.get(), index++, value);
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE || sqlite3_changes(db) != 1)
+        throw std::runtime_error("Fixture insert failed");
+    return sqlite3_last_insert_rowid(db);
+}
+
+struct CreatedProject { qint64 id; qint64 batch; };
+
+CreatedProject findOrCreateFixtureProject(sqlite3* db, const QString& account, const Task& task) {
+    requireFixture(db);
+    const auto batchName = QStringLiteral("Anonymous retry fixture #") + task.id;
+    const auto match = reconcile(db, account, task);
+    const auto disposition = match.value("disposition").toString();
+    if (disposition == "existing") {
+        const auto project = query(db, R"SQL(
+            SELECT p.id,p.batch_id FROM projects p JOIN batches b ON b.id=p.batch_id
+            JOIN original_site_bindings o ON o.project_id=p.id
+            JOIN site_task_project_links l ON l.project_id=p.id AND l.task_id=o.task_id
+            WHERE o.account_username=? AND o.task_id=? AND b.name=?
+        )SQL");
+        bind(project.get(), 1, account);
+        bind(project.get(), 2, task.id);
+        bind(project.get(), 3, batchName);
+        if (next(project.get()) && match.value("project").toString().toLongLong() == sqlite3_column_int64(project.get(), 0))
+            return {sqlite3_column_int64(project.get(), 0), sqlite3_column_int64(project.get(), 1)};
+        return {};
+    }
+    if (disposition != "unmatched") return {};
+    const auto batch = insertRow(db, "INSERT INTO batches(name) VALUES (?)", {batchName});
+    const auto batchId = QString::number(batch);
+    const auto title = task.title.trimmed();
+    const auto message = insertRow(db, "INSERT INTO messages(batch_id,raw_text) VALUES (?,?)", {batchId, title});
+    const auto project = insertRow(db, "INSERT INTO projects(message_id,batch_id,name) VALUES (?,?,?)",
+                                   {QString::number(message), batchId, title});
+    const auto projectId = QString::number(project);
+    insertRow(db, "INSERT INTO site_task_project_links(task_id,project_id) VALUES (?,?)", {task.id, projectId});
+    insertRow(db, "INSERT INTO original_site_bindings(account_username,task_id,project_id,title,revision,stage) "
+                  "VALUES (?,?,?,?,?,?)", {account, task.id, projectId, task.title, task.revision, task.rawStatus});
+    return {project, batch};
+}
+
+QString ensureFixtureDirectory(sqlite3* db, const QDir& root, CreatedProject project) {
+    const auto projectId = QString::number(project.id);
+    const auto name = QStringLiteral("fixture-project-") + projectId;
+    const auto path = root.absoluteFilePath(name);
+    const QFileInfo info(path);
+    const auto workspace = query(db, "SELECT path FROM project_workspaces WHERE project_id=?");
+    bind(workspace.get(), 1, projectId);
+    const bool alreadyRegistered = next(workspace.get());
+    if (alreadyRegistered) {
+        if (QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(workspace.get(), 0))) != path)
+            return QStringLiteral("directory-pending");
+        return info.isDir() && !info.isSymLink() && !info.isJunction()
+            ? QStringLiteral("ready") : QStringLiteral("directory-pending");
+    }
+    // Do not reuse pre-existing paths (including files, directories and links).
+    if (info.exists() || info.isSymLink() || info.isJunction() || !root.mkdir(name))
+        return QStringLiteral("directory-pending");
+    insertRow(db, "INSERT INTO project_workspaces(project_id,path,group_path,batch_id) VALUES (?,?,?,?)",
+              {projectId, path, root.absolutePath(), QString::number(project.batch)});
+    return QStringLiteral("ready");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -167,7 +238,9 @@ int main(int argc, char** argv) {
     const auto args = app.arguments();
     const bool apply = args.size() == 5 && args[3] == QStringLiteral("--apply-fixture");
     const bool plan = args.size() == 4 && args[3] == QStringLiteral("--plan-fixture-absence");
-    if (args.size() != 3 && !apply && !plan)
+    const bool create = args.size() == 4 && args[3] == QStringLiteral("--create-fixture");
+    const bool write = apply || create;
+    if (args.size() != 3 && !write && !plan)
         return 2;
     const QFileInfo database(args[1]);
     const QFileInfo packet(args[2]);
@@ -195,26 +268,40 @@ int main(int argc, char** argv) {
         if (plan && !completeFixtureList(document, snapshot))
             return 3;
         const auto tasks = activeTasks(snapshot);
-        if (apply && (snapshot.tasks.size() != 1 || tasks.size() != 1 ||
-                      tasks.front().stage != Stage::ready || args[4].size() > 128))
+        const auto account = canonicalUsername(snapshot.account->username);
+        if (write && (snapshot.tasks.size() != 1 || tasks.size() != 1 || tasks.front().stage != Stage::ready))
+            return 3;
+        if ((apply && args[4].size() > 128) ||
+            (create && (account != "fixture-a" || tasks.front().id != "991001")))
             return 3;
         sqlite3* raw = nullptr;
         const auto path = database.absoluteFilePath().toUtf8();
         const auto status = sqlite3_open_v2(path.constData(), &raw,
-                                            apply ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY, nullptr);
+                                            write ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY, nullptr);
         const Db db(raw, sqlite3_close);
         checked(status);
-        if (apply) checked(sqlite3_busy_timeout(db.get(), 1500));
-        checked(sqlite3_exec(db.get(), apply ? "BEGIN IMMEDIATE" : "PRAGMA query_only=ON; BEGIN",
+        if (write) checked(sqlite3_busy_timeout(db.get(), 1500));
+        checked(sqlite3_exec(db.get(), write ? "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE" : "PRAGMA query_only=ON; BEGIN",
                              nullptr, nullptr, nullptr));
         QJsonArray rows;
-        const auto account = canonicalUsername(snapshot.account->username);
         if (plan) {
             rows = planAbsences(db.get(), snapshot);
         } else if (apply) {
             const auto& task = tasks.front();
             rows.append(QJsonObject{{"task", task.id},
                                     {"observation", applyObservation(db.get(), account, task, args[4])}});
+        } else if (create) {
+            const auto project = findOrCreateFixtureProject(db.get(), account, tasks.front());
+            checked(sqlite3_exec(db.get(), "COMMIT; BEGIN IMMEDIATE", nullptr, nullptr, nullptr));
+            // Recheck after committing before touching the workspace. Neither
+            // a removed binding nor an intervening merge can authorize it.
+            const auto same = project.id > 0 &&
+                reconcile(db.get(), account, tasks.front()).value("project").toString() == QString::number(project.id);
+            if (same)
+                rows.append(QJsonObject{{"project", QString::number(project.id)},
+                                        {"workspace", ensureFixtureDirectory(db.get(), parent, project)}});
+            else
+                rows.append(QJsonObject{{"workspace", "review"}});
         } else {
             for (const auto& task : tasks)
                 rows.append(reconcile(db.get(), account, task));
