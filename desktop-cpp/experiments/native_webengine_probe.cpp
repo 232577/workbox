@@ -37,6 +37,7 @@ protected:
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
     const auto args = app.arguments();
     if (args.size() != 2)
         return 2;
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
     profile.setHttpCacheType(QWebEngineProfile::NoCache);
     profile.setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
     OfflinePage page(&profile);
+    bool printed = false;
     const auto query = QStringLiteral(R"JS((() => {
         const [id] = %1;
         const lists = Array.from(document.querySelectorAll('[id]')).filter(e => e.id === id);
@@ -73,7 +75,8 @@ int main(int argc, char** argv) {
                 app.exit(5);
                 return;
             }
-            std::cout << id.toStdString() << '\n';
+            std::cout << id.toStdString() << std::endl;
+            printed = true;
             app.exit(id == QStringLiteral("201") ? 0 : 6);
         });
     });
@@ -82,5 +85,6 @@ int main(int argc, char** argv) {
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'">
         <section id="work-items-v2"><span data-task-id="201">Anonymous fixture</span></section>
         )HTML"));
-    return app.exec();
+    const auto status = app.exec();
+    return status == 0 && !printed ? 8 : status;
 }

@@ -53,6 +53,10 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 
 用隔离 Qt SDK 作为 `CMAKE_PREFIX_PATH`，设置 `WORKBOX_CPP_WEBENGINE_PROBE=ON`、`WORKBOX_CPP_BUILD_GUI=OFF`、`WORKBOX_CPP_PROFILE_INCLUDE`，构建 `native_webengine_probe`。测试进程将 SDK 的 bin、plugins 与 QtWebEngineProcess 指向同一版本；可用 `QT_QPA_PLATFORM=offscreen` 跑 `python desktop-cpp/experiments/test_native_webengine_probe.py <probe.exe>`。4 个用例通过：匹配自定义 ID 时读到匿名任务 201；默认或错误 ID 读不到该节点；无效配置不启动页面。页面由内嵌数据生成，请求拦截器不允许外部资源，浏览器配置不持久化，也没有账号、提交或状态写入。下一步是原生进程在匿名本机站点独立验证账号和任务范围，而不是直接接通线上站点。
 
+### 原生浏览器匿名本机站点试验
+
+原生本机站点试验可用同一隔离 SDK 构建 `native_webengine_loopback`，再运行 `python desktop-cpp/experiments/test_native_webengine_loopback.py <probe.exe>`。十个 Windows 用例已验证：同名任务只读本人有效项，默认或重复 DOM 控件不误定位，过期、切号、会话版本变化、页面账号不符和重复任务编号不返回可用数据；换端口跳转、页面尝试 POST 或访问其它来源均未触发服务端请求。这里只有匿名只读，并未打开正式站点，也不代表已迁移客户端登录和同步。
+
 ### 登录恢复与自动同步的发布门槛
 
 以现用版 v1.0.0.20261205.1 的[会话恢复](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_session_restore.py#L126-L175)和[保存账号登录](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_saved_login.py#L164-L277)用例为对照。正式客户端必须分别验证：专用数据目录跨进程恢复会话，换数据目录或登出后不误用；只有用户已经明确保存账号时才走原生登录表单；手动输入优先；超时或失败回到手动入口，迟到结果不得提交或修改看板。
