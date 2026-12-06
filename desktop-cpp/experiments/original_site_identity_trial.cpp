@@ -1,4 +1,4 @@
-// Read-only first import gate. Compiled as an experiment, not linked into WorkBox.
+// Isolated import gate. Compiled as an experiment, not linked into WorkBox.
 #include "original_site_snapshot.hpp"
 
 #ifdef _WIN32
@@ -81,12 +81,48 @@ QJsonObject reconcile(sqlite3* db, const QString& account, const Task& task) {
     result.insert("disposition", sqlite3_column_int(possible.get(), 0) ? "review" : "unmatched");
     return result;
 }
+
+QString applyObservation(sqlite3* db, const QString& account, const Task& task,
+                         const QString& expectedRevision) {
+    const auto marker = query(db, "SELECT token FROM workbox_identity_test_fixture");
+    if (!next(marker.get()) || QByteArray(reinterpret_cast<const char*>(
+            sqlite3_column_text(marker.get(), 0))) != "anonymous-copy-v1" || next(marker.get()))
+        throw std::runtime_error("Not an anonymous replay fixture");
+    if (reconcile(db, account, task).value("disposition").toString() != "existing")
+        return QStringLiteral("ignored");
+    const auto existing = query(db, R"SQL(
+        SELECT title,revision FROM original_site_bindings WHERE account_username=? AND task_id=?
+    )SQL");
+    bind(existing.get(), 1, account);
+    bind(existing.get(), 2, task.id);
+    if (!next(existing.get())) throw std::runtime_error("Missing eligible binding");
+    const auto title = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(existing.get(), 0)));
+    const auto revision = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(existing.get(), 1)));
+    if (title == task.title && revision == task.revision)
+        return QStringLiteral("unchanged");
+    // A replay may carry an old observation. Never silently replace a newer one.
+    if (revision != expectedRevision)
+        return QStringLiteral("stale");
+    const auto update = query(db, R"SQL(
+        UPDATE original_site_bindings SET title=?,revision=?
+        WHERE account_username=? AND task_id=? AND revision=?
+    )SQL");
+    bind(update.get(), 1, task.title);
+    bind(update.get(), 2, task.revision);
+    bind(update.get(), 3, account);
+    bind(update.get(), 4, task.id);
+    bind(update.get(), 5, expectedRevision);
+    if (sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(db) != 1)
+        throw std::runtime_error("Observation was not updated exactly once");
+    return QStringLiteral("updated");
+}
 } // namespace
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
-    if (args.size() != 3)
+    const bool apply = args.size() == 5 && args[3] == QStringLiteral("--apply-fixture");
+    if (args.size() != 3 && !apply)
         return 2;
     const QFileInfo database(args[1]);
     const QFileInfo packet(args[2]);
@@ -99,8 +135,10 @@ int main(int argc, char** argv) {
         packet.fileName() != QStringLiteral("snapshot.json") ||
         database.absolutePath() != packet.absolutePath() ||
         !database.isFile() || database.isSymLink() || database.isJunction() ||
-        !packet.isFile() || packet.isSymLink() || packet.isJunction())
+        !packet.isFile() || packet.isSymLink() || packet.isJunction()) {
+        std::cerr << "Isolated fixture path validation failed" << std::endl;
         return 2;
+    }
     try {
         QFile payload(packet.absoluteFilePath());
         if (!payload.open(QIODevice::ReadOnly) || payload.size() > 65536)
@@ -108,16 +146,28 @@ int main(int argc, char** argv) {
         const auto snapshot = decodeSnapshot(QJsonDocument::fromJson(payload.read(65537)).object());
         if (!snapshot.account || snapshot.account->role != Role::material)
             return 3;
+        const auto tasks = activeTasks(snapshot);
+        if (apply && (snapshot.tasks.size() != 1 || tasks.size() != 1 ||
+                      tasks.front().stage != Stage::ready || args[4].size() > 128))
+            return 3;
         sqlite3* raw = nullptr;
         const auto path = database.absoluteFilePath().toUtf8();
-        const auto status = sqlite3_open_v2(path.constData(), &raw, SQLITE_OPEN_READONLY, nullptr);
+        const auto status = sqlite3_open_v2(path.constData(), &raw,
+                                            apply ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY, nullptr);
         const Db db(raw, sqlite3_close);
         checked(status);
-        checked(sqlite3_exec(db.get(), "PRAGMA query_only=ON; BEGIN", nullptr, nullptr, nullptr));
+        if (apply) checked(sqlite3_busy_timeout(db.get(), 1500));
+        checked(sqlite3_exec(db.get(), apply ? "BEGIN IMMEDIATE" : "PRAGMA query_only=ON; BEGIN",
+                             nullptr, nullptr, nullptr));
         QJsonArray rows;
         const auto account = canonicalUsername(snapshot.account->username);
-        for (const auto& task : activeTasks(snapshot))
-            rows.append(reconcile(db.get(), account, task));
+        for (const auto& task : tasks) {
+            if (apply)
+                rows.append(QJsonObject{{"task", task.id},
+                                        {"observation", applyObservation(db.get(), account, task, args[4])}});
+            else
+                rows.append(reconcile(db.get(), account, task));
+        }
         checked(sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, nullptr));
         std::cout << QJsonDocument(rows).toJson(QJsonDocument::Compact).constData() << std::endl;
         return 0;

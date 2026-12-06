@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -16,7 +17,9 @@ from workbox.storage.workspace_manager import SCHEMA as WORKSPACE_SCHEMA
 
 def run(probe):
     with tempfile.TemporaryDirectory(prefix="wb-identity-") as directory:
-        root = Path(directory)
+        # Resolve Windows 8.3 aliases (as used by hosted runners) before passing
+        # the fixture to Qt, which canonicalizes its own temp directory.
+        root = Path(directory).resolve(strict=True)
         source = root / "baseline.db"
         copy = root / "anonymous-copy.db"
         packet = root / "snapshot.json"
@@ -44,6 +47,10 @@ def run(probe):
                        "VALUES (2,'Old local title','Anonymous','manual-zip','fixture-sample.zip')")
         shutil.copy2(source, copy)
         hash_before = {file: hashlib.sha256(file.read_bytes()).digest() for file in (source, copy, content)}
+        # Python and Qt use different temp-environment precedence on Windows.
+        # Use the already selected parent for both, including on hosted CI.
+        temp_root = str(root.parent.resolve())
+        env = {**os.environ, "TMPDIR": temp_root, "TMP": temp_root, "TEMP": temp_root}
         account = {"username": " FIXTURE-A ", "name": "Alias", "role": "材料", "version": 1}
         data = [{"id": task, "title": title, "owner": "Alias", "updated": "", "status": state}
                 for task, title, state in (
@@ -53,7 +60,7 @@ def run(probe):
                     ("203", "Completed", "已完成"))]
         def attempt(expected, identity=account, rows=data):
             packet.write_text(json.dumps({"account": identity, "rows": rows}), encoding="utf-8")
-            result = subprocess.run([probe, copy, packet], capture_output=True, timeout=15)
+            result = subprocess.run([probe, copy, packet], env=env, capture_output=True, timeout=15)
             if expected is None:
                 assert result.returncode != 0 and not result.stdout, result
             else:
@@ -79,7 +86,74 @@ def run(probe):
             assert db.execute("SELECT path FROM project_workspaces WHERE project_id=2").fetchone() == (str(owned),)
             assert db.execute("SELECT project_id,archive_path FROM delivery_events WHERE project_id=2").fetchall() == [
                 (2, "fixture-sample.zip")]
-    print("5 read-only identity trials; name change kept local ID and workspace; no history or file changes")
+        def write_packet(rows, identity=account):
+            packet.write_text(json.dumps({"account": identity, "rows": rows}), encoding="utf-8")
+
+        cmd = [probe, copy, packet, "--apply-fixture", "r1"]
+
+        def write_attempt(outcome=None, args=cmd):
+            result = subprocess.run(args, env=env, capture_output=True, timeout=15)
+            if outcome is None:
+                assert result.returncode != 0 and not result.stdout, result
+            else:
+                assert result.returncode == 0 and json.loads(result.stdout)[0]["observation"] == outcome, result
+
+        write_packet(data[:1])
+        write_attempt()  # An ordinary database (without the fixture marker) is never modified.
+        assert hashlib.sha256(copy.read_bytes()).digest() == hash_before[copy]
+        with closing(sqlite3.connect(copy)) as db, db:
+            db.execute("CREATE TABLE workbox_identity_test_fixture(token TEXT NOT NULL)")
+            db.execute("INSERT INTO workbox_identity_test_fixture VALUES('anonymous-copy-v1')")
+            baseline = db.execute("SELECT * FROM original_site_bindings ORDER BY account_username,task_id").fetchall()
+            columns = [row[1] for row in db.execute("PRAGMA table_info(original_site_bindings)")]
+
+        unchanged = hashlib.sha256(copy.read_bytes()).digest()
+        write_packet(data[:1], {**account, "username": "fixture-b"})
+        write_attempt("ignored")
+        for row in (data[1], data[4], data[5]):
+            write_packet([row])
+            write_attempt("ignored")
+        for rows in (data[:2], data[:1] * 2, data[-1:]):
+            write_packet(rows)
+            write_attempt()
+        assert hashlib.sha256(copy.read_bytes()).digest() == unchanged
+
+        write_packet(data[:1])
+        with closing(sqlite3.connect(copy)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            write_attempt()
+            db.rollback()
+        assert hashlib.sha256(copy.read_bytes()).digest() == unchanged
+
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p1, \
+             subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p2:
+            results = [p.communicate(timeout=15) for p in (p1, p2)]
+            assert p1.returncode == p2.returncode == 0, results
+            assert sorted(json.loads(stdout)[0]["observation"] for stdout, _ in results) == ["unchanged", "updated"]
+
+        after = hashlib.sha256(copy.read_bytes()).digest()
+        write_attempt("unchanged")
+        write_packet([{**data[0], "title": "Stale name update"}])
+        write_attempt("stale")
+        assert hashlib.sha256(copy.read_bytes()).digest() == after
+        with closing(sqlite3.connect(copy)) as db:
+            results = db.execute("SELECT * FROM original_site_bindings ORDER BY account_username,task_id").fetchall()
+            expected = list(baseline)
+            idx = next(i for i, row in enumerate(expected)
+                       if row[columns.index("account_username")] == "fixture-a" and row[columns.index("task_id")] == "201")
+            row = list(expected[idx])
+            row[columns.index("title")] = "Renamed at site"
+            revision = results[idx][columns.index("revision")]
+            assert revision and revision != "r1"
+            row[columns.index("revision")] = revision
+            expected[idx] = tuple(row)
+            assert results == expected
+            assert db.execute("SELECT id,name FROM projects WHERE id=2").fetchone() == (2, "Old local title")
+            assert db.execute("SELECT path FROM project_workspaces WHERE project_id=2").fetchone() == (str(owned),)
+            assert db.execute("SELECT project_id,archive_path FROM delivery_events WHERE project_id=2").fetchall() == [
+                (2, "fixture-sample.zip")]
+        assert all(hashlib.sha256(file.read_bytes()).digest() == hash_before[file] for file in (source, content))
+    print("Anonymous identity trials passed: concurrent metadata apply once; no workspace/history changes")
 
 
 if __name__ == "__main__":
