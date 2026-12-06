@@ -25,6 +25,15 @@ struct OriginalSiteBinding {
     std::optional<bool> workspaceRegistered{};
 };
 
+struct VerifiedZipSiteDelivery {
+    std::int64_t eventId;
+    std::int64_t round;
+    std::string account;
+    std::string task;
+    std::string title;
+    std::string revision;
+};
+
 struct OriginalSiteBatch {
     std::string id;
     std::string label;
@@ -108,6 +117,11 @@ public:
     std::int64_t latestDeliveryEventId(std::int64_t projectId) const;
     std::optional<std::int64_t> currentZipDeliveryEvent(std::int64_t projectId, std::int64_t zipId,
                                                         std::int64_t afterEvent) const;
+    // Conservative read-only proof from this snapshot, not a site claim.
+    // Use a fresh ProjectStore immediately before each separately authorized phase.
+    std::optional<VerifiedZipSiteDelivery> verifyPendingZipSiteDelivery(
+        std::int64_t projectId, std::int64_t zipId, std::int64_t eventId,
+        const std::filesystem::path& archiveRoot) const;
     void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});

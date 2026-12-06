@@ -210,6 +210,42 @@ def exercise(executable: Path, *, ui: bool = False, diagnostic: bool = False) ->
         print("Verified binding created one pending site item; no site contacted.")
 
 
+def probe_pending_zip(executable: Path) -> None:
+    with TemporaryDirectory(prefix="wb-native-delivery-oracle-") as folder:
+        root = Path(folder).resolve(strict=True)
+        token = uuid4().hex
+        (root / marker_name).write_text(token, encoding="ascii")
+        _, ids = test_snapshot(root)
+        database = root / "fixture.sqlite3"
+
+        def native(project, zip_id, event):
+            args = [str(executable), "--pending-zip-site-proof", str(database),
+                    str(project), str(zip_id), str(event)]
+            reply = subprocess.run(args, cwd=root, capture_output=True, text=True, check=True, timeout=7)
+            return reply.stdout.strip()
+
+        assert native(3, ids[3], 1) == "refused"
+        event = worker(root, token, 3)["event"]
+        assert event and readback(root, token, 3)["site_pending"]
+        accepted = f"{event} 1 fixture-account 301 fixture-revision"
+        assert native(3, ids[3], event) == accepted
+        assert native(1, ids[3], event) == native(3, ids[1], event) == native(3, ids[3], event+1) == "refused"
+        with closing(sqlite3.connect(database)) as conn:
+            archive = Path(conn.execute("SELECT archive_path FROM delivery_events WHERE id=?", (event,)).fetchone()[0])
+            assert archive.resolve(strict=True) == archive and archive.is_relative_to(root)
+        original = archive.read_bytes()
+        try:
+            archive.write_bytes(bytes([original[0] ^ 1])+original[1:])
+            assert native(3, ids[3], event) == "refused"
+        finally:
+            archive.write_bytes(original)
+        assert native(3, ids[3], event) == accepted
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("INSERT INTO delivery_event_actions(event_id,voided,reason) VALUES(?,1,'anonymous test')", (event,))
+        assert native(3, ids[3], event) == "refused"
+        print("Native read-only proof: real ZIP event and verified archive, wrong IDs/corrupted bytes/revocation refused.")
+
+
 if __name__ == "__main__":
     if len(sys.argv)==3 and sys.argv[1] in ("--exercise", "--exercise-ui", "--exercise-ui-logged"):
         exercise(Path(sys.argv[2]).resolve(strict=True), ui=sys.argv[1]!="--exercise",
@@ -220,5 +256,7 @@ if __name__ == "__main__":
         print(json.dumps(readback(Path(sys.argv[2]).resolve(strict=True),sys.argv[3],int(sys.argv[4]))))
     elif len(sys.argv)==4 and sys.argv[1]=="--restore-fixture":
         restore_fixture(Path(sys.argv[2]).resolve(strict=True), sys.argv[3])
+    elif len(sys.argv)==3 and sys.argv[1]=="--exercise-site-proof":
+        probe_pending_zip(Path(sys.argv[2]).resolve(strict=True))
     else:
         raise SystemExit("This is an anonymous test harness only.")

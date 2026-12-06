@@ -211,6 +211,13 @@ if(BUILD_TESTING)
                     --exercise-ui "$<TARGET_FILE:delivery_transaction_bridge_test>")
         set_tests_properties(cpp_legacy_delivery_transaction_bridge cpp_legacy_delivery_board_trial
             PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        if(WIN32)
+            add_test(NAME cpp_native_pending_zip_site_proof
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
+                        --exercise-site-proof "$<TARGET_FILE:project_window_test>")
+            set_tests_properties(cpp_native_pending_zip_site_proof PROPERTIES TIMEOUT 60
+                                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        endif()
         foreach(wake_mode IN ITEMS queued fallback)
             add_test(NAME cpp_delivery_board_${wake_mode}
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
@@ -246,7 +253,7 @@ if(BUILD_TESTING)
             add_executable(native_webengine_status_trial
                 experiments/native_webengine_status_trial.cpp experiments/original_site_status_trial.cpp)
             target_compile_definitions(native_webengine_status_trial PRIVATE WORKBOX_STATUS_FIXTURE_LIBRARY)
-            target_link_libraries(native_webengine_status_trial PRIVATE Qt6::WebEngineWidgets Qt6::Network)
+            target_link_libraries(native_webengine_status_trial PRIVATE workbox_project_store Qt6::WebEngineWidgets Qt6::Network)
             if(MSVC)
                 target_compile_options(native_webengine_status_trial PRIVATE /utf-8 /W4 /WX)
             endif()
@@ -254,6 +261,12 @@ if(BUILD_TESTING)
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_original_site_status_trial.py"
                         "$<TARGET_FILE:native_webengine_status_trial>" "--browser")
             set_tests_properties(cpp_optional_native_browser_status_trial PROPERTIES TIMEOUT 65)
+            if(WIN32)
+                add_test(NAME cpp_optional_real_archive_browser_status
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_archive_status_trial.py"
+                            "$<TARGET_FILE:native_webengine_status_trial>")
+                set_tests_properties(cpp_optional_real_archive_browser_status PROPERTIES TIMEOUT 65)
+            endif()
         endif()
         add_executable(original_site_identity_trial experiments/original_site_identity_trial.cpp)
         target_link_libraries(original_site_identity_trial PRIVATE workbox_original_site_snapshot)

@@ -949,6 +949,19 @@ int main(int argc, char* argv[])
             testRegisteredMaterials(nativePath(app.arguments().at(2)));
             return 0;
         }
+        if (app.arguments().size() == 6 && app.arguments().at(1) == QStringLiteral("--pending-zip-site-proof")) {
+            const auto database = nativePath(app.arguments().at(2));
+            const workbox::prototype::ProjectStore store(database);
+            const auto proof = store.verifyPendingZipSiteDelivery(app.arguments()[3].toLongLong(),
+                app.arguments()[4].toLongLong(), app.arguments()[5].toLongLong(), database.parent_path());
+            if (!proof) {
+                std::cout << "refused\n";
+                return 0;
+            }
+            std::cout << proof->eventId << ' ' << proof->round << ' ' << proof->account << ' ' << proof->task
+                      << ' ' << proof->revision << '\n';
+            return 0;
+        }
         if (app.arguments().size() == 3 && (app.arguments().at(1) == QStringLiteral("--urgency-contract") ||
                                            app.arguments().at(1) == QStringLiteral("--legacy-urgency-contract"))) {
             testUrgency(nativePath(app.arguments().at(2)), app.arguments().at(1) == QStringLiteral("--legacy-urgency-contract"));

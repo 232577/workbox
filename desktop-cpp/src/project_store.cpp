@@ -16,6 +16,7 @@
 #include <charconv>
 #include <iterator>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -805,6 +806,56 @@ std::optional<std::int64_t> ProjectStore::currentZipDeliveryEvent(std::int64_t p
     check.bind(2, zipId);
     check.bind(3, afterEvent);
     return check.next() ? std::optional{check.integer(0)} : std::nullopt;
+}
+
+std::optional<VerifiedZipSiteDelivery> ProjectStore::verifyPendingZipSiteDelivery(
+    std::int64_t projectId, std::int64_t zipId, std::int64_t eventId,
+    const std::filesystem::path& archiveRoot) const
+{
+    if (projectId <= 0 || zipId <= 0 || eventId <= 0 || !validLocalPath(archiveRoot)) return {};
+    const auto read = [&]() -> std::optional<std::tuple<VerifiedZipSiteDelivery, std::string, std::int64_t, std::string>> {
+        Statement row(connection_.get(), R"sql(
+          SELECT b.round,b.account_username,b.task_id,s.title,b.revision,e.archive_path,z.size,z.sha256
+          FROM delivery_events e JOIN projects p ON p.id=e.project_id
+          JOIN zips z ON z.id=e.zip_id
+          JOIN original_site_deliveries s ON s.event_id=e.id
+          JOIN original_site_active_projects b ON b.project_id=s.project_id AND b.active_project_id=p.id
+          LEFT JOIN project_details d ON d.project_id=p.id
+          WHERE p.id=? AND e.zip_id=? AND e.id=? AND e.kind='manual-zip'
+            AND p.status='已交付' AND p.delivered_zip_id=e.zip_id AND p.delivered_at=e.occurred_at
+            AND e.id=(SELECT max(id) FROM delivery_events WHERE project_id=p.id)
+            AND NOT COALESCE((SELECT voided FROM delivery_event_actions WHERE event_id=e.id
+                              ORDER BY id DESC LIMIT 1),0)
+            AND NOT EXISTS(SELECT 1 FROM project_merges WHERE target_id=p.id AND created_at>=e.occurred_at)
+            AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=p.id)
+            AND NOT EXISTS(SELECT 1 FROM project_change_blocks WHERE project_id=p.id)
+            AND d.archived_at IS NULL AND b.available=1 AND b.round=s.round AND b.title=s.title
+            AND b.return_revision=s.return_revision AND s.status='pending' AND s.claim_token=''
+            AND (s.approved_revision='' OR (s.approved_revision=b.revision AND b.return_revision=''))
+            AND NOT EXISTS(SELECT 1 FROM original_site_deliveries old JOIN original_site_bindings other
+                           ON other.project_id=old.project_id WHERE other.task_id=b.task_id
+                          AND old.event_id<>e.id AND (old.status='needs_check' OR
+                            (old.status='completed' AND (other.account_username<>b.account_username OR old.round>=b.round))))
+        )sql");
+        row.bind(1, projectId);
+        row.bind(2, zipId);
+        row.bind(3, eventId);
+        if (!row.next()) return {};
+        return std::tuple(VerifiedZipSiteDelivery{eventId,row.integer(0),row.text(1),row.text(2),row.text(3),row.text(4)},
+                          row.text(5),row.integer(6),row.text(7));
+    };
+    try {
+        const auto original = read();
+        if (!original) return {};
+        const auto& [proof, file, bytes, digest] = *original;
+        const auto archive = std::filesystem::u8path(file);
+        if (proof.account.empty() || proof.task.empty() || proof.title.empty() || proof.revision.empty() ||
+                checkCandidate(archiveRoot, archive, bytes) != FileCheck::regular ||
+                !matchesRecordedZipBytes(archive, bytes, digest)) return {};
+        return proof;
+    } catch (const std::exception&) {
+        return {}; // Unrecognized older schema or unavailable bytes cannot approve a write.
+    }
 }
 
 void ProjectStore::setProjectArchived(std::span<const std::int64_t> ids, bool archived) {

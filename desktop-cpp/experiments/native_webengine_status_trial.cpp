@@ -1,8 +1,19 @@
 // Visible, disposable WS07 loopback page; no profiles or credentials.
 #include "original_site_status_fixture.hpp"
+#include "project_store.hpp"
 
 #include <QApplication>
 #include <QEventLoop>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLockFile>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QTimer>
 #include <QWebEngineDownloadRequest>
 #include <QWebEnginePage>
@@ -59,6 +70,89 @@ void clickFixture(QWebEnginePage& page, const QUrl& entry)
     QTimer::singleShot(700, &loop, &QEventLoop::quit);
     loop.exec();
 }
+
+std::filesystem::path nativePath(const QString& input)
+{
+#ifdef _WIN32
+    return std::filesystem::path(input.toStdWString());
+#else
+    return std::filesystem::path(input.toStdString());
+#endif
+}
+
+using workbox::prototype::VerifiedZipSiteDelivery;
+QJsonObject siteIdentity(const VerifiedZipSiteDelivery& proof)
+{
+    return {{"id",QString::fromStdString(proof.task)},{"account",QString::fromStdString(proof.account)},
+            {"owner",QString::fromStdString(proof.account)},{"title",QString::fromStdString(proof.title)},
+            {"revision",QString::fromStdString(proof.revision)}};
+}
+
+QString readStage(int port, const QJsonObject& identity)
+{
+    QNetworkAccessManager transport;
+    transport.setProxy(QNetworkProxy::NoProxy);
+    QNetworkRequest input(QUrl(QStringLiteral("http://127.0.0.1:%1/fixture/current-task").arg(port)));
+    input.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    input.setRawHeader("X-WorkBox-Test-Scope", "anonymous-status-v1");
+    auto* reply=transport.get(input);
+    reply->setReadBufferSize(4097);
+    QEventLoop loop;
+    QObject::connect(reply,&QNetworkReply::finished,&loop,&QEventLoop::quit);
+    QObject::connect(reply,&QIODevice::readyRead,&loop,[reply]{if(reply->bytesAvailable()>4096)reply->abort();});
+    QTimer::singleShot(1500,reply,[reply]{if(!reply->isFinished())reply->abort();});
+    if (!reply->isFinished()) loop.exec();
+    if (reply->error()!=QNetworkReply::NoError ||
+            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()!=200) return {};
+    auto object=QJsonDocument::fromJson(reply->read(4097)).object();
+    const auto stage=object.take("stage").toString();
+    return object == identity ? stage : QString{};
+}
+
+const char* realArchiveTrial(QWebEnginePage& page, const QUrl& entry, const QDir& root,
+                             qint64 zip, qint64 event)
+{
+    const QFileInfo db(root.filePath("fixture.sqlite3"));
+    if (!db.isFile() || db.isSymLink() || db.isJunction() || db.canonicalFilePath()!=db.absoluteFilePath()) return "refused";
+    const auto read = [&] {
+        using workbox::prototype::ProjectStore;
+        return ProjectStore(nativePath(db.absoluteFilePath()))
+            .verifyPendingZipSiteDelivery(3,zip,event,nativePath(root.absolutePath()));
+    };
+    const auto first = read();
+    // This executable has no path to authorize production data or task routing.
+    if (!first || first->account!="fixture-account" || first->task!="301" ||
+            first->title!="Anonymous reference ZIP 3" || first->revision!="fixture-revision") return "refused";
+    const auto identity=siteIdentity(*first);
+    QLockFile lock(root.filePath("archive-status-trial.lock"));
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock()) return "pending";
+    const auto stage=readStage(entry.port(),identity);
+    if (stage=="completed") return "verified";
+    if (stage!="working") return "refused";
+    const QFileInfo marker(root.filePath("archive-status-attempt.json"));
+    if (marker.exists() || marker.isSymLink()) return "pending";
+    const auto fresh=read();
+    if (!fresh || siteIdentity(*fresh)!=identity || fresh->round!=first->round) return "refused";
+    const auto authorization=QJsonDocument(QJsonArray{identity,QString::number(event)}).toJson(QJsonDocument::Compact);
+    QSaveFile attempt(marker.absoluteFilePath());
+    if (!attempt.open(QIODevice::WriteOnly) || attempt.write(authorization)!=authorization.size() || !attempt.commit())
+        return "pending";
+    if (page.url()!=entry) return "pending";
+    page.runJavaScript(QStringLiteral(R"JS((()=>{
+      const [want,event]=%1
+      const rows=[...document.querySelectorAll('[data-bound-task]')].filter(row=>row.dataset.id===want.id)
+      if(rows.length!==1)return
+      const row=rows[0], button=row.querySelector('button')
+      if(row.dataset.account===want.account && row.dataset.owner===want.owner && row.dataset.revision===want.revision
+          && row.dataset.event===event && row.dataset.stage==='working' && button && !button.disabled
+          && row.querySelector('.title')?.textContent===want.title)button.click()
+    })())JS").arg(QString::fromUtf8(authorization)));
+    QEventLoop loop;
+    QTimer::singleShot(650,&loop,&QEventLoop::quit);
+    loop.exec();
+    return readStage(entry.port(),identity)=="completed" ? "verified" : "pending";
+}
 }
 
 int main(int argc, char** argv)
@@ -66,9 +160,20 @@ int main(int argc, char** argv)
     QApplication app(argc, argv);
     const auto args = app.arguments();
     bool valid = false;
-    const int port = args.size() == 3 ? args[2].toInt(&valid) : 0;
+    const bool actual = args.size()==6 && args[3]==QStringLiteral("--actual-zip");
+    const int port = (args.size()==3 || actual) ? args[2].toInt(&valid) : 0;
     if (!valid || port < 1024 || port > 65535) return 2;
-    const auto root = workboxStatusFixtureRoot(args[1]);
+    auto root = actual ? std::optional<QDir>{} : workboxStatusFixtureRoot(args[1]);
+    bool zipOk=false,eventOk=false;
+    const auto zip = actual ? args[4].toLongLong(&zipOk) : 0;
+    const auto event = actual ? args[5].toLongLong(&eventOk) : 0;
+    if (actual && zipOk && eventOk && zip>0 && event>0) {
+        const QFileInfo fixture(args[1]);
+        if (fixture.isDir() && !fixture.isSymLink() && !fixture.isJunction() &&
+           fixture.dir().canonicalPath() == QDir(QDir::tempPath()).canonicalPath() &&
+           QRegularExpression(QStringLiteral("^wb-native-delivery-oracle-[a-z0-9_]{8}$")).match(fixture.fileName()).hasMatch())
+            root=QDir(fixture.canonicalFilePath());
+    }
     if (!root) return 2;
 
     const QUrl entry(QStringLiteral("http://127.0.0.1:%1/fixture/page").arg(port));
@@ -87,7 +192,10 @@ int main(int argc, char** argv)
     QTimer::singleShot(5500, &app, [&app]{app.exit(4);});
     QObject::connect(&page,&QWebEnginePage::loadFinished,&app,[&](bool ok){
         if (!ok || page.url() != entry) { app.exit(3); return; }
-        std::cout << workboxStatusTrial(*root, port, [&]{clickFixture(page,entry);}) << '\n';
+        try {
+            std::cout << (actual ? realArchiveTrial(page,entry,*root,zip,event)
+                : workboxStatusTrial(*root, port, [&]{clickFixture(page,entry);})) << '\n';
+        } catch (const std::exception&) { app.exit(5); return; }
         app.exit(0);
     },Qt::SingleShotConnection);
     page.load(entry);

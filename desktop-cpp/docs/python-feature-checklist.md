@@ -73,7 +73,7 @@
 | WS04 | 网页读取本人项目 | 取待制作、进行中、预审退回，无漏页或串账号；失败不清空已有结果 | tests/team_delivery/test_personal_project_sync.py、tests/test_site_task_project_import.py | 隔离：本人项目读取 |
 | WS05 | 导入看板、任务绑定及重放 | 账号＋任务号防同名串单；已建项目不重复；恢复登记失败 | tests/test_original_site_projects.py、tests/test_site_task_project_import.py | 隔离：同一 Windows 看板刷新、重复导入和账号变化，不含正式网页 |
 | WS06 | 改派、同名冲突、解绑及任务改版 | 区分更名和新轮次；必须重新核对身份，不能自动绑错 | tests/test_original_site_projects.py、tests/team_delivery/test_account_pair.py | 待验收 |
-| WS07 | 首交后提交原站状态并回读 | 先成功归档再写同任务；超时先核对且不误报已完成 | tests/team_delivery/test_site_submission.py、tests/team_delivery/test_site_attempt_history.py | 隔离：Windows 内嵌浏览器点击模拟站按钮，独立读回且不重复提交；尚未接入桌面真实交付回执或实站 |
+| WS07 | 首交后提交原站状态并回读 | 先成功归档再写同任务；超时先核对且不误报已完成 | tests/team_delivery/test_site_submission.py、tests/team_delivery/test_site_attempt_history.py | 隔离：真实本地 ZIP 归档接到 Windows 浏览器模拟站完成动作；回读后撤销不发送，丢回执不重发。待制作、预审退回的双阶段及正式桌面入口仍待接入。 |
 | WS08 | 已归档项目补同步原站 | 确认默认否并显示任务号；保留原件、首次交付时间和事件；旧材料不得补到新一轮 | tests/team_delivery/test_personal_desktop_flow.py、tests/test_original_site_projects.py | 待验收 |
 | WS09 | 办公室账号配对和团队交件 | 账号和项目配对校验；取消、错账号或资料不全不上传 | tests/team_delivery/test_account_pair.py、tests/team_delivery/test_pair_guard.py | 待验收 |
 | WS10 | 团队收件上传及原件回读 | 确认收件文件与原件一致后才回写原站；两处状态独立 | tests/team_delivery/test_office_handoff.py、tests/team_delivery/test_workbox_upload.py | 隔离：部分收件、回执及并发 |
