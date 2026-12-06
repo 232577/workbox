@@ -159,6 +159,18 @@ def exercise(executable: Path, *, ui: bool = False, diagnostic: bool = False) ->
         completed=subprocess.run(arguments,
                                  capture_output=True,text=True,timeout=40,env=env)
         assert completed.returncode==0, (completed.returncode, completed.stdout, completed.stderr)
+        proof_trial = env.get("WORKBOX_CPP_DELIVERY_PROOF_TRIAL") if ui and not diagnostic else None
+        if proof_trial in ("verified", "mismatch"):
+            assert re.fullmatch(rf"proof={proof_trial} platform=\w+\s*", completed.stdout), completed.stdout
+            with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
+                assert conn.execute("SELECT delivered_zip_id FROM projects ORDER BY id").fetchall() == [
+                    (ids[1],), (None,), (ids[3],)]
+                assert conn.execute("SELECT project_id,kind,zip_id FROM delivery_events ORDER BY id").fetchall() == [
+                    (1, "manual-zip", ids[1]), (3, "manual-zip", ids[3])]
+                assert conn.execute("SELECT project_id,status FROM original_site_deliveries").fetchall() == [(3, "pending")]
+            assert before=={p:sha256(p.read_bytes()).digest() for p in root.glob("*.zip")}
+            print(completed.stdout.strip())
+            return
         exit_trial = env.get("WORKBOX_CPP_DELIVERY_EXIT_TRIAL") if ui and not diagnostic else None
         if exit_trial in ("before", "after"):
             assert re.fullmatch(r"quit_us=\d+ platform=\w+\s*", completed.stdout), completed.stdout

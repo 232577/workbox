@@ -106,6 +106,94 @@ int exerciseQuit(const QStringList& args, std::atomic_bool& start, const Deliver
     return 0;
 }
 
+int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
+                         bool mismatch)
+{
+    using namespace workbox::prototype;
+    const auto source = fixturePath(args);
+    std::promise<void> committed;
+    auto readyToProbe = committed.get_future();
+    std::atomic_bool releaseSecond{false};
+    bool firstProbeHadBothCommits = false;
+    auto window = createDeliveryTrialWindow(source,
+        [&](auto id, std::stop_token stop) -> std::optional<DeliveryQueue::Id> {
+            try {
+                return archive(id, stop);
+            } catch (const DeliveryQueue::ReceiptUnavailable&) {
+                if (id != 3) throw;
+                committed.set_value();
+                while (!releaseSecond.load() && !stop.stop_requested()) std::this_thread::sleep_for(2ms);
+                if (mismatch) return 900000000;
+                throw;
+            }
+        }, [&](DeliveryProbeSample metric) {
+            if (metric.attempt == 1 && metric.stage == DeliveryProbeStage::resultPoll)
+                firstProbeHadBothCommits = readyToProbe.wait_for(10s) == std::future_status::ready;
+        }, DeliveryTrialWake::queued);
+    window->show();
+    if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 40;
+    auto* action = window->findChild<QPushButton*>("trialDeliveryAction");
+    auto* notice = window->findChild<QLabel*>("trialDeliveryResult");
+    if (!action || !notice) return 41;
+    QListView* waiting = nullptr;
+    QListView* done = nullptr;
+    QComboBox* statusFilter = nullptr;
+    for (const auto combo : window->findChildren<QComboBox*>()) {
+        if (combo->accessibleName() == QStringLiteral("项目视图")) combo->setCurrentIndex(1);
+        if (combo->accessibleName() == QStringLiteral("按状态筛选")) statusFilter = combo;
+    }
+    for (const auto list : window->findChildren<QListView*>()) {
+        if (list->accessibleName() == QStringLiteral("待交付列")) waiting = list;
+        if (list->accessibleName() == QStringLiteral("已完成列")) done = list;
+    }
+    if (!waiting || !done || !statusFilter) return 42;
+    QTest::qWait(30);
+    const auto card = [](QListView* lane, int id) {
+        const auto label = QStringLiteral("Anonymous reference ZIP %1").arg(id);
+        for (int row = 0; row < lane->model()->rowCount(); ++row) {
+            const auto index = lane->model()->index(row, 0);
+            if (index.data(Qt::DisplayRole).toString().startsWith(label)) return index;
+        }
+        return QModelIndex{};
+    };
+    const auto select = [&](int id) {
+        const auto index = card(waiting, id);
+        if (!index.isValid()) return false;
+        QTest::mouseClick(waiting->viewport(), Qt::LeftButton, Qt::NoModifier, waiting->visualRect(index).center());
+        return true;
+    };
+    for (const auto id : {1, 3}) {
+        if (!select(id) || !action->isEnabled()) return 43;
+        QTest::mouseClick(action, Qt::LeftButton);
+        if (action->isEnabled()) return 44;
+    }
+    const auto originalRow = card(waiting, 3).row();
+    start.store(true);
+    const auto firstDeadline = std::chrono::steady_clock::now() + 15s;
+    while (!card(done, 1).isValid() && std::chrono::steady_clock::now() < firstDeadline) QTest::qWait(10);
+    if (!firstProbeHadBothCommits || !card(done, 1).isValid()) return 45;
+    // The second transaction exists, but its result has not been returned to the queue.
+    if (card(done, 3).isValid() || card(waiting, 3).row() != originalRow ||
+        !select(3) || action->isEnabled()) return 46;
+    statusFilter->setCurrentIndex(4); // Delivered only.
+    if (!card(done, 1).isValid() || card(done, 3).isValid() || card(waiting, 3).isValid()) return 49;
+    statusFilter->setCurrentIndex(3); // Ready only.
+    if (!card(waiting, 3).isValid() || card(done, 1).isValid()) return 50;
+    statusFilter->setCurrentIndex(0);
+    releaseSecond.store(true);
+    const auto lastDeadline = std::chrono::steady_clock::now() + 5s;
+    while (!notice->text().contains(QStringLiteral("处理中 0，")) &&
+           std::chrono::steady_clock::now() < lastDeadline) QTest::qWait(10);
+    if (mismatch) {
+        if (card(done, 3).isValid() || !select(3) || action->isEnabled() ||
+            !notice->text().contains(QStringLiteral("待核对 1"))) return 47;
+    } else if (!card(done, 3).isValid() || card(waiting, 3).isValid() ||
+               !notice->text().contains(QStringLiteral("已核对 2"))) return 48;
+    std::cout << "proof=" << (mismatch ? "mismatch" : "verified")
+              << " platform=" << QGuiApplication::platformName().toStdString() << '\n';
+    return 0;
+}
+
 int exerciseBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
                   workbox::prototype::DeliveryTrialObserver observer = {}, QJsonArray* clicks = nullptr)
 {
@@ -311,6 +399,9 @@ int main(int argc, char** argv)
     const auto exitTrial = qgetenv("WORKBOX_CPP_DELIVERY_EXIT_TRIAL");
     if (ui && (exitTrial == "before" || exitTrial == "after"))
         return exerciseQuit(values, start, archive, exitTrial == "after");
+    const auto proofTrial = qgetenv("WORKBOX_CPP_DELIVERY_PROOF_TRIAL");
+    if (ui && (proofTrial == "verified" || proofTrial == "mismatch"))
+        return exercisePerItemProof(values, start, archive, proofTrial == "mismatch");
     if (ui)
         return exerciseBoard(values, start, archive);
     DeliveryQueue queue(archive);

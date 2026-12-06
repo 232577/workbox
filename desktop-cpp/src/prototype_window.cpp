@@ -870,8 +870,27 @@ private:
             status = statuses[selectedFilter - 1];
         }
         try {
-            render(store_.listProjects(search_->text().trimmed().toUtf8().toStdString(), status,
-                                       archivedView(), selectedReceipt()));
+            const auto search = search_->text().trimmed().toUtf8().toStdString();
+            const auto archive = archivedView();
+            const auto receipt = selectedReceipt();
+            if (pendingDelivery_.empty() && unverifiedDelivery_.empty()) {
+                render(store_.listProjects(search, status, archive, receipt));
+                return;
+            }
+            // A fresh snapshot can contain a later commit whose result this window
+            // has not verified. Keep its display state (and status-filter counts)
+            // pending until its own proof succeeds. Do not alter the snapshot.
+            auto listing = store_.listProjects(search, std::nullopt, archive, receipt);
+            for (auto& project : listing.projects) {
+                if (project.status != Status::delivered ||
+                    (!pendingDelivery_.contains(project.id) && !unverifiedDelivery_.contains(project.id))) continue;
+                --listing.statusCounts[static_cast<std::size_t>(Status::delivered)];
+                ++listing.statusCounts[static_cast<std::size_t>(Status::ready)];
+                project.status = Status::ready;
+                project.collaboration = SyncState::absent;
+            }
+            if (status) std::erase_if(listing.projects, [status](const Project& row) { return row.status != *status; });
+            render(std::move(listing));
         } catch (const std::exception& error) {
             showError(this, QStringLiteral("无法刷新项目清单"), error);
         }
