@@ -91,24 +91,36 @@ void requireFixture(sqlite3* db) {
         throw std::runtime_error("Not an anonymous replay fixture");
 }
 
-QString applyObservation(sqlite3* db, const QString& account, const Task& task,
-                         const QString& expectedRevision) {
+QString applyObservation(sqlite3* db, const QString& account, const QString& loginAlias,
+                         const Task& task, const QString& expectedRevision) {
     requireFixture(db);
     if (reconcile(db, account, task).value("disposition").toString() != "existing")
         return QStringLiteral("ignored");
     const auto existing = query(db, R"SQL(
-        SELECT title,revision FROM original_site_bindings WHERE account_username=? AND task_id=?
+        SELECT title,revision,stage,round,COALESCE(return_revision,'')
+        FROM original_site_bindings WHERE account_username=? AND task_id=?
     )SQL");
     bind(existing.get(), 1, account);
     bind(existing.get(), 2, task.id);
     if (!next(existing.get())) throw std::runtime_error("Missing eligible binding");
     const auto title = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(existing.get(), 0)));
     const auto revision = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(existing.get(), 1)));
+    const auto stage = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(existing.get(), 2)));
+    const auto round = sqlite3_column_int64(existing.get(), 3);
+    const auto returned = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(existing.get(), 4)));
+    const auto owner = canonicalUsername(task.owner);
+    if(owner.isEmpty() || (owner!=account && owner!=canonicalUsername(loginAlias)) ||
+       task.stage!=Stage::ready || stage!=task.rawStatus || round!=1 || !returned.isEmpty())
+        return QStringLiteral("review");
     if (title == task.title && revision == task.revision)
         return QStringLiteral("unchanged");
     // A replay may carry an old observation. Never silently replace a newer one.
     if (revision != expectedRevision)
         return QStringLiteral("stale");
+    // No prior source timestamp is retained by this limited adapter. An observed
+    // revision for an explicitly time-stamped task is not proven to be title-only.
+    if (!task.updated.isEmpty() || title == task.title)
+        return QStringLiteral("review");
     const auto update = query(db, R"SQL(
         UPDATE original_site_bindings SET title=?,revision=?
         WHERE account_username=? AND task_id=? AND revision=?
@@ -269,7 +281,8 @@ int main(int argc, char** argv) {
             return 3;
         const auto tasks = activeTasks(snapshot);
         const auto account = canonicalUsername(snapshot.account->username);
-        if (write && (snapshot.tasks.size() != 1 || tasks.size() != 1 || tasks.front().stage != Stage::ready))
+        if (write && (snapshot.tasks.size() != 1 || tasks.size() != 1 ||
+            (create && tasks.front().stage != Stage::ready)))
             return 3;
         if ((apply && args[4].size() > 128) ||
             (create && (account != "fixture-a" || tasks.front().id != "991001")))
@@ -289,7 +302,7 @@ int main(int argc, char** argv) {
         } else if (apply) {
             const auto& task = tasks.front();
             rows.append(QJsonObject{{"task", task.id},
-                                    {"observation", applyObservation(db.get(), account, task, args[4])}});
+                                    {"observation", applyObservation(db.get(), account, snapshot.account->name, task, args[4])}});
         } else if (create) {
             const auto project = findOrCreateFixtureProject(db.get(), account, tasks.front());
             checked(sqlite3_exec(db.get(), "COMMIT; BEGIN IMMEDIATE", nullptr, nullptr, nullptr));

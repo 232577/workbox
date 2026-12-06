@@ -154,6 +154,30 @@ def run(probe, board=None):
             write_attempt()
         assert hashlib.sha256(copy.read_bytes()).digest() == unchanged
 
+        # A same-number web row is not proof it still belongs to this operator
+        # or that a newer/reopened round can reuse the old release.
+        for changes in (
+            {"owner": "Different assignee"}, {"owner": " "},
+            {"status": "进行中"}, {"status": "预审退回"},
+            {"updated": "2026-12-06 12:00"}, {"title": "Old site title"},
+        ):
+            write_packet([{**data[0], **changes}])
+            write_attempt("review")
+            assert hashlib.sha256(copy.read_bytes()).digest() == unchanged
+        write_packet([{**data[0], "owner": ""}])
+        write_attempt()  # Invalid source packet is rejected before touching SQLite.
+        assert hashlib.sha256(copy.read_bytes()).digest() == unchanged
+        with closing(sqlite3.connect(copy)) as db, db:
+            db.execute("UPDATE original_site_bindings SET round=2,return_revision='previous-round' WHERE task_id='201'")
+        second_round = hashlib.sha256(copy.read_bytes()).digest()
+        write_packet(data[:1])
+        write_attempt("review")
+        assert hashlib.sha256(copy.read_bytes()).digest() == second_round
+        with closing(sqlite3.connect(copy)) as db, db:
+            db.execute("UPDATE original_site_bindings SET round=1,return_revision='' WHERE task_id='201'")
+            assert db.execute("SELECT * FROM original_site_bindings ORDER BY account_username,task_id").fetchall() == baseline
+        unchanged = hashlib.sha256(copy.read_bytes()).digest()
+
         write_packet(data[:1])
         with closing(sqlite3.connect(copy)) as db:
             db.execute("BEGIN IMMEDIATE")
