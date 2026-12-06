@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QSet>
 
 #include <iostream>
 #include <memory>
@@ -116,13 +117,57 @@ QString applyObservation(sqlite3* db, const QString& account, const Task& task,
         throw std::runtime_error("Observation was not updated exactly once");
     return QStringLiteral("updated");
 }
+
+bool completeFixtureList(const QJsonObject& document, const Snapshot& snapshot) {
+    // Synthetic transport evidence, not a claim about the production site.
+    if (!snapshot.account) return false;
+    const auto proof = document.value("fixtureListEvidence").toObject();
+    const auto& login = *snapshot.account;
+    const auto account = canonicalUsername(login.username);
+    const auto pages = proof.value("expectedPages").toInteger(-1);
+    for (const auto& row : document.value("rows").toArray()) {
+        const auto owner = row.toObject().value("fixtureOwnerAccount");
+        if (!owner.isString() || canonicalUsername(owner.toString()) != account)
+            return false;
+    }
+    return proof.value("scope") == QJsonValue("all-account-tasks") &&
+           proof.value("transport") == QJsonValue("ok") &&
+           proof.value("accountBefore").isString() &&
+           proof.value("accountAfter").isString() &&
+           canonicalUsername(proof.value("accountBefore").toString()) == account &&
+           canonicalUsername(proof.value("accountAfter").toString()) == account &&
+           proof.value("versionBefore").toInteger(-1) == login.version &&
+           proof.value("versionAfter").toInteger(-1) == login.version &&
+           pages > 0 && pages == proof.value("receivedPages").toInteger(-1) &&
+           proof.value("expectedRows").toInteger(-1) == snapshot.tasks.size();
+}
+
+QJsonArray planAbsences(sqlite3* db, const Snapshot& snapshot) {
+    QSet<QString> observed;
+    // Completed and unknown statuses still prove presence in a full list.
+    for (const auto& task : snapshot.tasks)
+        observed.insert(task.id);
+    const auto current = query(db, R"SQL(
+        SELECT task_id FROM original_site_bindings
+        WHERE account_username=? AND available=1 ORDER BY task_id
+    )SQL");
+    bind(current.get(), 1, canonicalUsername(snapshot.account->username));
+    QJsonArray rows;
+    while (next(current.get())) {
+        const auto id = QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(current.get(), 0)));
+        if (!observed.contains(id))
+            rows.append(QJsonObject{{"task", id}, {"disposition", "would-check-absence"}});
+    }
+    return rows;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
     const bool apply = args.size() == 5 && args[3] == QStringLiteral("--apply-fixture");
-    if (args.size() != 3 && !apply)
+    const bool plan = args.size() == 4 && args[3] == QStringLiteral("--plan-fixture-absence");
+    if (args.size() != 3 && !apply && !plan)
         return 2;
     const QFileInfo database(args[1]);
     const QFileInfo packet(args[2]);
@@ -143,8 +188,11 @@ int main(int argc, char** argv) {
         QFile payload(packet.absoluteFilePath());
         if (!payload.open(QIODevice::ReadOnly) || payload.size() > 65536)
             return 3;
-        const auto snapshot = decodeSnapshot(QJsonDocument::fromJson(payload.read(65537)).object());
+        const auto document = QJsonDocument::fromJson(payload.read(65537)).object();
+        const auto snapshot = decodeSnapshot(document);
         if (!snapshot.account || snapshot.account->role != Role::material)
+            return 3;
+        if (plan && !completeFixtureList(document, snapshot))
             return 3;
         const auto tasks = activeTasks(snapshot);
         if (apply && (snapshot.tasks.size() != 1 || tasks.size() != 1 ||
@@ -161,11 +209,14 @@ int main(int argc, char** argv) {
                              nullptr, nullptr, nullptr));
         QJsonArray rows;
         const auto account = canonicalUsername(snapshot.account->username);
-        for (const auto& task : tasks) {
-            if (apply)
-                rows.append(QJsonObject{{"task", task.id},
-                                        {"observation", applyObservation(db.get(), account, task, args[4])}});
-            else
+        if (plan) {
+            rows = planAbsences(db.get(), snapshot);
+        } else if (apply) {
+            const auto& task = tasks.front();
+            rows.append(QJsonObject{{"task", task.id},
+                                    {"observation", applyObservation(db.get(), account, task, args[4])}});
+        } else {
+            for (const auto& task : tasks)
                 rows.append(reconcile(db.get(), account, task));
         }
         checked(sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, nullptr));

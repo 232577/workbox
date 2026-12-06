@@ -75,6 +75,8 @@ Windows 隔离看板的 `cpp_optional_native_webengine_board_recovery` 同时覆
 
 `cpp_original_site_existing_identity` 默认只读。显式写入模式仅接受带专用标记的匿名数据库副本，每次处理一条本人已绑定的待制作任务，只更新绑定的观察标题和版本。期望版本不符不覆盖；并发重放只写一次。同名、改派、已锁定和绑定歧义不会写入。项目名称、目录、交付历史和源库不变。该试验不是正式同步，也不以过滤后的任务列表判断任务是否缺席。
 
+同一试验的只读缺席计划用模拟清单覆盖当前账号、同一登录代次、任务归属、全量范围以及页数和记录数匹配。合法空清单只列出当前账号待核对的绑定；已完成或其他状态仍算原站有此任务。断线、分页不全、切号、登录失效、账号不符或重复号不生成计划，不读写生产数据。模拟的完整性证据不等于原站接口已经具备这些保证。
+
 Windows 上可运行 `python desktop-cpp/experiments/test_native_webengine_portable.py <隔离 Qt SDK> <构建目录> <新输出目录>`，用官方 `windeployqt` 备齐依赖，再移动试验包，用只有系统目录的 PATH 重跑匿名登录和看板测试。使用相对路径配置浏览器子进程、资源、插件、语言包，并核对关键文件与 SDK 散列一致。故意拿掉试验包的子进程时，由探针启动预检报错，不借用 SDK 中的程序。参考 [Qt WebEngine 部署说明](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)。试验仍使用宿主 Windows 已有的 VC 运行库，未验证干净系统、真实登录或正式安装。
 
 以现用版 v1.0.0.20261205.1 的[会话恢复](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_session_restore.py#L126-L175)和[保存账号登录](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_saved_login.py#L164-L277)用例为对照。正式客户端必须分别验证：专用数据目录跨进程恢复会话，换数据目录或登出后不误用；只有用户已经明确保存账号时才走原生登录表单；手动输入优先；超时或失败回到手动入口，迟到结果不得提交或修改看板。

@@ -80,6 +80,42 @@ def run(probe):
                 {**account, "username": "fixture-b"}, data[:1])
         attempt(None, rows=data + data[:1])
         attempt(None, {**account, "role": "代码"}, data)
+
+        proof = {"scope": "all-account-tasks", "transport": "ok",
+                 "accountBefore": "fixture-a", "accountAfter": "FIXTURE-A",
+                 "versionBefore": 1, "versionAfter": 1, "expectedPages": 1, "receivedPages": 1}
+
+        def plan_attempt(expected, rows, *, identity=account, overrides=None, evidence=True):
+            username = (identity or {}).get("username", "")
+            reply = {"account": identity,
+                     "rows": [{"fixtureOwnerAccount": username, **row} for row in rows]}
+            if evidence:
+                reply["fixtureListEvidence"] = {**proof, "expectedRows": len(rows), **(overrides or {})}
+            packet.write_text(json.dumps(reply), encoding="utf-8")
+            result = subprocess.run([probe, copy, packet, "--plan-fixture-absence"],
+                                    env=env, capture_output=True, timeout=15)
+            if expected is None:
+                assert result.returncode != 0 and not result.stdout, result
+            else:
+                assert result.returncode == 0 and json.loads(result.stdout) == [
+                    {"task": identifier, "disposition": "would-check-absence"} for identifier in expected
+                ], result
+
+        present = [{**data[0], "status": "已完成"}, {**data[5], "status": "其他状态"}]
+        plan_attempt(["208"], present)
+        plan_attempt(["208"], present, overrides={"expectedPages": 2, "receivedPages": 2})
+        plan_attempt(["201", "208", "209"], [])
+        plan_attempt(["202"], [], identity={**account, "username": "fixture-material"},
+                     overrides={"accountBefore": "fixture-material", "accountAfter": "fixture-material"})
+        plan_attempt(None, [], evidence=False)
+        plan_attempt(None, [], identity=None)
+        plan_attempt(None, [], identity={**account, "role": "代码"})
+        plan_attempt(None, [present[0]] * 2)
+        plan_attempt(None, [{**present[0], "fixtureOwnerAccount": "fixture-b"}])
+        for bad in ({"scope": "active-only"}, {"transport": "timeout"}, {"transport": "offline"},
+                    {"accountAfter": "fixture-b"}, {"versionAfter": 2},
+                    {"expectedPages": 2}, {"receivedPages": 0}, {"expectedRows": 1}):
+            plan_attempt(None, [], overrides=bad)
         assert hash_before == {file: hashlib.sha256(file.read_bytes()).digest() for file in (source, copy, content)}
         with closing(sqlite3.connect(copy)) as db:
             assert db.execute("SELECT id,name FROM projects WHERE id=2").fetchone() == (2, "Old local title")
