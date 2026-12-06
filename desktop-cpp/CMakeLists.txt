@@ -201,6 +201,13 @@ if(BUILD_TESTING)
             target_compile_options(delivery_transaction_bridge_test PRIVATE /utf-8)
         endif()
         target_link_libraries(delivery_transaction_bridge_test PRIVATE workbox_prototype_window Qt6::Test)
+        if(WIN32)
+            add_dependencies(delivery_transaction_bridge_test office_material_readback_trial)
+            add_test(NAME cpp_office_material_board_trial
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_office_material_readback_trial.py"
+                        "$<TARGET_FILE:office_material_readback_trial>" --board-only "$<TARGET_FILE:delivery_transaction_bridge_test>")
+            set_tests_properties(cpp_office_material_board_trial PROPERTIES TIMEOUT 85 RUN_SERIAL TRUE)
+        endif()
         if(WORKBOX_CPP_SPDLOG_INCLUDE)
             target_include_directories(delivery_transaction_bridge_test SYSTEM PRIVATE "${WORKBOX_CPP_SPDLOG_INCLUDE}")
             target_compile_definitions(delivery_transaction_bridge_test PRIVATE WORKBOX_DELIVERY_TRIAL_LOGS)

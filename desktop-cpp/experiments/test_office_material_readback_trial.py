@@ -9,6 +9,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import sleep
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "team_delivery"))
 from anonymous_document import make_document
@@ -111,8 +113,9 @@ def case(tool, name):
         assert archive.read_bytes() == (changed if local_changed else contents)
 
 
-def handoff_case(tool, name):
-    with TemporaryDirectory(prefix="wb-office-proof-") as folder:
+def handoff_case(tool, name, board=None):
+    with TemporaryDirectory(prefix="wb-office-proof-") as folder, \
+         TemporaryDirectory(prefix="wb-native-delivery-oracle-") as board_folder:
         root = Path(folder).resolve(strict=True)
         archive, marker = root / "archived-27.docx", root / "attempt-27.json"
         make_document(archive)
@@ -128,6 +131,14 @@ def handoff_case(tool, name):
         post_proofs = []
         site_state = "working"
         post_entered, post_release = Event(), Event()
+        if board:
+            from delivery_transaction_reference import marker_name, readback, test_snapshot
+            board_root = Path(board_folder).resolve(strict=True)
+            board_token = uuid4().hex
+            (board_root / marker_name).write_text(board_token, encoding="ascii")
+            test_snapshot(board_root)
+            reference = Path(__file__).with_name("delivery_transaction_reference.py").resolve(strict=True)
+            assert board.parent == tool.parent and board.name == "delivery_transaction_bridge_test.exe"
         if name == "invalid-prior-marker":
             marker.write_text("{}", encoding="utf-8")
 
@@ -172,6 +183,11 @@ def handoff_case(tool, name):
                          self.headers.get("Authorization") == "Bearer anonymous-origin-fixture-2026" and
                          json.loads(body) == binding and marker.read_bytes() == body and
                          archive.read_bytes() == contents)
+                if board:
+                    valid = valid and readback(board_root, board_token, 3) == {
+                        "project": 3, "event": 2, "site_pending": True
+                    }
+                    sleep(0.23)  # Keep the worker in flight long enough to measure the UI heartbeat.
                 post_proofs.append(valid)
                 if not valid:
                     self.respond(400, {})
@@ -193,7 +209,18 @@ def handoff_case(tool, name):
                     return subprocess.run(args, cwd=tool.parent, env=env, capture_output=True,
                                           text=True, check=True, timeout=timeout).stdout.strip()
                 expectation = "confirmed" if name in ("confirmed", "lost-ack", "contended") else "review"
-                if name == "contended":
+                if board:
+                    outcome = subprocess.run(
+                        [str(board), sys.executable, str(reference), str(board_root), board_token,
+                         "--ui-office", str(server.server_port), str(root), digest, expectation],
+                        cwd=tool.parent, env={**env, "QT_QPA_PLATFORM": "windows"},
+                        capture_output=True, text=True, timeout=35)
+                    assert outcome.returncode == 0 and outcome.stdout.strip() == (
+                        f"proof=office-ui outcome={expectation} platform=windows"), outcome
+                    assert readback(board_root, board_token, 3) == {
+                        "project": 3, "event": 2, "site_pending": True
+                    }
+                elif name == "contended":
                     with subprocess.Popen(args, cwd=tool.parent, env=env, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, text=True) as writer:
                         try:
@@ -237,6 +264,12 @@ def handoff_case(tool, name):
 
 if __name__ == "__main__":
     executable=Path(sys.argv[1]).resolve(strict=True)
+    if len(sys.argv) == 4 and sys.argv[2] == "--board-only":
+        board = Path(sys.argv[3]).resolve(strict=True)
+        for name in ("confirmed", "unknown-not-applied"):
+            handoff_case(executable, name, board)
+        print("Two visible board outcomes verified; active project and durable replay remain isolated.")
+        raise SystemExit(0)
     for name in CASES:
         case(executable,name)
     print("One exact DOCX and fresh receipt verified; twelve mismatches blocked without any submission.")

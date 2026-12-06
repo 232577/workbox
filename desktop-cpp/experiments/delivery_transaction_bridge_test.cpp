@@ -291,7 +291,7 @@ int exerciseSupplemental(const QStringList& args, int port, qlonglong zip, qlong
 }
 
 int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
-                        int fixturePort = 0)
+                        int fixturePort = 0, bool office = false)
 {
     using namespace workbox::prototype;
     const auto source = fixturePath(args);
@@ -305,11 +305,18 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
             dispatches.push_back(proof);
             if (dispatches.size()!=1 || proof.zip<=0 || proof.event<=0) return;
             if (!activeWindow || !setDeliveryTrialSiteState(*activeWindow,proof,TrialSiteState::pending)) return;
-            browser.setProgram(QCoreApplication::applicationDirPath()+"/native_webengine_status_trial.exe");
+            browser.setProgram(QCoreApplication::applicationDirPath()+(office ?
+                "/office_material_readback_trial.exe" : "/native_webengine_status_trial.exe"));
             // Chromium's short-lived helpers must not keep the disposable data directory as their CWD.
             browser.setWorkingDirectory(QCoreApplication::applicationDirPath());
-            browser.setArguments({args[3],QString::number(fixturePort),QStringLiteral("--actual-zip"),
-                                  QString::number(proof.zip),QString::number(proof.event)});
+            if (office) {
+                if(proof.event != 2) return; // Exact anonymous board fixture round, not a production binding.
+                browser.setArguments({QStringLiteral("http://127.0.0.1:%1").arg(fixturePort),
+                                      args[7],args[8],QStringLiteral("--fixture-handoff")});
+            } else {
+                browser.setArguments({args[3],QString::number(fixturePort),QStringLiteral("--actual-zip"),
+                                      QString::number(proof.zip),QString::number(proof.event)});
+            }
             browser.start();
         };
     }
@@ -386,8 +393,9 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
         pulse.start();
         if (!until([&]{return dispatches.size()==1 && browser.state()==QProcess::NotRunning &&
                            browser.bytesAvailable()>0;},10s)) return 73;
+        const auto outcome=browser.readAllStandardOutput().trimmed();
         if (browser.exitStatus()!=QProcess::NormalExit || browser.exitCode()!=0 ||
-            browser.readAllStandardOutput().trimmed()!="verified" || dispatches.size()!=1 ||
+            (!office && outcome!="verified") || dispatches.size()!=1 ||
             !selectedA() || pulses<2) return 74;
         const auto receipt=dispatches.front();
         const auto path=args[3]+"/archive-status-result.json";
@@ -414,6 +422,24 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
         };
         const auto own=card(done,3);
         QTest::mouseClick(done->viewport(),Qt::LeftButton,Qt::NoModifier,done->visualRect(own).center());
+        if(office) {
+            if(!contains(QStringLiteral("本机已交付，原站待确认")))return 81;
+            const auto wanted=args[9].toLatin1();
+            if(outcome!=wanted || (wanted!="confirmed" && wanted!="review"))return 82;
+            const ProjectStore fresh(source);
+            if(!fresh.verifyPendingZipSiteDelivery(receipt.project,receipt.zip,receipt.event,source.parent_path()))return 83;
+            auto stale=receipt;
+            ++stale.event;
+            const auto state=outcome=="confirmed" ? TrialSiteState::verified : TrialSiteState::review;
+            if(setDeliveryTrialSiteState(*window,stale,state) ||
+               !setDeliveryTrialSiteState(*window,receipt,state))return 84;
+            const auto label=outcome=="confirmed" ? QStringLiteral("原站已读回确认") : QStringLiteral("原站结果待核对");
+            if(!contains(label))return 85;
+            QTest::mouseClick(waiting->viewport(),Qt::LeftButton,Qt::NoModifier,waiting->visualRect(card(waiting,2)).center());
+            if(!selectedA()||contains(label))return 86;
+            std::cout<<"proof=office-ui outcome="<<outcome.constData()<<" platform="<<QGuiApplication::platformName().toStdString()<<'\n';
+            return 0;
+        }
         if (!contains(QStringLiteral("本机已交付，原站待确认")) || !loadReceipt()) return 75;
         auto stale=receipt;
         ++stale.event;
@@ -590,8 +616,9 @@ int main(int argc, char** argv)
     const auto values = app.arguments();
     const bool logged = values.size() == 6 && values[5] == "--ui-logged";
     const bool site = values.size() == 7 && values[5] == "--ui-site";
+    const bool office = values.size() == 10 && values[5] == "--ui-office";
     const bool supplement = values.size() == 9 && values[5] == "--ui-supplement";
-    const bool ui = (values.size() == 6 && values[5] == "--ui") || logged || site || supplement;
+    const bool ui = (values.size() == 6 && values[5] == "--ui") || logged || site || supplement || office;
     if (values.size() != 5 && !ui) return 2;
     const QTemporaryDir preferences;
     if (!preferences.isValid()) return 25;
@@ -644,11 +671,11 @@ int main(int argc, char** argv)
         return 2;
 #endif
     }
-    if (site) {
+    if (site || office) {
         bool valid=false;
         const auto port=values[6].toInt(&valid);
         if (!valid || port<1024 || port>65535) return 2;
-        return exerciseInlineBoard(values,start,archive,port);
+        return exerciseInlineBoard(values,start,archive,port,office);
     }
     const auto exitTrial = qgetenv("WORKBOX_CPP_DELIVERY_EXIT_TRIAL");
     if (ui && (exitTrial == "before" || exitTrial == "after"))
