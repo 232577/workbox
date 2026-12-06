@@ -20,6 +20,8 @@ MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 CASES = ("same", "wrong-event", "wrong-reader", "absent", "same-size-change", "truncated",
          "extra", "redirect", "wrong-type", "local-change", "revoked-after-download",
          "changed-event-after-download", "local-change-on-final-receipt")
+HANDOFF_CASES = ("confirmed", "lost-ack", "unknown-not-applied", "site-mismatch", "office-revoked",
+                 "invalid-prior-marker", "wrong-completion-readback")
 
 
 def case(tool, name):
@@ -109,8 +111,112 @@ def case(tool, name):
         assert archive.read_bytes() == (changed if local_changed else contents)
 
 
+def handoff_case(tool, name):
+    with TemporaryDirectory(prefix="wb-office-proof-") as folder:
+        root = Path(folder).resolve(strict=True)
+        archive, marker = root / "archived-27.docx", root / "attempt-27.json"
+        make_document(archive)
+        contents = archive.read_bytes()
+        digest = sha256(contents).hexdigest()
+        office_path = "/fixture/code-receipt/" + BUSINESS
+        copy_path = "/fixture/manual-copy/" + BUSINESS + "/" + MATERIAL
+        state_path = "/fixture/origin/task/301"
+        update_path = state_path + "/complete"
+        binding = dict(task=301, account="anonymous-site-worker", revision="fixture-round-1",
+                       business=BUSINESS, event=27, material=MATERIAL, digest=digest)
+        calls = []
+        post_proofs = []
+        site_state = "working"
+        if name == "invalid-prior-marker":
+            marker.write_text("{}", encoding="utf-8")
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def respond(self, code, payload, mime="application/json"):
+                body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                calls.append(("GET", self.path))
+                auth = self.headers.get("Authorization")
+                if self.path in (office_path, copy_path):
+                    assert auth == "Bearer anonymous-office-reader-2026"
+                else:
+                    assert auth == "Bearer anonymous-origin-fixture-2026"
+                if self.path == office_path:
+                    revoked = name == "office-revoked" and ("GET", state_path) in calls
+                    self.respond(200, dict(viewer="anonymous-code-reader", business=BUSINESS, event=27,
+                                           title="Anonymous manual 27", material=MATERIAL, ready=not revoked))
+                elif self.path == copy_path:
+                    self.respond(200, contents, MIME)
+                elif self.path == state_path:
+                    row = dict(binding, state=site_state)
+                    if name == "site-mismatch" or (name == "wrong-completion-readback" and site_state == "done"):
+                        row["revision"] = "fixture-other-round"
+                    self.respond(200, row)
+                else:
+                    self.respond(404, {})
+
+            def do_POST(self):
+                nonlocal site_state
+                calls.append(("POST", self.path))
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                valid = (self.path == update_path and
+                         self.headers.get("Authorization") == "Bearer anonymous-origin-fixture-2026" and
+                         json.loads(body) == binding and marker.read_bytes() == body and
+                         archive.read_bytes() == contents)
+                post_proofs.append(valid)
+                if not valid:
+                    self.respond(400, {})
+                    return
+                if name != "unknown-not-applied":
+                    site_state = "done"
+                self.respond(503 if name in ("lost-ack", "unknown-not-applied") else 200, {})
+
+        env = {**os.environ, **dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(root.parent))}
+        with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def run():
+                    return subprocess.run(
+                        [str(tool), f"http://127.0.0.1:{server.server_port}", str(root), digest, "--fixture-handoff"],
+                        cwd=tool.parent, env=env, capture_output=True, text=True, check=True, timeout=17
+                    ).stdout.strip()
+                expectation = "confirmed" if name in ("confirmed", "lost-ack") else "review"
+                assert run() == expectation, (name, "first", calls)
+                first = list(calls)
+                marker_before = marker.read_bytes() if marker.exists() else None
+                assert run() == expectation, (name, "restart", calls)
+            finally:
+                server.shutdown()
+                thread.join(3)
+        submitted = name in ("confirmed", "lost-ack", "unknown-not-applied", "wrong-completion-readback")
+        verify_copy = [("GET", office_path), ("GET", copy_path), ("GET", office_path)]
+        first_expected = verify_copy if name == "invalid-prior-marker" else verify_copy+[("GET", state_path)]
+        if submitted or name == "office-revoked":
+            first_expected += [("GET", office_path)]
+        if submitted:
+            first_expected += [("POST", update_path), ("GET", state_path)]
+        second_expected = verify_copy+[("GET", state_path)] if submitted else (
+            [("GET", office_path)] if name == "office-revoked" else first_expected)
+        assert first == first_expected and calls[len(first):] == second_expected, (name, calls)
+        assert post_proofs == ([True] if submitted else []), (name, post_proofs)
+        assert (marker.read_bytes() if marker.exists() else None) == marker_before
+        assert archive.read_bytes() == contents
+
+
 if __name__ == "__main__":
     executable=Path(sys.argv[1]).resolve(strict=True)
     for name in CASES:
         case(executable,name)
     print("One exact DOCX and fresh receipt verified; twelve mismatches blocked without any submission.")
+    for name in HANDOFF_CASES:
+        handoff_case(executable,name)
+    print("Seven isolated status handoff scenarios verified with restart and no duplicate submit.")
