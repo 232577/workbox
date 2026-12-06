@@ -84,9 +84,14 @@ QJsonObject verifiedReply(const QString& payload) {
     }
     const auto snapshot = decodeSnapshot({{"account", first}, {"rows", inputs}});
     QJsonArray ids;
-    for (const auto& task : activeTasks(snapshot))
+    QJsonArray active;
+    for (const auto& task : activeTasks(snapshot)) {
         ids.append(task.id);
-    return {{"account", username}, {"tasks", ids}, {"listed", packet.value("listed")}};
+        active.append(QJsonObject{{"id", task.id}, {"title", task.title}, {"owner", task.owner},
+                                 {"updated", task.updated}, {"status", task.rawStatus}});
+    }
+    return {{"account", username}, {"tasks", ids}, {"listed", packet.value("listed")},
+            {"snapshot", QJsonObject{{"account", first}, {"rows", active}}}};
 }
 } // namespace
 

@@ -1,4 +1,5 @@
 #include "prototype_window.hpp"
+#include "original_site_snapshot.hpp"
 
 #include <QApplication>
 #include <QComboBox>
@@ -13,6 +14,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QTableView>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -20,6 +22,7 @@
 
 #include <filesystem>
 #include <iostream>
+#include <stdexcept>
 
 int main(int argc, char** argv)
 {
@@ -48,24 +51,30 @@ int main(int argc, char** argv)
     auto* panel = new QHBoxLayout;
     auto* status = new QLabel;
     auto* retry = new QPushButton(QStringLiteral("重新同步测试站"));
-    auto* result = new QLabel;
-    result->setTextFormat(Qt::PlainText);
+    auto* online = new QTableWidget(0, 3);
+    online->setAccessibleName(QStringLiteral("测试站待办（只读）"));
+    online->setHorizontalHeaderLabels({QStringLiteral("测试站编号"), QStringLiteral("项目名称"),
+                                       QStringLiteral("状态")});
+    online->setMinimumHeight(100);
+    online->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    online->setSelectionBehavior(QAbstractItemView::SelectRows);
     panel->addWidget(status);
     panel->addWidget(retry);
-    panel->addWidget(result, 1);
+    panel->addStretch();
     layout->insertLayout(0, panel);
+    layout->insertWidget(1, online);
     QProcess browser;
     browser.setProgram(QDir(QCoreApplication::applicationDirPath()).filePath(program));
     browser.setArguments({args[2], QString::number(port)});
     const auto failed = [&] {
         status->setText(QStringLiteral("测试站不可用"));
-        result->clear();
+        online->setRowCount(0);
         retry->setEnabled(true);
     };
     const auto start = [&] {
         if (browser.state() != QProcess::NotRunning)
             return;
-        result->clear();
+        online->setRowCount(0);
         status->setText(QStringLiteral("正在同步测试站"));
         retry->setEnabled(false);
         browser.start();
@@ -78,15 +87,37 @@ int main(int argc, char** argv)
     QObject::connect(&browser, &QProcess::finished, window.get(), [&](int code, QProcess::ExitStatus exit) {
         const auto packet = QJsonDocument::fromJson(browser.readAllStandardOutput()).object();
         browser.readAllStandardError();
-        if (exit != QProcess::NormalExit || code != 0 ||
-            packet.value("account") != QJsonValue(QStringLiteral("fixture-a")) ||
-            packet.value("listed") != QJsonValue(true) ||
-            packet.value("tasks").toArray() != QJsonArray{QStringLiteral("201")}) {
+        if (exit != QProcess::NormalExit || code != 0 || packet.value("listed") != QJsonValue(true)) {
+            failed();
+            return;
+        }
+        try {
+            using namespace workbox::original_site;
+            const auto snapshot = decodeSnapshot(packet.value("snapshot").toObject());
+            if (!snapshot.account || snapshot.account->role != Role::material ||
+                canonicalUsername(snapshot.account->username) != QStringLiteral("fixture-a") ||
+                packet.value("account") != QJsonValue(QStringLiteral("fixture-a")))
+                throw std::invalid_argument("unexpected fixture account");
+            const auto verified = activeTasks(snapshot);
+            QJsonArray ids;
+            for (const auto& task : verified)
+                ids.append(task.id);
+            if (QJsonValue(ids) != packet.value("tasks") || verified.size() != snapshot.tasks.size() ||
+                verified.size() > 200)
+                throw std::invalid_argument("unexpected fixture rows");
+            online->setRowCount(static_cast<int>(verified.size()));
+            int row = 0;
+            for (const auto& task : verified) {
+                online->setItem(row, 0, new QTableWidgetItem(task.id));
+                online->setItem(row, 1, new QTableWidgetItem(task.title));
+                online->setItem(row, 2, new QTableWidgetItem(task.rawStatus));
+                ++row;
+            }
+        } catch (const std::invalid_argument&) {
             failed();
             return;
         }
         status->setText(QStringLiteral("测试站已同步"));
-        result->setText(QStringLiteral("测试站任务 · 201"));
         retry->setEnabled(true);
     });
     QTableView* table = nullptr;
@@ -99,31 +130,50 @@ int main(int argc, char** argv)
     const auto rowCount = table->model()->rowCount();
     const auto first = table->model()->index(0, 0);
     const auto firstTitle = first.data();
+    if (firstTitle != QStringLiteral("Shared title"))
+        return 8;
     table->setCurrentIndex(first);
     const auto matchesLocalSelection = [&] {
         return table->model()->rowCount() == rowCount && table->currentIndex() == first &&
                table->currentIndex().data() == firstTitle;
     };
+    const auto expectedOnline = [&] {
+        if (online->rowCount() != 2)
+            return false;
+        for (int row = 0; row < 2; ++row) {
+            const auto* id = online->item(row, 0);
+            const auto* title = online->item(row, 1);
+            if (!id || !title || id->text() != QString::number(row == 0 ? 201 : 204) ||
+                title->text() != firstTitle.toString())
+                return false;
+        }
+        return true;
+    };
     bool heartbeat = false;
     start();
     QTimer::singleShot(0, &app, [&] { heartbeat = !retry->isEnabled() && browser.state() != QProcess::NotRunning; });
     if (!QTest::qWaitFor([&] { return retry->isEnabled(); }, 15000) || !heartbeat ||
-        status->text() != QStringLiteral("测试站不可用") || !result->text().isEmpty() || !matchesLocalSelection())
+        status->text() != QStringLiteral("测试站不可用") || online->rowCount() != 0 || !matchesLocalSelection())
         return 4;
     QTest::mouseClick(retry, Qt::LeftButton);
     if (retry->isEnabled() || !QTest::qWaitFor([&] { return retry->isEnabled(); }, 15000) ||
         status->text() != QStringLiteral("测试站已同步") ||
-        result->text() != QStringLiteral("测试站任务 · 201") || !matchesLocalSelection())
+        !expectedOnline() || !matchesLocalSelection())
         return 5;
     QTest::mouseClick(retry, Qt::LeftButton);
     if (!QTest::qWaitFor([&] { return retry->isEnabled(); }, 15000) ||
-        result->text() != QStringLiteral("测试站任务 · 201") || !matchesLocalSelection())
+        !expectedOnline() || !matchesLocalSelection())
         return 6;
     QTest::mouseClick(retry, Qt::LeftButton);
     if (!QTest::qWaitFor([&] { return retry->isEnabled(); }, 15000) ||
-        status->text() != QStringLiteral("测试站不可用") || !result->text().isEmpty() ||
+        status->text() != QStringLiteral("测试站不可用") || online->rowCount() != 0 ||
         !matchesLocalSelection())
         return 7;
-    std::cout << "unavailable, same-window retry, repeated snapshot, account switched, local selection unchanged\n";
+    QTest::mouseClick(retry, Qt::LeftButton);
+    if (!QTest::qWaitFor([&] { return retry->isEnabled(); }, 15000) ||
+        status->text() != QStringLiteral("测试站已同步") || online->rowCount() != 0 ||
+        !matchesLocalSelection())
+        return 9;
+    std::cout << "unavailable, same-window retry, same titles distinct, repeated snapshot, account switched, verified empty, local selection unchanged\n";
     return 0;
 }

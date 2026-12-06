@@ -98,8 +98,12 @@ def scenario(probe, config, mode, alternate_port):
     if mode in {"matching", "default", "ambiguous"}:
         assert result.returncode == 0, (mode, result, history)
         assert result.stdout.startswith(b"{"), (mode, result, history)
-        assert json.loads(result.stdout) == {"account": "fixture-a", "tasks": ["201"],
-                                             "listed": mode == "matching"}, (mode, result)
+        expected = {"account": "fixture-a", "tasks": ["201"], "listed": mode == "matching",
+                    "snapshot": {"account": {"username": "fixture-a", "name": "Alias",
+                                             "role": MATERIAL, "version": 1},
+                                 "rows": [{"id": "201", "title": "Shared title", "owner": "Alias",
+                                           "updated": "2026-12-01", "status": TASKS[0]["matStatus"]}]}}
+        assert json.loads(result.stdout) == expected, (mode, result)
     else:
         assert result.returncode == (4 if mode == "redirect" else 5) and not result.stdout, (
             mode, result, history)

@@ -82,7 +82,7 @@ if(WORKBOX_CPP_BUILD_GUI)
     if(WORKBOX_CPP_WEBENGINE_PROBE)
         find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Test)
         add_executable(native_webengine_board_trial experiments/native_webengine_board_trial.cpp)
-        target_link_libraries(native_webengine_board_trial PRIVATE workbox_prototype_window Qt6::Test)
+        target_link_libraries(native_webengine_board_trial PRIVATE workbox_prototype_window workbox_original_site_snapshot Qt6::Test)
         add_dependencies(native_webengine_board_trial native_webengine_loopback)
         if(MSVC)
             target_compile_options(native_webengine_board_trial PRIVATE /utf-8 /W4 /WX)
@@ -96,7 +96,7 @@ if(BUILD_TESTING)
         add_test(NAME cpp_optional_native_webengine_board_recovery
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_board_trial.py"
                     "$<TARGET_FILE:native_webengine_board_trial>")
-        set_tests_properties(cpp_optional_native_webengine_board_recovery PROPERTIES TIMEOUT 60
+        set_tests_properties(cpp_optional_native_webengine_board_recovery PROPERTIES TIMEOUT 90
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
     endif()
     if(WORKBOX_CPP_LIBARCHIVE_PROBE)
