@@ -100,20 +100,31 @@ int main(int argc,char** argv)
     QNetworkAccessManager manager;
     manager.setProxy(QNetworkProxy::NoProxy);
     const auto statusPath=QStringLiteral("/fixture/code-receipt/")+QLatin1StringView(business);
+    const QJsonObject exact{{"viewer",viewer},{"business",business},{"title",title},{"material",material},
+        {"event",27},{"ready",true}};
+    const auto matchesReceipt=[&exact](const QByteArray& bytes) {
+        return QJsonDocument::fromJson(bytes).object()==exact;
+    };
     getBytes(manager.get(request(origin,statusPath,"application/json")),4096,"application/json",
         [&](QByteArray bytes) {
-            const QJsonObject exact{{"viewer",viewer},{"business",business},{"title",title},{"material",material},
-                {"event",27},{"ready",true}};
-            if (QJsonDocument::fromJson(bytes).object()!=exact || loadFixture(archive)!=source) {
+            if (!matchesReceipt(bytes) || loadFixture(archive)!=source) {
                 finish(false);return;
             }
             const auto filePath=QStringLiteral("/fixture/manual-copy/")+QLatin1StringView(business)+
                 '/'+QLatin1StringView(material);
             getBytes(manager.get(request(origin,filePath,documentMime)),source.size(),documentMime,
                 [&](QByteArray downloaded) {
-                    finish(downloaded==source && source==loadFixture(archive));
+                    if (downloaded!=source || source!=loadFixture(archive)) {
+                        finish(false);return;
+                    }
+                    // A correct copy does not prove the recipient is still authorized.
+                    // Fetch the exact receipt again before considering it usable.
+                    getBytes(manager.get(request(origin,statusPath,"application/json")),4096,"application/json",
+                        [&](QByteArray fresh) {
+                            finish(matchesReceipt(fresh) && source==loadFixture(archive));
+                        });
                 });
         });
-    QTimer::singleShot(6100,&app,[&app]{app.exit(3);});
+    QTimer::singleShot(8100,&app,[&app]{app.exit(3);});
     return app.exec();
 }
