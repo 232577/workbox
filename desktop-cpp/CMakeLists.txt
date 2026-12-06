@@ -34,9 +34,13 @@ if(WORKBOX_CPP_WEBENGINE_PROBE)
     add_executable(native_webengine_loopback experiments/native_webengine_loopback.cpp src/original_site_snapshot.cpp)
     target_include_directories(native_webengine_loopback PRIVATE src)
     target_link_libraries(native_webengine_loopback PRIVATE workbox_original_site_profile Qt6::Widgets Qt6::WebEngineCore)
+    add_executable(native_webengine_login_trial experiments/native_webengine_login_trial.cpp)
+    target_compile_features(native_webengine_login_trial PRIVATE cxx_std_20)
+    target_link_libraries(native_webengine_login_trial PRIVATE Qt6::Widgets Qt6::WebEngineCore)
     if(MSVC)
         target_compile_options(native_webengine_probe PRIVATE /utf-8 /W4 /WX)
         target_compile_options(native_webengine_loopback PRIVATE /utf-8 /W4 /WX)
+        target_compile_options(native_webengine_login_trial PRIVATE /utf-8 /W4 /WX)
     endif()
 endif()
 
@@ -92,6 +96,13 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    if(TARGET native_webengine_login_trial)
+        add_test(NAME cpp_optional_native_login_form
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_login_trial.py"
+                    "$<TARGET_FILE:native_webengine_login_trial>")
+        set_tests_properties(cpp_optional_native_login_form PROPERTIES TIMEOUT 135
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
+    endif()
     add_executable(saved_login_trial_test experiments/saved_login_trial_test.cpp)
     target_compile_features(saved_login_trial_test PRIVATE cxx_std_20)
     if(MSVC)
