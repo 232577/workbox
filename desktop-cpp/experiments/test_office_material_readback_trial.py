@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "team_delivery"))
 from anonymous_document import make_document
@@ -21,7 +21,7 @@ CASES = ("same", "wrong-event", "wrong-reader", "absent", "same-size-change", "t
          "extra", "redirect", "wrong-type", "local-change", "revoked-after-download",
          "changed-event-after-download", "local-change-on-final-receipt")
 HANDOFF_CASES = ("confirmed", "lost-ack", "unknown-not-applied", "site-mismatch", "office-revoked",
-                 "invalid-prior-marker", "wrong-completion-readback")
+                 "invalid-prior-marker", "wrong-completion-readback", "contended")
 
 
 def case(tool, name):
@@ -127,6 +127,7 @@ def handoff_case(tool, name):
         calls = []
         post_proofs = []
         site_state = "working"
+        post_entered, post_release = Event(), Event()
         if name == "invalid-prior-marker":
             marker.write_text("{}", encoding="utf-8")
 
@@ -177,6 +178,9 @@ def handoff_case(tool, name):
                     return
                 if name != "unknown-not-applied":
                     site_state = "done"
+                if name == "contended":
+                    post_entered.set()
+                    assert post_release.wait(3), "concurrent local process did not finish"
                 self.respond(503 if name in ("lost-ack", "unknown-not-applied") else 200, {})
 
         env = {**os.environ, **dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(root.parent))}
@@ -184,20 +188,39 @@ def handoff_case(tool, name):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                def run():
-                    return subprocess.run(
-                        [str(tool), f"http://127.0.0.1:{server.server_port}", str(root), digest, "--fixture-handoff"],
-                        cwd=tool.parent, env=env, capture_output=True, text=True, check=True, timeout=17
-                    ).stdout.strip()
-                expectation = "confirmed" if name in ("confirmed", "lost-ack") else "review"
-                assert run() == expectation, (name, "first", calls)
+                args = [str(tool), f"http://127.0.0.1:{server.server_port}", str(root), digest, "--fixture-handoff"]
+                def run(timeout=17):
+                    return subprocess.run(args, cwd=tool.parent, env=env, capture_output=True,
+                                          text=True, check=True, timeout=timeout).stdout.strip()
+                expectation = "confirmed" if name in ("confirmed", "lost-ack", "contended") else "review"
+                if name == "contended":
+                    with subprocess.Popen(args, cwd=tool.parent, env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) as writer:
+                        try:
+                            assert post_entered.wait(5), "writer did not reach the fixture POST"
+                            held_calls = list(calls)
+                            assert held_calls[-1] == ("POST", update_path)
+                            assert json.loads(marker.read_text(encoding="utf-8")) == binding
+                            assert run(timeout=2) == "busy"
+                            assert calls == held_calls, "contender made a request while writer was active"
+                        finally:
+                            post_release.set()
+                            try:
+                                stdout, stderr = writer.communicate(timeout=6)
+                            except subprocess.TimeoutExpired:
+                                writer.kill()
+                                writer.communicate()
+                                raise
+                        assert writer.returncode == 0 and stdout.strip() == expectation, (stdout, stderr, calls)
+                else:
+                    assert run() == expectation, (name, "first", calls)
                 first = list(calls)
                 marker_before = marker.read_bytes() if marker.exists() else None
                 assert run() == expectation, (name, "restart", calls)
             finally:
                 server.shutdown()
                 thread.join(3)
-        submitted = name in ("confirmed", "lost-ack", "unknown-not-applied", "wrong-completion-readback")
+        submitted = name in ("confirmed", "lost-ack", "unknown-not-applied", "wrong-completion-readback", "contended")
         verify_copy = [("GET", office_path), ("GET", copy_path), ("GET", office_path)]
         first_expected = verify_copy if name == "invalid-prior-marker" else verify_copy+[("GET", state_path)]
         if submitted or name == "office-revoked":
@@ -219,4 +242,4 @@ if __name__ == "__main__":
     print("One exact DOCX and fresh receipt verified; twelve mismatches blocked without any submission.")
     for name in HANDOFF_CASES:
         handoff_case(executable,name)
-    print("Seven isolated status handoff scenarios verified with restart and no duplicate submit.")
+    print("Eight isolated status handoff scenarios verified with restart and no duplicate submit, including concurrent writers.")

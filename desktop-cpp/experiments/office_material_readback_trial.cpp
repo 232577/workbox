@@ -120,7 +120,11 @@ int main(int argc,char** argv)
     const auto marker=QDir(root.absoluteFilePath()).filePath(QStringLiteral("attempt-27.json"));
     const auto attemptBytes=QJsonDocument(binding).toJson(QJsonDocument::Compact);
     QLockFile lock(marker+QStringLiteral(".lock"));
-    if(handoff && !lock.tryLock(0))return 2;  // One local fixture writer at a time.
+    if(handoff && !lock.tryLock(0)) {
+        if(lock.error()!=QLockFile::LockFailedError)return 2;
+        std::cout<<"busy"<<'\n';  // Contention is not a failed delivery or an unknown egress.
+        return 0;
+    }
     const auto siteRequest=[&origin](const QString& path) {
         auto req=request(origin,path,"application/json");
         req.setRawHeader("Authorization","Bearer anonymous-origin-fixture-2026");
