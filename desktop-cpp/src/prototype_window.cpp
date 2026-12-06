@@ -760,8 +760,13 @@ public:
         side->setMinimumWidth(224);
         auto* sideLayout = new QVBoxLayout(side);
         selected_ = new QLabel;
-        sideLayout->addWidget(selected_);
+        if (!boardFirst_) sideLayout->addWidget(selected_);
         if (boardFirst_) {
+            auto* header = new QHBoxLayout;
+            auto* title = new QLabel(QStringLiteral("项目详情"), side);
+            auto headingFont = title->font();
+            headingFont.setWeight(QFont::DemiBold);
+            title->setFont(headingFont);
             auto* closeDetails = new QToolButton(side);
             closeDetails->setText(QStringLiteral("收起详情"));
             closeDetails->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -770,7 +775,11 @@ public:
                 detailOpen_ = false;
                 updateDetailsPaneVisibility();
             });
-            sideLayout->addWidget(closeDetails, 0, Qt::AlignLeft);
+            header->addWidget(title);
+            header->addStretch();
+            header->addWidget(selected_);
+            header->addWidget(closeDetails);
+            sideLayout->addLayout(header);
         }
         details_ = new QLabel;
         details_->setWordWrap(true);
@@ -787,6 +796,7 @@ public:
         materialFiles_->setHeaderLabels({QStringLiteral("文件名"), QStringLiteral("类别"), QStringLiteral("大小")});
         materialFiles_->setRootIsDecorated(false);
         materialFiles_->setUniformRowHeights(true);
+        materialFiles_->setAlternatingRowColors(true);
         materialFiles_->setEditTriggers(QAbstractItemView::NoEditTriggers);
         materialFiles_->setMinimumHeight(74);
         materialFiles_->hide();
@@ -805,10 +815,17 @@ public:
         sideLayout->addWidget(targetLabel);
         sideLayout->addWidget(target_);
         apply_ = new QPushButton(QStringLiteral("更新所选项目"));
-        sideLayout->addWidget(apply_);
         archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
         archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
-        sideLayout->addWidget(archiveAction_);
+        if (boardFirst_) {
+            auto* statusActions = new QHBoxLayout;
+            statusActions->addWidget(apply_, 1);
+            statusActions->addWidget(archiveAction_, 1);
+            sideLayout->addLayout(statusActions);
+        } else {
+            sideLayout->addWidget(apply_);
+            sideLayout->addWidget(archiveAction_);
+        }
         if (trial && store_.canEdit()) {
             DeliveryQueue::ResultReady resultReady;
             if (wake == DeliveryTrialWake::queued) {
@@ -1240,9 +1257,10 @@ private:
             docs.files.empty() ? QStringLiteral("暂无已登记材料") : QStringLiteral("已登记材料"));
         for (const auto& doc : docs.files) {
             const auto name = decode(doc.filename);
-            new QTreeWidgetItem(materialFiles_, {name,
+            auto* item = new QTreeWidgetItem(materialFiles_, {name,
                 doc.zipArchive ? QStringLiteral("ZIP归档") : QStringLiteral("工作文件"),
                 locale().formattedDataSize(doc.bytes, 1)});
+            item->setToolTip(0, QStringLiteral("<qt>%1</qt>").arg(name.toHtmlEscaped()));
         }
         materialFiles_->setVisible(!docs.files.empty());
     }

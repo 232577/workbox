@@ -241,6 +241,20 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_original_site_status_trial.py"
                     "$<TARGET_FILE:original_site_status_trial>")
         set_tests_properties(cpp_original_site_status_trial PROPERTIES TIMEOUT 60)
+        if(WORKBOX_CPP_WEBENGINE_PROBE)
+            find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS WebEngineWidgets)
+            add_executable(native_webengine_status_trial
+                experiments/native_webengine_status_trial.cpp experiments/original_site_status_trial.cpp)
+            target_compile_definitions(native_webengine_status_trial PRIVATE WORKBOX_STATUS_FIXTURE_LIBRARY)
+            target_link_libraries(native_webengine_status_trial PRIVATE Qt6::WebEngineWidgets Qt6::Network)
+            if(MSVC)
+                target_compile_options(native_webengine_status_trial PRIVATE /utf-8 /W4 /WX)
+            endif()
+            add_test(NAME cpp_optional_native_browser_status_trial
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_original_site_status_trial.py"
+                        "$<TARGET_FILE:native_webengine_status_trial>" "--browser")
+            set_tests_properties(cpp_optional_native_browser_status_trial PROPERTIES TIMEOUT 65)
+        endif()
         add_executable(original_site_identity_trial experiments/original_site_identity_trial.cpp)
         target_link_libraries(original_site_identity_trial PRIVATE workbox_original_site_snapshot)
         if(WIN32)

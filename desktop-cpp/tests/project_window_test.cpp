@@ -204,9 +204,13 @@ void testRegisteredMaterials(const std::filesystem::path& source)
             documents->topLevelItem(1)->text(1) == QStringLiteral("ZIP归档"),
             "Expected only the selected project's ordinary and ZIP material.");
         const auto proof = qEnvironmentVariable("WORKBOX_CPP_MATERIAL_SCREENSHOT_PREFIX");
-        if (!proof.isEmpty())
+        if (!proof.isEmpty()) {
+            QTest::qWait(180);
+            check(documents->isVisible() && documents->geometry().width() > 160,
+                  "The materials pane must be laid out before capturing it.");
             check(window->grab().save(proof + QStringLiteral("-%1.png").arg(width)),
                   "Could not capture the actual materials pane.");
+        }
         QTest::mouseClick(done.viewport(), Qt::LeftButton, Qt::NoModifier, done.visualRect(doneIndex).center());
         check(documents->topLevelItemCount() == 1 &&
               documents->topLevelItem(0)->text(0) == QStringLiteral("anonymous-other.docx"),

@@ -1,4 +1,5 @@
 // WS07: an anonymous loopback-only transport and protected read-back trial.
+#include "original_site_status_fixture.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -85,7 +86,9 @@ QString status(const std::optional<QJsonObject>& snapshot)
     return snapshot->value("stage").toString();
 }
 
-const char* execute(const QDir& root, int port)
+}
+
+const char* workboxStatusTrial(const QDir& root, int port, const std::function<void()>& browserSubmit)
 {
     if (!validArchive(root)) return "refused";
     QLockFile lock(root.filePath("status-trial.lock"));
@@ -103,11 +106,24 @@ const char* execute(const QDir& root, int port)
     QSaveFile marker(attempt.absoluteFilePath());
     const QByteArray record = R"json({"task":"201","event":73,"revision":"fixture-r7","state":"attempted"})json";
     if (!marker.open(QIODevice::WriteOnly) || marker.write(record) != record.size() || !marker.commit()) return "pending";
-    (void)fetch(manager, origin, true); // A response, including a timeout, never confirms the status.
+    if (browserSubmit) browserSubmit();
+    else (void)fetch(manager, origin, true);
+    // A response, including a timeout, never confirms the status.
     return status(fetch(manager, origin)) == "completed" ? "verified" : "pending";
 }
+
+std::optional<QDir> workboxStatusFixtureRoot(const QString& path)
+{
+    const QFileInfo directory(path);
+    if (!directory.isDir() || directory.isSymLink() || directory.isJunction() ||
+        directory.dir().canonicalPath() != QDir(QDir::tempPath()).canonicalPath()) return std::nullopt;
+    const QDir root(directory.canonicalFilePath());
+    if (!QRegularExpression(QStringLiteral("^wb-status-[a-z0-9_]{8}$")).match(root.dirName()).hasMatch())
+        return std::nullopt;
+    return root;
 }
 
+#ifndef WORKBOX_STATUS_FIXTURE_LIBRARY
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
@@ -115,10 +131,8 @@ int main(int argc, char** argv)
     bool validPort = false;
     const int port = args.size() == 3 ? args[2].toInt(&validPort) : 0;
     if (!validPort || port < 1024 || port > 65535) return 2;
-    const QFileInfo directory(args[1]);
-    const QDir root(directory.canonicalFilePath());
-    if (!directory.isDir() || directory.isSymLink() || directory.isJunction() ||
-        directory.dir().canonicalPath() != QDir(QDir::tempPath()).canonicalPath() ||
-        !QRegularExpression(QStringLiteral("^wb-status-[a-z0-9_]{8}$")).match(root.dirName()).hasMatch()) return 2;
-    std::cout << execute(root, port) << '\n';
+    const auto root = workboxStatusFixtureRoot(args[1]);
+    if (!root) return 2;
+    std::cout << workboxStatusTrial(*root, port) << '\n';
 }
+#endif
