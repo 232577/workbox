@@ -29,6 +29,7 @@ using DeliveryTrialObserver = std::function<void(DeliveryProbeSample)>;
 enum class DeliveryTrialWake { poll, queued, fallbackOnly };
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
                                                    DeliveryTrialObserver observer = {},
-                                                   DeliveryTrialWake wake = DeliveryTrialWake::poll);
+                                                   DeliveryTrialWake wake = DeliveryTrialWake::poll,
+                                                   PrototypeLayout layout = PrototypeLayout::projectList);
 
 }  // namespace workbox::prototype

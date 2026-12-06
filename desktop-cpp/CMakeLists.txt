@@ -225,7 +225,7 @@ if(BUILD_TESTING)
             set_tests_properties(cpp_delivery_board_quit_${exit_trial} PROPERTIES TIMEOUT 60
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WORKBOX_CPP_DELIVERY_EXIT_TRIAL=${exit_trial}")
         endforeach()
-        foreach(proof_trial IN ITEMS verified mismatch deferred)
+        foreach(proof_trial IN ITEMS verified mismatch deferred inline-id)
             add_test(NAME cpp_delivery_proof_${proof_trial}
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
                         --exercise-ui "$<TARGET_FILE:delivery_transaction_bridge_test>")

@@ -13,6 +13,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSettings>
+#include <QSlider>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QWidget>
@@ -218,6 +219,77 @@ int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const
                !notice->text().contains(QStringLiteral("已核对 2"))) return 48;
     std::cout << "proof=" << mode.constData()
               << " platform=" << QGuiApplication::platformName().toStdString() << '\n';
+    return 0;
+}
+
+int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive)
+{
+    using namespace workbox::prototype;
+    const auto source = fixturePath(args);
+    auto window = createDeliveryTrialWindow(source, archive, {}, DeliveryTrialWake::queued, PrototypeLayout::boardFirst);
+    window->resize(660, 480);
+    window->show();
+    if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 60;
+    QListView* waiting = nullptr;
+    QListView* done = nullptr;
+    for (auto* lane : window->findChildren<QListView*>()) {
+        if (lane->accessibleName() == QStringLiteral("待交付列")) waiting = lane;
+        if (lane->accessibleName() == QStringLiteral("已完成列")) done = lane;
+    }
+    const auto* notice = window->findChild<QLabel*>("trialDeliveryResult");
+    auto* details = window->findChild<QWidget*>("projectDetailsPane");
+    auto* scale = window->findChild<QSlider*>();
+    if (!waiting || !done || !notice || !notice->isVisible() || !details || !scale) return 61;
+    const auto card = [](QListView* lane, int id) {
+        const auto label = QStringLiteral("Anonymous reference ZIP %1").arg(id);
+        for (int row = 0; row < lane->model()->rowCount(); ++row) {
+            const auto index = lane->model()->index(row, 0);
+            if (index.data().toString().startsWith(label)) return index;
+        }
+        return QModelIndex{};
+    };
+    const auto button = [&](int id) -> QPushButton* {
+        for (auto* control : waiting->findChildren<QPushButton*>("cardDeliveryAction"))
+            if (control->isVisible() && control->property("projectId").toLongLong() == id) return control;
+        return nullptr;
+    };
+    const auto selectedA = [&] {
+        for (const auto* label : details->findChildren<QLabel*>())
+            if (label->text().startsWith(QStringLiteral("Anonymous reference ZIP 2\n"))) return true;
+        return false;
+    };
+    const auto until = [](auto ready, auto duration) {
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        while (!ready() && std::chrono::steady_clock::now() < deadline) QTest::qWait(20);
+        return ready();
+    };
+    if (!until([&] { return button(1) && button(3); }, 3s)) return 62;
+    const auto a = card(waiting, 2);
+    auto* b = button(1);
+    if (!a.isValid() || !b || !b->isEnabled()) return 63;
+    QTest::mouseDClick(waiting->viewport(), Qt::LeftButton, Qt::NoModifier, waiting->visualRect(a).center());
+    if (!details->isVisible() || !selectedA()) return 64;
+    scale->setValue(85);
+    QTest::qWait(130);
+    if (!b->isVisible() || !b->isEnabled() || b->focusPolicy() != Qt::StrongFocus) return 65;
+    QTest::mouseClick(b, Qt::LeftButton);
+    if (!until([&] { return button(1) && !button(1)->isEnabled(); }, 2s) || !selectedA()) return 66;
+    QTest::mouseClick(button(1), Qt::LeftButton);
+    if (!notice->text().contains(QStringLiteral("处理中 1"))) return 67;
+    start.store(true);
+    if (!until([&] { return card(done, 1).isValid() && !card(waiting, 1).isValid() &&
+                           notice->text().contains(QStringLiteral("处理中 0")); }, 15s) || !selectedA()) return 68;
+    scale->setValue(110);
+    QTest::qWait(130);
+    if (!until([&] { return button(3) && button(3)->isEnabled(); }, 2s) || !selectedA()) return 69;
+    auto* c = button(3);
+    c->setFocus(Qt::TabFocusReason);
+    if (!c->hasFocus()) return 70;
+    QTest::keyClick(c, Qt::Key_Space);
+    if (!until([&] { return card(done, 3).isValid() && !card(waiting, 3).isValid() &&
+                           notice->text().contains(QStringLiteral("处理中 0")); }, 15s)) return 71;
+    if (!card(waiting, 2).isValid() || card(done, 2).isValid() || !selectedA()) return 72;
+    std::cout << "proof=inline-id platform=" << QGuiApplication::platformName().toStdString() << '\n';
     return 0;
 }
 
@@ -427,6 +499,7 @@ int main(int argc, char** argv)
     if (ui && (exitTrial == "before" || exitTrial == "after"))
         return exerciseQuit(values, start, archive, exitTrial == "after");
     const auto proofTrial = qgetenv("WORKBOX_CPP_DELIVERY_PROOF_TRIAL");
+    if (ui && proofTrial == "inline-id") return exerciseInlineBoard(values, start, archive);
     if (ui && (proofTrial == "verified" || proofTrial == "mismatch" || proofTrial == "deferred"))
         return exercisePerItemProof(values, start, archive, proofTrial);
     if (ui)

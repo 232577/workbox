@@ -26,8 +26,10 @@
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPair>
+#include <QPaintEvent>
 #include <QPersistentModelIndex>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -364,9 +366,47 @@ private:
 class WorkspaceLaneView final : public QListView {
 public:
     using QListView::QListView;
+    struct InlineDelivery {
+        std::int64_t project;
+        QString title;
+        QString caption;
+        bool eligible;
+    };
     std::function<void(const QModelIndex&)> openProject;
+    std::function<std::optional<InlineDelivery>(const QModelIndex&)> deliveryState;
+    std::function<void(std::int64_t)> deliver;
+
+    int actionWidth() const
+    {
+        return std::max(54, QFontMetrics(font()).horizontalAdvance(QStringLiteral("交付中")) + 16);
+    }
+
+    void scheduleDeliveryControls()
+    {
+        if (!deliveryState || deliveryRefreshQueued_) return;
+        deliveryRefreshQueued_ = true;
+        QTimer::singleShot(0, this, [this] {
+            deliveryRefreshQueued_ = false;
+            refreshDeliveryControls();
+        });
+    }
 
 protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        QListView::paintEvent(event);
+        scheduleDeliveryControls();
+    }
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QListView::resizeEvent(event);
+        scheduleDeliveryControls();
+    }
+    void scrollContentsBy(int dx, int dy) override
+    {
+        QListView::scrollContentsBy(dx, dy);
+        scheduleDeliveryControls();
+    }
     void mouseDoubleClickEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier &&
@@ -387,17 +427,77 @@ protected:
         QListView::keyPressEvent(event);
     }
 private:
+    void refreshDeliveryControls()
+    {
+        if (!isVisible() || !model()) return;
+        std::unordered_set<std::int64_t> visible;
+        const auto viewportRect = viewport()->rect();
+        int y = 0;
+        while (y < viewportRect.height()) {
+            const auto index = indexAt(QPoint(4, y));
+            if (!index.isValid()) {
+                ++y;
+                continue;
+            }
+            const auto rect = visualRect(index);
+            y = std::max(y + 1, rect.bottom() + 1);
+            if (!viewportRect.contains(rect.topLeft()) || rect.bottom() >= viewportRect.height()) continue;
+            const auto state = deliveryState(index);
+            if (!state) continue;
+            visible.insert(state->project);
+            auto [it, added] = deliveryButtons_.try_emplace(state->project, nullptr);
+            if (added) {
+                auto* button = new QPushButton(viewport());
+                button->setObjectName(QStringLiteral("cardDeliveryAction"));
+                button->setProperty("projectId", static_cast<qlonglong>(state->project));
+                button->setFocusPolicy(Qt::StrongFocus);
+                // A button never changes its project identity as other rows move.
+                connect(button, &QPushButton::clicked, this, [this, project = state->project] {
+                    if (deliver) deliver(project);
+                });
+                it->second = button;
+            }
+            auto* button = it->second;
+            const auto width = actionWidth();
+            const QRect geometry(rect.right() - width - 1, rect.top() + 2, width, rect.height() - 4);
+            if (button->geometry() != geometry) button->setGeometry(geometry);
+            if (button->text() != state->caption) button->setText(state->caption);
+            const auto accessible = state->caption + QStringLiteral("：") + state->title;
+            if (button->accessibleName() != accessible) button->setAccessibleName(accessible);
+            if (button->isEnabled() != state->eligible) button->setEnabled(state->eligible);
+            if (!button->isVisible()) button->show();
+        }
+        for (auto it = deliveryButtons_.begin(); it != deliveryButtons_.end();) {
+            if (visible.contains(it->first)) { ++it; continue; }
+            auto* button = it->second;
+            if (button->hasFocus()) setFocus(Qt::OtherFocusReason);
+            button->hide();
+            button->setEnabled(false);
+            button->deleteLater();
+            it = deliveryButtons_.erase(it);
+        }
+    }
+
     bool openItem(const QModelIndex& index) const
     {
         if (!openProject || !index.isValid() || !(index.flags() & Qt::ItemIsSelectable)) return false;
         openProject(index);
         return true;
     }
+    bool deliveryRefreshQueued_ = false;
+    std::unordered_map<std::int64_t, QPushButton*> deliveryButtons_;
 };
 
 class WorkspaceLaneDelegate final : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
+    std::function<int(const QModelIndex&)> deliverySpace;
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        auto content = option;
+        if (deliverySpace) content.rect.setRight(content.rect.right() - deliverySpace(index));
+        QStyledItemDelegate::paint(painter, content, index);
+    }
 protected:
     void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
     {
@@ -655,7 +755,7 @@ public:
             deliveryNotice_->setObjectName(QStringLiteral("trialDeliveryResult"));
             deliveryNotice_->setTextFormat(Qt::PlainText);
             deliveryNotice_->setWordWrap(true);
-            sideLayout->addWidget(deliveryNotice_);
+            if (!boardFirst_) sideLayout->addWidget(deliveryNotice_);
             connect(deliveryAction_, &QPushButton::clicked, this, [this] { queueSelectedDelivery(); });
             connect(deliveryRecheck_, &QPushButton::clicked, this, [this] { recheckSelectedDelivery(); });
             recheckTimer_.setInterval(35);
@@ -668,6 +768,7 @@ public:
         splitter->setCollapsible(0, false);
         splitter->setCollapsible(1, false);
         layout->addWidget(splitter, 1);
+        if (boardFirst_ && deliveryNotice_) layout->addWidget(deliveryNotice_);
 
         message_ = new QLabel(store_.canEdit()
             ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
@@ -759,11 +860,16 @@ private:
     const Project* selectedDeliveryProject() const
     {
         const auto rows = table_->selectionModel()->selectedRows();
-        if (rows.size() != 1 || archivedView() || searchTimer_.isActive()) return nullptr;
+        if (rows.size() != 1) return nullptr;
         const auto* project = model_->projectAt(rows.first().row());
-        return project && project->status == Status::ready && !project->blocked &&
-            !pendingDelivery_.contains(project->id) && !unverifiedDelivery_.contains(project->id)
-            ? project : nullptr;
+        return project && canQueueDelivery(*project) ? project : nullptr;
+    }
+
+    bool canQueueDelivery(const Project& project) const
+    {
+        return delivery_ && !archivedView() && !searchTimer_.isActive() &&
+            project.status == Status::ready && !project.blocked &&
+            !pendingDelivery_.contains(project.id) && !unverifiedDelivery_.contains(project.id);
     }
 
     using DeliveryClock = std::chrono::steady_clock;
@@ -797,10 +903,24 @@ private:
 
     void queueSelectedDelivery()
     {
-        const auto started = DeliveryClock::now();
         const auto* project = selectedDeliveryProject();
-        if (!delivery_ || !project) return;
-        const auto id = project->id;
+        if (project) queueDeliveryFor(project->id);
+    }
+
+    void queueDeliveryFor(std::int64_t id)
+    {
+        const auto started = DeliveryClock::now();
+        // A board card can move during a refresh and need not be selected.
+        // Programmatic and row actions share the same current eligibility gate.
+        const Project* liveProject = nullptr;
+        for (int row = 0; row < model_->rowCount(); ++row) {
+            const auto* candidate = model_->projectAt(row);
+            if (candidate && candidate->id == id) {
+                liveProject = candidate;
+                break;
+            }
+        }
+        if (!liveProject || !canQueueDelivery(*liveProject)) return;
         std::pair<std::int64_t, std::int64_t> proof;
         try {
             const auto candidate = store_.previewZipDelivery(id, source_.parent_path());
@@ -1048,7 +1168,8 @@ private:
             if (boardFirst_) {
                 lane->setFrameShape(QFrame::NoFrame);
                 lane->setSpacing(2);
-                lane->setItemDelegate(new WorkspaceLaneDelegate(lane));
+                auto* delegate = new WorkspaceLaneDelegate(lane);
+                lane->setItemDelegate(delegate);
                 pane->setStyleSheet(workspaceLaneStyle());
                 workspaceLane->openProject = [this, proxy](const QModelIndex& visible) {
                     const auto source = proxy->mapToSource(visible);
@@ -1058,6 +1179,23 @@ private:
                     detailOpen_ = true;
                     updateDetailsPaneVisibility();
                 };
+                if (keys[i] == Status::ready && delivery_) {
+                    workspaceLane->deliveryState = [this, proxy](const QModelIndex& index)
+                        -> std::optional<WorkspaceLaneView::InlineDelivery> {
+                        const auto source = proxy->mapToSource(index);
+                        const auto* project = source.isValid() ? model_->projectAt(source.row()) : nullptr;
+                        if (!project || archivedView()) return std::nullopt;
+                        const auto caption = pendingDelivery_.contains(project->id) ? QStringLiteral("交付中")
+                            : unverifiedDelivery_.contains(project->id) ? QStringLiteral("待核对")
+                            : failedDelivery_.contains(project->id) ? QStringLiteral("重试") : QStringLiteral("交付");
+                        return WorkspaceLaneView::InlineDelivery{project->id, decode(project->name), caption,
+                                                                 canQueueDelivery(*project)};
+                    };
+                    workspaceLane->deliver = [this](std::int64_t id) { queueDeliveryFor(id); };
+                    delegate->deliverySpace = [workspaceLane](const QModelIndex& index) {
+                        return workspaceLane->deliveryState(index) ? workspaceLane->actionWidth() + 5 : 0;
+                    };
+                }
             }
             auto* bar = lane->verticalScrollBar();
             bar->setFixedWidth(16);
@@ -1098,6 +1236,7 @@ private:
             } else {
                 selection->clear();
             }
+            if (boardFirst_) static_cast<WorkspaceLaneView*>(laneViews_[i])->scheduleDeliveryControls();
         }
     }
 
@@ -1448,9 +1587,10 @@ std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& s
 }
 
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
-                                                  DeliveryTrialObserver observer, DeliveryTrialWake wake)
+                                                  DeliveryTrialObserver observer, DeliveryTrialWake wake,
+                                                  PrototypeLayout layout)
 {
-    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer), wake);
+    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer), wake, nullptr, layout);
 }
 
 }  // namespace workbox::prototype
