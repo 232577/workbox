@@ -91,6 +91,60 @@ void requireFixture(sqlite3* db) {
         throw std::runtime_error("Not an anonymous replay fixture");
 }
 
+// Read-only proposal. Even an explicit confirmation does not execute a move.
+QJsonObject previewRelink(sqlite3* db, const Account& login, const Task& task, const QJsonObject& intent) {
+    requireFixture(db);
+    const auto refused=[](const char* why) { return QJsonObject{{"state","review"},{"reason",why}}; };
+    const auto account=canonicalUsername(login.username);
+    const auto action=intent.value("action").toString();
+    const auto source=intent.value("source").toString();
+    const auto destination=intent.value("destination").toString();
+    const auto revision=intent.value("revision").toString();
+    const QRegularExpression localId(QStringLiteral("^[1-9][0-9]{0,17}$"));
+    if(intent.size()!=7 || !intent.value("confirm").isBool() || !localId.match(source).hasMatch() ||
+       (action=="detach" ? !destination.isEmpty() : action!="rebind" ||
+           !localId.match(destination).hasMatch() || source==destination) ||
+       !intent.value("destination").isString() || intent.value("task").toString()!=task.id ||
+       intent.value("account").toString()!=account || revision.isEmpty()) return refused("invalid-intent");
+    if(!intent.value("confirm").toBool())return QJsonObject{{"state","unconfirmed"}};
+    const auto owner=canonicalUsername(task.owner);
+    if(task.stage!=Stage::ready || owner.isEmpty() ||
+       (owner!=account && owner!=canonicalUsername(login.name)) || revision!=task.revision)
+        return refused("web-identity-changed");
+    const auto match=reconcile(db,account,task);
+    if(match.value("disposition").toString()!="existing"||match.value("project").toString()!=source)
+        return refused("local-binding-changed");
+    const auto existing=query(db,R"SQL(
+        SELECT b.revision,b.stage,b.round,b.return_revision,
+          EXISTS(SELECT 1 FROM original_site_deliveries x WHERE x.project_id=b.project_id)
+        FROM original_site_bindings b WHERE b.account_username=? AND b.task_id=? AND b.project_id=?
+    )SQL");
+    bind(existing.get(),1,account);bind(existing.get(),2,task.id);bind(existing.get(),3,source);
+    if(!next(existing.get()))return refused("local-binding-changed");
+    const auto readText=[&](int col){
+        return QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(existing.get(),col)));
+    };
+    if(readText(0)!=revision||readText(1)!=task.rawStatus||sqlite3_column_int64(existing.get(),2)!=1||
+       !readText(3).isEmpty())return refused("local-version-changed");
+    if(sqlite3_column_int(existing.get(),4))return refused("site-delivery-history");
+    if(action=="rebind"){
+        const auto target=query(db,R"SQL(
+            SELECT 1 FROM projects p JOIN project_canonical c ON c.project_id=p.id
+            LEFT JOIN project_details d ON d.project_id=p.id
+            WHERE p.id=? AND c.canonical_id=p.id AND d.archived_at IS NULL
+              AND NOT EXISTS(SELECT 1 FROM original_site_bindings b JOIN project_canonical x ON x.project_id=b.project_id
+                    WHERE x.canonical_id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM site_task_project_links l JOIN project_canonical x ON x.project_id=l.project_id
+                    WHERE x.canonical_id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM project_change_blocks x WHERE x.project_id=p.id)
+        )SQL");
+        bind(target.get(),1,destination);
+        if(!next(target.get()))return refused("destination-not-eligible");
+    }
+    return QJsonObject{{"state","preview"},{"action",action},{"source",source},{"destination",destination},
+        {"task",task.id},{"preserveLocalArchive",true},{"writes",false}};
+}
+
 QString applyObservation(sqlite3* db, const QString& account, const QString& loginAlias,
                          const Task& task, const QString& expectedRevision) {
     requireFixture(db);
@@ -251,8 +305,9 @@ int main(int argc, char** argv) {
     const bool apply = args.size() == 5 && args[3] == QStringLiteral("--apply-fixture");
     const bool plan = args.size() == 4 && args[3] == QStringLiteral("--plan-fixture-absence");
     const bool create = args.size() == 4 && args[3] == QStringLiteral("--create-fixture");
+    const bool relink = args.size() == 4 && args[3] == QStringLiteral("--preview-fixture-relink");
     const bool write = apply || create;
-    if (args.size() != 3 && !write && !plan)
+    if (args.size() != 3 && !write && !plan && !relink)
         return 2;
     const QFileInfo database(args[1]);
     const QFileInfo packet(args[2]);
@@ -297,7 +352,11 @@ int main(int argc, char** argv) {
         checked(sqlite3_exec(db.get(), write ? "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE" : "PRAGMA query_only=ON; BEGIN",
                              nullptr, nullptr, nullptr));
         QJsonArray rows;
-        if (plan) {
+        if (relink) {
+            if(snapshot.tasks.size()!=1 || !document.value("fixtureRelinkIntent").isObject())return 3;
+            rows.append(previewRelink(db.get(),*snapshot.account,snapshot.tasks.front(),
+                document.value("fixtureRelinkIntent").toObject()));
+        } else if (plan) {
             rows = planAbsences(db.get(), snapshot);
         } else if (apply) {
             const auto& task = tasks.front();

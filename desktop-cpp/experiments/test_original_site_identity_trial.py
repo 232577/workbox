@@ -214,6 +214,47 @@ def run(probe, board=None):
                 (2, "fixture-sample.zip")]
         assert all(hashlib.sha256(file.read_bytes()).digest() == hash_before[file] for file in (source, content))
 
+        with closing(sqlite3.connect(copy)) as db, db:
+            # Deliberately duplicate an existing title; only an exact local ID can be used.
+            batch = db.execute("SELECT batch_id FROM projects WHERE id=2").fetchone()[0]
+            message = db.execute("INSERT INTO messages(batch_id,raw_text) VALUES (?,?)",
+                                 (batch, "Duplicate title")).lastrowid
+            target = db.execute("INSERT INTO projects(message_id,batch_id,name) VALUES (?,?,?)",
+                                (message, batch, "Duplicate title")).lastrowid
+        proposal = dict(action="rebind", account="fixture-a", task="201", source="2",
+                        destination=str(target), revision=revision, confirm=True)
+
+        def preview(intent, expected, row=data[0]):
+            before = hashlib.sha256(copy.read_bytes()).digest()
+            packet.write_text(json.dumps({"account": account, "rows": [row],
+                                          "fixtureRelinkIntent": intent}), encoding="utf-8")
+            p = subprocess.run([probe, copy, packet, "--preview-fixture-relink"],
+                               env=env, capture_output=True, timeout=15)
+            assert p.returncode == 0 and json.loads(p.stdout) == [expected], p
+            assert hashlib.sha256(copy.read_bytes()).digest() == before
+
+        safe = dict(state="preview", action="rebind", source="2", destination=str(target),
+                    task="201", preserveLocalArchive=True, writes=False)
+        preview(proposal, safe)
+        preview({**proposal, "action": "detach", "destination": ""},
+                {**safe, "action": "detach", "destination": ""})
+        preview({**proposal, "confirm": False}, {"state": "unconfirmed"})
+        preview({**proposal, "destination": "Duplicate title"}, {"state": "review", "reason": "invalid-intent"})
+        preview({**proposal, "account": "fixture-b"}, {"state": "review", "reason": "invalid-intent"})
+        preview({**proposal, "source": "3"}, {"state": "review", "reason": "local-binding-changed"})
+        preview({**proposal, "destination": "1"}, {"state": "review", "reason": "destination-not-eligible"})
+        preview({**proposal, "revision": "previous"}, {"state": "review", "reason": "web-identity-changed"})
+        preview(proposal, {"state": "review", "reason": "web-identity-changed"}, {**data[0], "owner": "Other user"})
+        with closing(sqlite3.connect(copy)) as db, db:
+            existing_event = db.execute("SELECT id FROM delivery_events WHERE project_id=2").fetchone()[0]
+            db.execute("INSERT INTO original_site_deliveries(event_id,project_id,title,round,status) VALUES (?,?,?,?,?)",
+                       (existing_event, 2, "Anonymous history", 1, "pending"))
+        preview(proposal, {"state": "review", "reason": "site-delivery-history"})
+        with closing(sqlite3.connect(copy)) as db, db:
+            db.execute("DELETE FROM original_site_deliveries WHERE event_id=?", (existing_event,))
+            assert db.execute("SELECT project_id,archive_path FROM delivery_events WHERE project_id=2").fetchall() == [
+                (2, "fixture-sample.zip")]
+
         new_task = {**data[0], "id": "991001", "title": "Anonymous import retry"}
         create = [probe, copy, packet, "--create-fixture"]
         with closing(sqlite3.connect(copy)) as db, db:
