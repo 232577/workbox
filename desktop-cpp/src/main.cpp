@@ -1,4 +1,5 @@
 #include "prototype_window.hpp"
+#include "tray_session.hpp"
 
 #include <QApplication>
 #include <QCommandLineParser>
@@ -98,11 +99,16 @@ int main(int argc, char* argv[])
         QStringLiteral("Measure first project-table paint with an anonymous fixture, then exit."),
         QStringLiteral("result-file"));
     parser.addOption(startupProbe);
+    const QCommandLineOption background(QStringLiteral("background"),
+        QStringLiteral("Start the prototype in the Windows tray with an explicit database."));
+    parser.addOption(background);
     parser.addPositionalArgument(QStringLiteral("database"), QStringLiteral("匿名 SQLite 数据库路径"),
                                  QStringLiteral("[database]"));
     parser.process(app);
     const auto arguments = parser.positionalArguments();
     const auto probePath = parser.value(startupProbe);
+    if (parser.isSet(background) && (arguments.size() != 1 || parser.isSet(startupProbe))) return 2;
+    if (parser.isSet(background) && !QSystemTrayIcon::isSystemTrayAvailable()) return 5;
     if (parser.isSet(startupProbe) && (arguments.size() != 1 || probePath.isEmpty() ||
             QFileInfo::exists(probePath))) {
         return 2;
@@ -129,10 +135,16 @@ int main(int argc, char* argv[])
             window->show();
             return app.exec();
         }
+        if (parser.isSet(background)) {
+            app.setQuitOnLastWindowClosed(false);
+            workbox::prototype::TraySession tray(*window, [] { QCoreApplication::quit(); });
+            if (!tray.showTrayIcon()) return 5;
+            return app.exec();
+        }
         window->show();
         return app.exec();
     } catch (const std::exception& error) {
-        if (!probePath.isEmpty()) {
+        if (!probePath.isEmpty() || parser.isSet(background)) {
             return 1;
         }
         QMessageBox box(QMessageBox::Warning, QStringLiteral("无法打开项目数据库"),
