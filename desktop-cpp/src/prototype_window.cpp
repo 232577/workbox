@@ -6,19 +6,25 @@
 
 #include <QAbstractListModel>
 #include <QAbstractTableModel>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QColor>
 #include <QFontMetrics>
+#include <QFrame>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QItemSelectionModel>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QList>
 #include <QListView>
 #include <QMessageBox>
+#include <QMenu>
 #include <QMetaObject>
+#include <QMouseEvent>
 #include <QPair>
 #include <QPersistentModelIndex>
 #include <QPushButton>
@@ -28,11 +34,16 @@
 #include <QSlider>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
+#include <QStyleHints>
+#include <QStyledItemDelegate>
 #include <QStringList>
 #include <QTableView>
 #include <QThreadPool>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 
 #include <algorithm>
 #include <array>
@@ -348,24 +359,151 @@ private:
     int projectCount_ = 0;
 };
 
+// The board uses Qt's existing virtualized list and selection. An explicit
+// open gesture is independent of Qt style's single-click activation setting.
+class WorkspaceLaneView final : public QListView {
+public:
+    using QListView::QListView;
+    std::function<void(const QModelIndex&)> openProject;
+
+protected:
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier &&
+            openItem(indexAt(event->position().toPoint()))) {
+            event->accept();
+            return;
+        }
+        QListView::mouseDoubleClickEvent(event);
+    }
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
+            (event->modifiers() == Qt::NoModifier || event->modifiers() == Qt::KeypadModifier) &&
+            openItem(currentIndex())) {
+            event->accept();
+            return;
+        }
+        QListView::keyPressEvent(event);
+    }
+private:
+    bool openItem(const QModelIndex& index) const
+    {
+        if (!openProject || !index.isValid() || !(index.flags() & Qt::ItemIsSelectable)) return false;
+        openProject(index);
+        return true;
+    }
+};
+
+class WorkspaceLaneDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+protected:
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
+    {
+        QStyledItemDelegate::initStyleOption(option, index);
+        if (!(index.flags() & Qt::ItemIsSelectable)) {
+            option->font.setWeight(QFont::DemiBold);
+            option->backgroundBrush = option->palette.brush(QPalette::Window);
+        } else {
+            option->backgroundBrush = option->palette.brush(QPalette::Base);
+        }
+    }
+};
+
+void applyWorkspacePalette(QWidget& window)
+{
+    const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+    auto colors = window.palette();
+    colors.setColor(QPalette::Window, QColor(dark ? "#222329" : "#f7f6f5"));
+    colors.setColor(QPalette::AlternateBase, QColor(dark ? "#282930" : "#f2f1f5"));
+    colors.setColor(QPalette::Base, QColor(dark ? "#1d1e24" : "#ffffff"));
+    colors.setColor(QPalette::Button, colors.color(QPalette::Base));
+    colors.setColor(QPalette::Midlight, QColor(dark ? "#434550" : "#d8d6e3"));
+    colors.setColor(QPalette::Highlight, QColor(dark ? "#454370" : "#e9e6ff"));
+    colors.setColor(QPalette::HighlightedText, QColor(dark ? "#f5f3ff" : "#33298c"));
+    window.setPalette(colors);
+    window.setAutoFillBackground(true);
+}
+
+QString workspaceLaneStyle()
+{
+    const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+    return QStringLiteral(
+        "QFrame#workspaceBoardLane { background: %1; border: 1px solid %2; border-radius: 6px; }"
+        "QListView { background: %1; outline: 0; }"
+        "QListView::item { background: %3; border: 1px solid %2; border-radius: 4px; min-height: 23px; padding: 2px 6px; }"
+        "QListView::item:selected { background: %4; color: %5; border-color: %6; }")
+        .arg(dark ? QStringLiteral("#282930") : QStringLiteral("#f7f6f5"),
+             dark ? QStringLiteral("#434550") : QStringLiteral("#d8d6e3"),
+             dark ? QStringLiteral("#1d1e24") : QStringLiteral("#ffffff"),
+             dark ? QStringLiteral("#454370") : QStringLiteral("#eeebff"),
+             dark ? QStringLiteral("#f5f3ff") : QStringLiteral("#33298c"),
+             dark ? QStringLiteral("#7771b7") : QStringLiteral("#7670c7"));
+}
+
 class PrototypeWindow final : public QWidget {
 public:
     explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {},
                              DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll,
-                             std::unique_ptr<StartupStore> startupStore = {})
-        : store_(source), source_(source), observeDelivery_(std::move(observer))
+                             std::unique_ptr<StartupStore> startupStore = {},
+                             PrototypeLayout layoutMode = PrototypeLayout::projectList)
+        : store_(source), source_(source), observeDelivery_(std::move(observer)),
+          boardFirst_(layoutMode == PrototypeLayout::boardFirst)
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
-        resize(1010, 620);
-        setMinimumSize(760, 450);
+        resize(boardFirst_ ? 1200 : 1010, boardFirst_ ? 780 : 620);
+        setMinimumSize(boardFirst_ ? 660 : 760, boardFirst_ ? 480 : 450);
 
         auto* layout = new QVBoxLayout(this);
+        QHBoxLayout* navigation = nullptr;
+        if (boardFirst_) {
+            applyWorkspacePalette(*this);
+            auto* header = new QFrame(this);
+            header->setObjectName(QStringLiteral("workspaceNavigation"));
+            navigation = new QHBoxLayout(header);
+            navigation->setContentsMargins(6, 4, 6, 4);
+            navigation->setSpacing(12);
+            auto* brand = new QLabel(QStringLiteral("WorkBox"), header);
+            auto titleFont = brand->font();
+            titleFont.setBold(true);
+            brand->setFont(titleFont);
+            navigation->addWidget(brand);
+            auto* projects = new QToolButton(header);
+            projects->setText(QStringLiteral("项目"));
+            projects->setCheckable(true);
+            projects->setChecked(true);
+            const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+            projects->setStyleSheet(QStringLiteral(
+                "QToolButton { min-height: 26px; padding: 0px 8px; border: 1px solid palette(midlight); border-radius: 6px; }"
+                "QToolButton:checked { background: %1; color: %2; border-color: #7670c7; }")
+                .arg(dark ? QStringLiteral("#454370") : QStringLiteral("#eeebff"),
+                     dark ? QStringLiteral("#f5f3ff") : QStringLiteral("#33298c")));
+            projects->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            projects->setIcon(style()->standardIcon(QStyle::SP_DirIcon));
+            connect(projects, &QToolButton::clicked, this, [this, projects] {
+                projects->setChecked(true);
+                view_->setCurrentIndex(1);
+            });
+            navigation->addWidget(projects);
+            navigation->addStretch();
+            layout->addWidget(header);
+        }
         auto* filters = new QHBoxLayout;
         search_ = new QLineEdit;
         search_->setPlaceholderText(QStringLiteral("搜索项目名称、批次、备注或 ZIP 文件名"));
         search_->setAccessibleName(QStringLiteral("搜索项目"));
         search_->setMaxLength(1000);
         search_->setClearButtonEnabled(true);
+        if (boardFirst_) {
+            const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+            search_->setMinimumHeight(32);
+            search_->setStyleSheet(QStringLiteral(
+                "QLineEdit { border: 1px solid %1; border-radius: 7px; padding: 0px 9px; background: %2; }"
+                "QLineEdit:focus { border-color: #7670c7; }")
+                .arg(dark ? QStringLiteral("#434550") : QStringLiteral("#d8d6e3"),
+                     dark ? QStringLiteral("#1d1e24") : QStringLiteral("#ffffff")));
+        }
         filter_ = new QComboBox;
         filter_->setAccessibleName(QStringLiteral("按状态筛选"));
         filter_->addItem(QStringLiteral("全部状态"));
@@ -389,10 +527,14 @@ public:
         view_->setAccessibleName(QStringLiteral("项目视图"));
         view_->addItem(QStringLiteral("项目清单"));
         view_->addItem(QStringLiteral("三栏看板"));
-        filters->addWidget(view_);
+        if (navigation) navigation->addWidget(view_);
+        else filters->addWidget(view_);
         layout->addLayout(filters);
 
-        auto* appearance = new QHBoxLayout;
+        auto* appearancePanel = new QWidget;
+        auto* appearance = new QHBoxLayout(appearancePanel);
+        appearance->setContentsMargins(boardFirst_ ? 8 : 0, boardFirst_ ? 6 : 0,
+                                       boardFirst_ ? 8 : 0, boardFirst_ ? 6 : 0);
         auto* scaleLabel = new QLabel(QStringLiteral("界面字号"));
         scale_ = new QSlider(Qt::Horizontal);
         scale_->setAccessibleName(scaleLabel->text());
@@ -408,7 +550,20 @@ public:
         appearance->addWidget(scale_);
         appearance->addWidget(scalePreview_);
         appearance->addStretch();
-        layout->addLayout(appearance);
+        if (navigation) {
+            auto* appearanceButton = new QToolButton(this);
+            appearanceButton->setText(QStringLiteral("外观"));
+            appearanceButton->setAccessibleName(QStringLiteral("外观与界面字号"));
+            appearanceButton->setPopupMode(QToolButton::InstantPopup);
+            auto* appearanceMenu = new QMenu(appearanceButton);
+            auto* sliderAction = new QWidgetAction(appearanceMenu);
+            sliderAction->setDefaultWidget(appearancePanel);
+            appearanceMenu->addAction(sliderAction);
+            appearanceButton->setMenu(appearanceMenu);
+            navigation->insertWidget(navigation->count() - 1, appearanceButton);
+        } else {
+            layout->addWidget(appearancePanel);
+        }
         if (startupStore) {
             const auto utf8 = source.u8string();
             const auto database = QString::fromUtf8(reinterpret_cast<const char*>(utf8.data()),
@@ -446,10 +601,23 @@ public:
         splitter->addWidget(projectViews_);
 
         auto* side = new QWidget;
+        detailsPane_ = side;
+        detailsPane_->setObjectName(QStringLiteral("projectDetailsPane"));
         side->setMinimumWidth(224);
         auto* sideLayout = new QVBoxLayout(side);
         selected_ = new QLabel;
         sideLayout->addWidget(selected_);
+        if (boardFirst_) {
+            auto* closeDetails = new QToolButton(side);
+            closeDetails->setText(QStringLiteral("收起详情"));
+            closeDetails->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            closeDetails->setIcon(style()->standardIcon(QStyle::SP_ArrowRight));
+            connect(closeDetails, &QToolButton::clicked, this, [this] {
+                detailOpen_ = false;
+                updateDetailsPaneVisibility();
+            });
+            sideLayout->addWidget(closeDetails, 0, Qt::AlignLeft);
+        }
         details_ = new QLabel;
         details_->setWordWrap(true);
         details_->setTextFormat(Qt::PlainText);
@@ -533,6 +701,7 @@ public:
         connect(view_, &QComboBox::currentIndexChanged, this, [this](int index) {
             if (index != 0) ensureBoard();
             projectViews_->setCurrentIndex(index);
+            updateDetailsPaneVisibility();
             refreshBoardLanes();
         });
 
@@ -559,6 +728,7 @@ public:
         previewFontScale(initial);
         applyFontScale(initial, false);
         render(store_.listProjects());
+        if (boardFirst_) view_->setCurrentIndex(1);
     }
 
     ~PrototypeWindow() override
@@ -837,6 +1007,11 @@ private:
 
     bool archivedView() const { return archiveFilter_->currentIndex() == 1; }
 
+    void updateDetailsPaneVisibility()
+    {
+        if (boardFirst_) detailsPane_->setVisible(view_->currentIndex() == 0 || detailOpen_);
+    }
+
     void ensureBoard()
     {
         if (projectViews_->count() > 1) return;
@@ -845,12 +1020,20 @@ private:
         layout->setContentsMargins(0, 0, 0, 0);
         constexpr std::array keys{Status::pending, Status::ready, Status::delivered};
         for (std::size_t i = 0; i < keys.size(); ++i) {
-            auto* pane = new QWidget(board);
+            auto* pane = new QFrame(board);
+            pane->setObjectName(QStringLiteral("workspaceBoardLane"));
             auto* column = new QVBoxLayout(pane);
-            column->setContentsMargins(0, 0, 0, 0);
+            column->setContentsMargins(boardFirst_ ? 8 : 0, boardFirst_ ? 8 : 0,
+                                       boardFirst_ ? 8 : 0, boardFirst_ ? 8 : 0);
             laneHeaders_[i] = new QLabel(pane);
+            if (boardFirst_) {
+                auto font = laneHeaders_[i]->font();
+                font.setBold(true);
+                laneHeaders_[i]->setFont(font);
+            }
             column->addWidget(laneHeaders_[i]);
-            auto* lane = new QListView(pane);
+            auto* workspaceLane = boardFirst_ ? new WorkspaceLaneView(pane) : nullptr;
+            auto* lane = workspaceLane ? workspaceLane : new QListView(pane);
             lane->setAccessibleName(i == 2 ? QStringLiteral("已完成列") : statusName(keys[i]) + QStringLiteral("列"));
             auto* proxy = new ProjectLaneModel(*model_, keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
             lane->setModel(proxy);
@@ -862,6 +1045,20 @@ private:
             lane->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
             lane->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
             lane->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+            if (boardFirst_) {
+                lane->setFrameShape(QFrame::NoFrame);
+                lane->setSpacing(2);
+                lane->setItemDelegate(new WorkspaceLaneDelegate(lane));
+                pane->setStyleSheet(workspaceLaneStyle());
+                workspaceLane->openProject = [this, proxy](const QModelIndex& visible) {
+                    const auto source = proxy->mapToSource(visible);
+                    if (!source.isValid()) return;
+                    table_->selectionModel()->setCurrentIndex(source,
+                        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                    detailOpen_ = true;
+                    updateDetailsPaneVisibility();
+                };
+            }
             auto* bar = lane->verticalScrollBar();
             bar->setFixedWidth(16);
             bar->setStyleSheet(QStringLiteral("QScrollBar::handle:vertical:disabled { background: transparent; }"));
@@ -1214,6 +1411,9 @@ private:
     QComboBox* receiptFilter_{};
     QComboBox* view_{};
     QStackedWidget* projectViews_{};
+    QWidget* detailsPane_{};
+    bool boardFirst_{};
+    bool detailOpen_{};
     std::array<QLabel*, 3> laneHeaders_{};
     std::array<QListView*, 3> laneViews_{};
     std::array<ProjectLaneModel*, 3> laneModels_{};
@@ -1234,9 +1434,10 @@ private:
 
 namespace workbox::prototype {
 
-std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source)
+std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source, PrototypeLayout layout)
 {
-    return std::make_unique<PrototypeWindow>(source);
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+                                             DeliveryTrialWake::poll, nullptr, layout);
 }
 
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,

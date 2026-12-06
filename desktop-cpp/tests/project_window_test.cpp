@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
+#include <QMenu>
 #include <QPair>
 #include <QPersistentModelIndex>
 #include <QPushButton>
@@ -22,6 +23,7 @@
 #include <QTableView>
 #include <QTest>
 #include <QTemporaryDir>
+#include <QToolButton>
 
 #include <algorithm>
 #include <array>
@@ -93,6 +95,68 @@ void testStartupIntegration(const std::filesystem::path& source)
           "The isolated board did not expose the registered off state.");
     const auto* table = isolated->findChild<QTableView*>();
     check(table && table->model()->rowCount() > 0, "Startup settings displaced the projects board.");
+}
+
+void testBoardFirst(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    const auto window = createPrototypeWindow(source, PrototypeLayout::boardFirst);
+    window->show();
+    if (QGuiApplication::platformName() == QStringLiteral("windows"))
+        check(QTest::qWaitForWindowExposed(window.get()), "Board must open a real Windows window.");
+    auto& view = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    auto& left = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& done = control<QListView>(*window, QStringLiteral("已完成列"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& appearance = control<QToolButton>(*window, QStringLiteral("外观与界面字号"));
+    check(appearance.menu() && appearance.menu()->findChild<QSlider*>() &&
+        appearance.menu()->findChild<QSlider*>()->minimum() == 85 &&
+        appearance.menu()->findChild<QSlider*>()->maximum() == 110,
+        "The board must retain the continuous font slider in its native Appearance menu.");
+    auto* details = window->findChild<QWidget*>(QStringLiteral("projectDetailsPane"));
+    auto* navigation = window->findChild<QWidget*>(QStringLiteral("workspaceNavigation"));
+    check(view.currentIndex() == 1 && left.isVisible() && ready.isVisible() && done.isVisible() &&
+        details && !details->isVisible() && !table.isVisible() && navigation && navigation->isVisible(),
+        "Default workspace must be the three-column board, not the spreadsheet or an empty detail panel.");
+    const auto waitForCards = [&] {
+        QElapsedTimer waited;
+        waited.start();
+        const auto visible = [](QListView& lane, int row) {
+            const auto index = lane.model()->index(row, 0);
+            const auto rect = lane.visualRect(index);
+            return !rect.isEmpty() && lane.indexAt(rect.center()) == index;
+        };
+        while (!(visible(left, 1) && visible(ready, 1) && visible(done, 0)) && waited.elapsed() < 3000)
+            QTest::qWait(20);
+        check(visible(left, 1) && visible(ready, 1) && visible(done, 0), "Batched lists did not expose interactive cards.");
+    };
+    waitForCards();
+    check(left.width() >= 300 && ready.width() >= 300 && done.width() >= 300, "Three columns must fill the wide board.");
+    const auto proof = qEnvironmentVariable("WORKBOX_CPP_BOARD_SCREENSHOT_PREFIX");
+    if (!proof.isEmpty()) check(window->grab().save(proof + QStringLiteral("-1200.png")), "Cannot capture the wide board.");
+    window->resize(660, 480);
+    waitForCards();
+    check(window->width() == 660 && left.width() >= 146 && ready.width() >= 146 && done.width() >= 146,
+          "Three board columns must remain usable at 660 px.");
+    if (!proof.isEmpty()) check(window->grab().save(proof + QStringLiteral("-660.png")), "Cannot capture the compact board.");
+    window->resize(1200, 780);
+    waitForCards();
+    const auto firstReady = ready.model()->index(1, 0);
+    check(firstReady.isValid() && ready.model()->flags(firstReady).testFlag(Qt::ItemIsSelectable),
+          "A board fixture project is missing.");
+    QTest::mouseClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(firstReady).center());
+    check(table.selectionModel()->selectedRows().size() == 1, "Single click must select the actual project card.");
+    check(!details->isVisible(), "Single selection should not open a panel.");
+    QTest::mouseDClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(firstReady).center());
+    check(details->isVisible(), "Double-click must open the selected project.");
+    const auto firstDone = done.model()->index(0, 0);
+    QTest::mouseClick(done.viewport(), Qt::LeftButton, Qt::NoModifier, done.visualRect(firstDone).center());
+    check(details->isVisible() && table.selectionModel()->selectedRows().size() == 1 &&
+        table.selectionModel()->selectedRows().first().data().toString() == firstDone.data().toString(),
+        "A single click must switch details after the panel is open.");
+    view.setCurrentIndex(0);
+    check(table.isVisible() && !left.isVisible(), "The project list must still be available.");
 }
 
 void testWindow(const std::filesystem::path& source)
@@ -690,6 +754,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--board-layout-contract")) {
+            testBoardFirst(nativePath(app.arguments().at(2)));
+            return 0;
+        }
         if (app.arguments().size() == 4 && app.arguments().at(1) == QStringLiteral("--imported-workspace-contract")) {
             testImportedWorkspace(nativePath(app.arguments().at(2)), app.arguments().at(3) == QStringLiteral("registered"));
             return 0;
@@ -722,6 +790,7 @@ int main(int argc, char* argv[])
         }
         const auto source = nativePath(app.arguments().at(1));
         testStartupIntegration(source);
+        testBoardFirst(source);
         testWindow(source);
         testFontScale(source);
         testBoardLanes(source);

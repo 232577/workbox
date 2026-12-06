@@ -9,7 +9,9 @@ class QWidget;
 
 namespace workbox::prototype {
 
-std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source);
+enum class PrototypeLayout { projectList, boardFirst };
+std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source,
+                                              PrototypeLayout layout = PrototypeLayout::projectList);
 class StartupStore;
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
                                                  std::unique_ptr<StartupStore> store);

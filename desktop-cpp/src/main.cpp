@@ -124,7 +124,9 @@ int main(int argc, char* argv[])
     }
 
     try {
-        const auto window = workbox::prototype::createPrototypeWindow(filePath(source));
+        const auto window = workbox::prototype::createPrototypeWindow(filePath(source),
+            probePath.isEmpty() ? workbox::prototype::PrototypeLayout::boardFirst
+                                : workbox::prototype::PrototypeLayout::projectList);
         const auto windowReady = Clock::now();
         if (!probePath.isEmpty()) {
             auto* table = window->findChild<QTableView*>();
