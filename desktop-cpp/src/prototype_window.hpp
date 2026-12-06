@@ -36,6 +36,8 @@ struct VerifiedTrialDelivery {
 };
 // Optional continuation for isolated fixture windows only. It must not block the UI.
 using DeliveryTrialContinuation = std::function<void(VerifiedTrialDelivery)>;
+enum class TrialSiteState { pending, verified, review };
+bool setDeliveryTrialSiteState(QWidget& window, VerifiedTrialDelivery receipt, TrialSiteState state);
 enum class DeliveryTrialWake { poll, queued, fallbackOnly };
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
                                                    DeliveryTrialObserver observer = {},

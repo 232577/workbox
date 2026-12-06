@@ -121,6 +121,14 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
                 assert (root/"archive-status-attempt.json").exists()==(sent==1 or case=="wrong-page")
                 assert (bool(reads))==(case!="no-archive")
                 assert len(starts)==(1 if case in ("ready-lost","start-unchanged","returned","revoke-between") else 0)
+                result=root/"archive-status-result.json"
+                if case in ("success","ready-lost","lost-applied","returned","lost-unchanged","wrong-page"):
+                    assert json.loads(result.read_bytes())=={
+                        "identity":identity,"project":3,"event":str(event),"zip":str(ids[3]),
+                        "round":"2" if case=="returned" else "1",
+                        "state":"review" if case in ("lost-unchanged","wrong-page") else "verified"}
+                else:
+                    assert not result.exists()
                 if starts and posts:
                     assert reads.index("working")>reads.index("ready" if case=="ready-lost" else "returned")
             finally:

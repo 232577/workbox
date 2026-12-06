@@ -135,6 +135,16 @@ const char* realArchiveTrial(QWebEnginePage& page, const QUrl& entry, const QDir
         return fresh && siteIdentity(*fresh)==identity && fresh->round==first->round &&
             fresh->returnRevision==first->returnRevision;
     };
+    const auto rememberResult = [&](const char* outcome) {
+        if (!freshMatches()) return false;
+        const QFileInfo target(root.filePath("archive-status-result.json"));
+        if (target.isSymLink() || target.isJunction() || (target.exists() && !target.isFile())) return false;
+        QSaveFile file(target.absoluteFilePath());
+        const auto bytes = QJsonDocument(QJsonObject{
+            {"identity",identity},{"project",3},{"event",QString::number(event)},{"zip",QString::number(zip)},
+            {"round",QString::number(first->round)},{"state",QString::fromLatin1(outcome)}}).toJson(QJsonDocument::Compact);
+        return file.open(QIODevice::WriteOnly) && file.write(bytes)==bytes.size() && file.commit();
+    };
     const auto dispatch = [&](const char* key, const QString& previous, const QString& action) {
         const QFileInfo marker(root.filePath(QLatin1StringView(key)));
         if (marker.exists() || marker.isSymLink() || page.url()!=entry || !freshMatches()) return false;
@@ -157,7 +167,7 @@ const char* realArchiveTrial(QWebEnginePage& page, const QUrl& entry, const QDir
         return true;
     };
     auto stage=readStage(entry.port(),identity);
-    if (stage=="completed") return "verified";
+    if (stage=="completed") return rememberResult("verified") ? "verified" : "pending";
     if (stage=="ready" || stage=="returned") {
         // A returned task can only start against its own new local round, never a prior ZIP event.
         if (stage=="returned" && (first->round<2 || first->returnRevision!=first->revision)) return "refused";
@@ -174,8 +184,13 @@ const char* realArchiveTrial(QWebEnginePage& page, const QUrl& entry, const QDir
         if (!loaded || page.url()!=entry || readStage(entry.port(),identity)!="working" || !freshMatches()) return "pending";
     } else if (stage!="working") return "refused";
     if (!freshMatches()) return "refused";
-    if (!dispatch("archive-status-attempt.json",QStringLiteral("working"),QStringLiteral("complete"))) return "pending";
-    return readStage(entry.port(),identity)=="completed" ? "verified" : "pending";
+    if (!dispatch("archive-status-attempt.json",QStringLiteral("working"),QStringLiteral("complete"))) {
+        (void)rememberResult("review");
+        return "pending";
+    }
+    if (readStage(entry.port(),identity)=="completed" && rememberResult("verified")) return "verified";
+    (void)rememberResult("review");
+    return "pending";
 }
 }
 

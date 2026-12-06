@@ -941,6 +941,18 @@ public:
         } catch (const std::exception&) { return false; }
     }
 
+    bool setTrialSiteState(VerifiedTrialDelivery receipt, TrialSiteState state)
+    {
+        if (!afterVerified_ || receipt.project<=0 || receipt.event<=0 || receipt.zip<=0) return false;
+        try {
+            const ProjectStore fresh(source_);
+            if (fresh.currentZipDeliveryEvent(receipt.project,receipt.zip,receipt.event-1)!=receipt.event) return false;
+            siteResults_[receipt.project] = {receipt,state};
+            updateDetails();
+            return true;
+        } catch (const std::exception&) { return false; }
+    }
+
     ~PrototypeWindow() override
     {
         deliveryTimer_.stop();
@@ -1553,6 +1565,15 @@ private:
         }
         if (project.originalSiteBinding) {
             const auto& binding = *project.originalSiteBinding;
+            const auto original = siteResults_.find(project.id);
+            if (original!=siteResults_.end() && project.status==Status::delivered &&
+                    store_.latestDeliveryEventId(project.id)==original->second.first.event) {
+                switch (original->second.second) {
+                case TrialSiteState::pending: details.append(QStringLiteral("本机已交付，原站待确认")); break;
+                case TrialSiteState::verified: details.append(QStringLiteral("原站已读回确认")); break;
+                case TrialSiteState::review: details.append(QStringLiteral("原站结果待核对，不自动重发")); break;
+                }
+            }
             details.append(QStringLiteral("这是家任务编号  %1").arg(decode(binding.taskId)));
             details.append(QStringLiteral("绑定账号  %1").arg(decode(binding.accountUsername)));
             if (binding.workspaceRegistered.has_value())
@@ -1673,6 +1694,7 @@ private:
     std::optional<DeliveryQueue> delivery_;
     DeliveryTrialObserver observeDelivery_;
     DeliveryTrialContinuation afterVerified_;
+    std::unordered_map<std::int64_t, std::pair<VerifiedTrialDelivery,TrialSiteState>> siteResults_;
     int nextProbeAttempt_ = 0;
     std::unordered_map<std::int64_t, PendingDelivery> pendingDelivery_;
     std::unordered_set<std::int64_t> failedDelivery_;
@@ -1757,6 +1779,12 @@ std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& 
 {
     return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer), wake, nullptr, layout,
                                              false, std::move(afterVerified));
+}
+
+bool setDeliveryTrialSiteState(QWidget& window, VerifiedTrialDelivery receipt, TrialSiteState state)
+{
+    auto* prototype=dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->setTrialSiteState(receipt,state);
 }
 
 }  // namespace workbox::prototype

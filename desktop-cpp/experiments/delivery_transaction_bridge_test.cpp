@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -230,14 +231,17 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
     const auto source = fixturePath(args);
     QProcess browser;
     std::vector<VerifiedTrialDelivery> dispatches;
+    QWidget* activeWindow=nullptr;
     DeliveryTrialContinuation continuation;
     if (fixturePort > 0) {
         continuation = [&](VerifiedTrialDelivery proof){
             if (proof.project != 3) return;
             dispatches.push_back(proof);
             if (dispatches.size()!=1 || proof.zip<=0 || proof.event<=0) return;
+            if (!activeWindow || !setDeliveryTrialSiteState(*activeWindow,proof,TrialSiteState::pending)) return;
             browser.setProgram(QCoreApplication::applicationDirPath()+"/native_webengine_status_trial.exe");
-            browser.setWorkingDirectory(args[3]);
+            // Chromium's short-lived helpers must not keep the disposable data directory as their CWD.
+            browser.setWorkingDirectory(QCoreApplication::applicationDirPath());
             browser.setArguments({args[3],QString::number(fixturePort),QStringLiteral("--actual-zip"),
                                   QString::number(proof.zip),QString::number(proof.event)});
             browser.start();
@@ -245,6 +249,7 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
     }
     auto window = createDeliveryTrialWindow(source, archive, {}, DeliveryTrialWake::queued, PrototypeLayout::boardFirst,
                                              continuation);
+    activeWindow=window.get();
     window->resize(660, 480);
     window->show();
     if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 60;
@@ -318,6 +323,43 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
         if (browser.exitStatus()!=QProcess::NormalExit || browser.exitCode()!=0 ||
             browser.readAllStandardOutput().trimmed()!="verified" || dispatches.size()!=1 ||
             !selectedA() || pulses<2) return 74;
+        const auto receipt=dispatches.front();
+        const auto path=args[3]+"/archive-status-result.json";
+        const auto loadReceipt=[&]() -> bool {
+            const QFileInfo info(path);
+            if (!info.isFile() || info.isSymLink() || info.isJunction() || info.size()<1 || info.size()>4096) return false;
+            QFile input(path);
+            if (!input.open(QIODevice::ReadOnly)) return false;
+            const auto row=QJsonDocument::fromJson(input.read(4097)).object();
+            const ProjectStore fresh(source);
+            const auto proof=fresh.verifyPendingZipSiteDelivery(receipt.project,receipt.zip,receipt.event,source.parent_path());
+            if (!proof || row.size()!=6 || row.value("project").toInteger()!=receipt.project ||
+                row.value("event").toString()!=QString::number(receipt.event) ||
+                row.value("zip").toString()!=QString::number(receipt.zip) ||
+                row.value("round").toString()!=QString::number(proof->round)) return false;
+            const QJsonObject identity{{"id",QString::fromStdString(proof->task)},{"account",QString::fromStdString(proof->account)},
+                {"owner",QString::fromStdString(proof->account)},{"revision",QString::fromStdString(proof->revision)},
+                {"title",QString::fromStdString(proof->title)}};
+            return row.value("identity").toObject()==identity && row.value("state").toString()=="verified";
+        };
+        const auto contains=[&](const QString& label) {
+            for(const auto* item:details->findChildren<QLabel*>()) if(item->text().contains(label)) return true;
+            return false;
+        };
+        const auto own=card(done,3);
+        QTest::mouseClick(done->viewport(),Qt::LeftButton,Qt::NoModifier,done->visualRect(own).center());
+        if (!contains(QStringLiteral("本机已交付，原站待确认")) || !loadReceipt()) return 75;
+        auto stale=receipt;
+        ++stale.event;
+        if (setDeliveryTrialSiteState(*window,stale,TrialSiteState::verified) ||
+                !setDeliveryTrialSiteState(*window,receipt,TrialSiteState::verified)) return 77;
+        const auto confirmed=QStringLiteral("原站已读回确认");
+        if (!contains(confirmed)) return 78;
+        QTest::mouseClick(waiting->viewport(),Qt::LeftButton,Qt::NoModifier,waiting->visualRect(card(waiting,2)).center());
+        if (!selectedA() || contains(confirmed)) return 79;
+        const auto reopened=createDeliveryTrialWindow(source,archive,{},DeliveryTrialWake::queued,PrototypeLayout::boardFirst,
+                                                       [](VerifiedTrialDelivery){});
+        if (!loadReceipt() || !setDeliveryTrialSiteState(*reopened,receipt,TrialSiteState::verified)) return 80;
     }
     std::cout << (fixturePort>0 ? "proof=inline-site platform=" : "proof=inline-id platform=")
               << QGuiApplication::platformName().toStdString() << '\n';
