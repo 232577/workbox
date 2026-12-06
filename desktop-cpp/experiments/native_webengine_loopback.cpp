@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLibraryInfo>
 #include <QRegularExpression>
 #include <QTimer>
 #include <QWebEngineDownloadRequest>
@@ -103,6 +104,25 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     const auto args = app.arguments();
+    if (qEnvironmentVariableIntValue("WORKBOX_QA_PORTABLE") == 1) {
+        const QDir appDir(QCoreApplication::applicationDirPath());
+        const auto fromBundle = [&](QLibraryInfo::LibraryPath path, const QString& folder) {
+            return QDir(QLibraryInfo::path(path)).canonicalPath() == QDir(appDir.filePath(folder)).canonicalPath();
+        };
+#ifdef _WIN32
+        const auto helper = QStringLiteral("QtWebEngineProcess.exe");
+#else
+        const auto helper = QStringLiteral("QtWebEngineProcess");
+#endif
+        if (!fromBundle(QLibraryInfo::LibraryExecutablesPath, QStringLiteral(".")) ||
+            !fromBundle(QLibraryInfo::DataPath, QStringLiteral(".")) ||
+            !fromBundle(QLibraryInfo::PluginsPath, QStringLiteral("plugins")) ||
+            !fromBundle(QLibraryInfo::TranslationsPath, QStringLiteral("translations")) ||
+            !QFileInfo(appDir.filePath(helper)).isFile()) {
+            std::cerr << "Fixture bundle does not contain its own QtWebEngineProcess or data paths.\n";
+            return 10;
+        }
+    }
     bool portOk = false;
     const auto port = (args.size() == 3 || args.size() == 4) ? args[2].toInt(&portOk) : 0;
     if (!portOk || port < 1024 || port > 65535)
