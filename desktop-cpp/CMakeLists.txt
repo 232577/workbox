@@ -185,6 +185,15 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_collaboration_http.py"
                     "$<TARGET_FILE:collaboration_http_test>")
         set_tests_properties(cpp_collaboration_http_contract PROPERTIES TIMEOUT 55)
+        add_executable(office_material_readback_trial experiments/office_material_readback_trial.cpp)
+        target_link_libraries(office_material_readback_trial PRIVATE Qt6::Core Qt6::Network)
+        if(MSVC)
+            target_compile_options(office_material_readback_trial PRIVATE /utf-8 /W4 /WX)
+        endif()
+        add_test(NAME cpp_office_material_readback_trial
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_office_material_readback_trial.py"
+                    "$<TARGET_FILE:office_material_readback_trial>")
+        set_tests_properties(cpp_office_material_readback_trial PROPERTIES TIMEOUT 45)
         add_executable(delivery_transaction_bridge_test experiments/delivery_transaction_bridge_test.cpp)
         target_include_directories(delivery_transaction_bridge_test PRIVATE src)
         target_compile_features(delivery_transaction_bridge_test PRIVATE cxx_std_20)

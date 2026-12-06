@@ -76,7 +76,7 @@
 | WS07 | 首交后提交原站状态并回读 | 先成功归档再写同任务；超时先核对且不误报已完成 | tests/team_delivery/test_site_submission.py、tests/team_delivery/test_site_attempt_history.py | 隔离：Windows 看板交付、分阶段读回、防重复；持久回执绑定任务与交付事件，详情区分本机已交付与原站已确认，状态不明不重发。现用客户端及实站未接入。 |
 | WS08 | 已归档项目补同步原站 | 确认默认否并显示任务号；保留原件、首次交付时间和事件；旧材料不得补到新一轮 | tests/team_delivery/test_personal_desktop_flow.py、tests/test_original_site_projects.py | Windows 隔离验证：ZIP 经 C++ 确认、浏览器读回；普通文件通过已确认事件与逐件字节校验，拒绝改版、同大小改件和额外数据流。普通文件尚未接浏览器；均未接正式客户端或实站。 |
 | WS09 | 办公室账号配对和团队交件 | 账号和项目配对校验；取消、错账号或资料不全不上传 | tests/team_delivery/test_account_pair.py、tests/team_delivery/test_pair_guard.py | 待验收 |
-| WS10 | 团队收件上传及原件回读 | 确认收件文件与原件一致后才回写原站；两处状态独立 | tests/team_delivery/test_office_handoff.py、tests/team_delivery/test_workbox_upload.py | 隔离：部分收件、回执及并发 |
+| WS10 | 团队收件上传及原件回读 | 确认收件文件与原件一致后才回写原站；两处状态独立 | tests/team_delivery/test_office_handoff.py、tests/team_delivery/test_workbox_upload.py | Windows 隔离：协作收件、重放和并发；原件回读试验绑定任务及取件身份，逐字节确认 Word，不一致保持待核对。独立只读验证，未接办公室实站或原站回写。 |
 | WS11 | 团队页面、接收与操作历史 | 区分待处理、已核对、失联；已处理任务可查，失败有单独恢复入口 | tests/team_delivery/test_office_panel.py、tests/test_team_delivery_workspace.py | 待验收 |
 
 ## 桌面设置、安装和恢复
