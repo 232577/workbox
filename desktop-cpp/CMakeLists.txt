@@ -216,6 +216,20 @@ if(BUILD_TESTING)
 
         add_executable(project_window_test tests/project_window_test.cpp)
         target_link_libraries(project_window_test PRIVATE workbox_prototype_window Qt6::Test)
+        if(WORKBOX_CPP_SPDLOG_INCLUDE)
+            add_executable(diagnostic_window_trial experiments/diagnostic_window_trial.cpp)
+            target_compile_features(diagnostic_window_trial PRIVATE cxx_std_20)
+            target_include_directories(diagnostic_window_trial SYSTEM PRIVATE "${WORKBOX_CPP_SPDLOG_INCLUDE}")
+            target_link_libraries(diagnostic_window_trial PRIVATE workbox_prototype_window Qt6::Test)
+            if(MSVC)
+                target_compile_options(diagnostic_window_trial PRIVATE /utf-8 /W4)
+                target_compile_definitions(diagnostic_window_trial PRIVATE SPDLOG_WCHAR_FILENAMES)
+            endif()
+            add_test(NAME cpp_optional_diagnostic_window
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_diagnostic_window_trial.py"
+                        "$<TARGET_FILE:diagnostic_window_trial>")
+            set_tests_properties(cpp_optional_diagnostic_window PROPERTIES TIMEOUT 85)
+        endif()
         add_test(NAME cpp_project_window_contract
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py"
                     --test "$<TARGET_FILE:project_window_test>" --extra-projects 695 --verify-original-groups)

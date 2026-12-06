@@ -1,4 +1,5 @@
 // Local-only logging experiment; not linked into WorkBox and no user data.
+#include "diagnostic_log_event.hpp"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -39,9 +40,8 @@ spdlog::filename_t filename(const QString& path) {
 }
 
 void post(spdlog::logger& log, int operation, qint64 elapsedUs) {
-    const QJsonObject data{{"v", 1}, {"event", "board.refresh"}, {"operation", operation},
-                           {"elapsed_us", elapsedUs}, {"outcome", "ok"}};
-    const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
+    const auto bytes = workbox::diagnostics_trial::encode(
+        workbox::diagnostics_trial::Event::boardRefresh, operation, elapsedUs);
     log.info(spdlog::string_view_t(bytes.constData(), static_cast<std::size_t>(bytes.size())));
 }
 

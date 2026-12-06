@@ -85,6 +85,8 @@ Windows 隔离看板的 `cpp_optional_native_webengine_board_recovery` 同时覆
 
 `WORKBOX_CPP_SPDLOG_INCLUDE` 仅启用独立的 `diagnostic_log_trial`，默认构建不依赖 spdlog。使用 [官方 1.17.0](https://github.com/gabime/spdlog/releases/tag/v1.17.0)，源码存档按 [vcpkg 端口](https://github.com/microsoft/vcpkg/tree/master/ports/spdlog) 对应版本的 SHA512 核验，然后用 `ctest -R cpp_optional_diagnostic_logging -V` 验收。试验只写临时目录，采用异步队列的 `discard_new`，饱和时计数、不等磁盘；写错误另计。滚动文件只写限定字段的 JSONL。日志不读取用户记录，不对外发送，也不能充当交付回执。已测临时文件占用、异步写错误、滚动及结束排空；事件循环试验不等同于整套看板的点击、首屏和绘制性能，实际路径尚未接入。
 
+`cpp_optional_diagnostic_window` 在同一份 876 项匿名数据上打开生产代码所用的原型控件，比对关闭日志、正常记录、队列被测试 sink 刻意阻塞三种情况。各重复 3 轮，每轮 48 次等量字号松手操作，并轮换执行顺序。采样时钟独立于写盘，记录松手处理返回、处理事件及绘制表格视口；没有测首屏、桌面合成器延迟或交付吞吐。正常模式要求 48 对完整日志，饱和模式单独计数，不以缺失日志计算百分位。设置 `WORKBOX_CPP_DIAGNOSTIC_NATIVE=1` 用 Windows 原生显示平台复测。日志还未接入默认程序。
+
 Windows 上可运行 `python desktop-cpp/experiments/test_native_webengine_portable.py <隔离 Qt SDK> <构建目录> <新输出目录>`，用官方 `windeployqt` 备齐依赖，再移动试验包，用只有系统目录的 PATH 重跑匿名登录和看板测试。使用相对路径配置浏览器子进程、资源、插件、语言包，并核对关键文件与 SDK 散列一致。故意拿掉试验包的子进程时，由探针启动预检报错，不借用 SDK 中的程序。参考 [Qt WebEngine 部署说明](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)。试验仍使用宿主 Windows 已有的 VC 运行库，未验证干净系统、真实登录或正式安装。
 
 以现用版 v1.0.0.20261205.1 的[会话恢复](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_session_restore.py#L126-L175)和[保存账号登录](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_saved_login.py#L164-L277)用例为对照。正式客户端必须分别验证：专用数据目录跨进程恢复会话，换数据目录或登出后不误用；只有用户已经明确保存账号时才走原生登录表单；手动输入优先；超时或失败回到手动入口，迟到结果不得提交或修改看板。
