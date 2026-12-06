@@ -107,9 +107,11 @@ int exerciseQuit(const QStringList& args, std::atomic_bool& start, const Deliver
 }
 
 int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
-                         bool mismatch)
+                         const QByteArray& mode)
 {
     using namespace workbox::prototype;
+    const bool mismatch = mode == "mismatch";
+    const bool delayedEvidence = mode == "deferred";
     const auto source = fixturePath(args);
     std::promise<void> committed;
     auto readyToProbe = committed.get_future();
@@ -118,6 +120,7 @@ int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const
     auto window = createDeliveryTrialWindow(source,
         [&](auto id, std::stop_token stop) -> std::optional<DeliveryQueue::Id> {
             try {
+                if (id == 3 && delayedEvidence) throw DeliveryQueue::ReceiptUnavailable{};
                 return archive(id, stop);
             } catch (const DeliveryQueue::ReceiptUnavailable&) {
                 if (id != 3) throw;
@@ -134,7 +137,8 @@ int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const
     if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 40;
     auto* action = window->findChild<QPushButton*>("trialDeliveryAction");
     auto* notice = window->findChild<QLabel*>("trialDeliveryResult");
-    if (!action || !notice) return 41;
+    auto* recheck = window->findChild<QPushButton*>("trialDeliveryRecheck");
+    if (!action || !notice || !recheck) return 41;
     QListView* waiting = nullptr;
     QListView* done = nullptr;
     QComboBox* statusFilter = nullptr;
@@ -184,12 +188,35 @@ int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const
     const auto lastDeadline = std::chrono::steady_clock::now() + 5s;
     while (!notice->text().contains(QStringLiteral("处理中 0，")) &&
            std::chrono::steady_clock::now() < lastDeadline) QTest::qWait(10);
-    if (mismatch) {
+    if (mismatch || delayedEvidence) {
         if (card(done, 3).isValid() || !select(3) || action->isEnabled() ||
-            !notice->text().contains(QStringLiteral("待核对 1"))) return 47;
+            !recheck->isEnabled() || !notice->text().contains(QStringLiteral("待核对 1"))) return 47;
+        const auto checkOnce = [&] {
+            QTest::mouseClick(recheck, Qt::LeftButton);
+            if (recheck->isEnabled() || !select(2) || !action->isEnabled() || !select(3)) return false;
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (!recheck->isEnabled() && !card(done, 3).isValid() &&
+                   std::chrono::steady_clock::now() < deadline) QTest::qWait(10);
+            return recheck->isEnabled() || card(done, 3).isValid();
+        };
+        if (!checkOnce() || card(done, 3).isValid() || action->isEnabled() ||
+            !notice->text().contains(QStringLiteral("仍待核对"))) return 51;
+        if (delayedEvidence) {
+            // The original operation becomes readable in the disposable oracle.
+            // The UI itself never enqueues another archive or performs this write.
+            QProcess publish;
+            publish.setProgram(args[1]);
+            publish.setArguments({args[2], QStringLiteral("--worker"), args[3], args[4], QStringLiteral("3")});
+            publish.setWorkingDirectory(args[3]);
+            publish.start();
+            if (!publish.waitForFinished(5000) || publish.exitStatus() != QProcess::NormalExit ||
+                publish.exitCode() != 0) return 52;
+            if (!checkOnce() || !card(done, 3).isValid() || card(waiting, 3).isValid() ||
+                !notice->text().contains(QStringLiteral("待核对 0"))) return 53;
+        }
     } else if (!card(done, 3).isValid() || card(waiting, 3).isValid() ||
                !notice->text().contains(QStringLiteral("已核对 2"))) return 48;
-    std::cout << "proof=" << (mismatch ? "mismatch" : "verified")
+    std::cout << "proof=" << mode.constData()
               << " platform=" << QGuiApplication::platformName().toStdString() << '\n';
     return 0;
 }
@@ -400,8 +427,8 @@ int main(int argc, char** argv)
     if (ui && (exitTrial == "before" || exitTrial == "after"))
         return exerciseQuit(values, start, archive, exitTrial == "after");
     const auto proofTrial = qgetenv("WORKBOX_CPP_DELIVERY_PROOF_TRIAL");
-    if (ui && (proofTrial == "verified" || proofTrial == "mismatch"))
-        return exercisePerItemProof(values, start, archive, proofTrial == "mismatch");
+    if (ui && (proofTrial == "verified" || proofTrial == "mismatch" || proofTrial == "deferred"))
+        return exercisePerItemProof(values, start, archive, proofTrial);
     if (ui)
         return exerciseBoard(values, start, archive);
     DeliveryQueue queue(archive);

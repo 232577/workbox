@@ -160,7 +160,7 @@ def exercise(executable: Path, *, ui: bool = False, diagnostic: bool = False) ->
                                  capture_output=True,text=True,timeout=40,env=env)
         assert completed.returncode==0, (completed.returncode, completed.stdout, completed.stderr)
         proof_trial = env.get("WORKBOX_CPP_DELIVERY_PROOF_TRIAL") if ui and not diagnostic else None
-        if proof_trial in ("verified", "mismatch"):
+        if proof_trial in ("verified", "mismatch", "deferred"):
             assert re.fullmatch(rf"proof={proof_trial} platform=\w+\s*", completed.stdout), completed.stdout
             with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
                 assert conn.execute("SELECT delivered_zip_id FROM projects ORDER BY id").fetchall() == [

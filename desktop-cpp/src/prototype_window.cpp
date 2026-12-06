@@ -27,6 +27,7 @@
 #include <QStackedWidget>
 #include <QStringList>
 #include <QTableView>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -35,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <future>
 #include <map>
 #include <numeric>
 #include <unordered_map>
@@ -467,12 +469,18 @@ public:
             deliveryAction_ = new QPushButton(QStringLiteral("交付所选项目"));
             deliveryAction_->setObjectName(QStringLiteral("trialDeliveryAction"));
             sideLayout->addWidget(deliveryAction_);
+            deliveryRecheck_ = new QPushButton(QStringLiteral("重新核对所选项目"));
+            deliveryRecheck_->setObjectName(QStringLiteral("trialDeliveryRecheck"));
+            sideLayout->addWidget(deliveryRecheck_);
             deliveryNotice_ = new QLabel;
             deliveryNotice_->setObjectName(QStringLiteral("trialDeliveryResult"));
             deliveryNotice_->setTextFormat(Qt::PlainText);
             deliveryNotice_->setWordWrap(true);
             sideLayout->addWidget(deliveryNotice_);
             connect(deliveryAction_, &QPushButton::clicked, this, [this] { queueSelectedDelivery(); });
+            connect(deliveryRecheck_, &QPushButton::clicked, this, [this] { recheckSelectedDelivery(); });
+            recheckTimer_.setInterval(35);
+            connect(&recheckTimer_, &QTimer::timeout, this, [this] { finishDeliveryRecheck(); });
             deliveryTimer_.setInterval(wake == DeliveryTrialWake::poll ? 35 : 250);
             connect(&deliveryTimer_, &QTimer::timeout, this, [this] { readDeliveryResults(); });
         }
@@ -578,9 +586,18 @@ private:
     }
 
     using DeliveryClock = std::chrono::steady_clock;
-    struct PendingDelivery {
+    struct DeliveryProof {
         std::int64_t zip;
         std::int64_t afterEvent;
+        std::optional<std::int64_t> expectedEvent{};
+        bool matches(const ProjectStore& store, std::int64_t project) const
+        {
+            const auto actual = store.currentZipDeliveryEvent(project, zip, afterEvent);
+            return actual && (!expectedEvent || expectedEvent == actual);
+        }
+    };
+    struct PendingDelivery {
+        DeliveryProof proof;
         int probeAttempt;
         DeliveryClock::time_point probeStart;
     };
@@ -627,7 +644,7 @@ private:
         if (pendingDelivery_.empty()) deliveryTotals_.fill(0);
         failedDelivery_.erase(id);
         const auto probe = observeDelivery_ ? ++nextProbeAttempt_ : 0;
-        pendingDelivery_.emplace(id, PendingDelivery{proof.first, proof.second, probe, started});
+        pendingDelivery_.emplace(id, PendingDelivery{{proof.first, proof.second}, probe, started});
         observeDelivery(probe, DeliveryProbeStage::preflight, DeliveryProbeOutcome::measured, started, preflight);
         observeDelivery(probe, DeliveryProbeStage::admitted, DeliveryProbeOutcome::measured, started, enqueued);
         showDeliveryTotals();
@@ -644,7 +661,7 @@ private:
         std::optional<ProjectStore> fresh;
         std::array<int, 500> verifiedProbes{};
         std::size_t probeCount = 0;
-        int verified = 0, failed = 0, review = 0;
+        int verified = 0, failed = 0;
         for (const auto& row : results) {
             const auto attempt = pendingDelivery_.extract(row.project);
             if (!attempt.empty() && row.timing) {
@@ -667,11 +684,11 @@ private:
             if (!attempt.empty() && (row.outcome == DeliveryQueue::Outcome::committed ||
                                      row.outcome == DeliveryQueue::Outcome::awaitingVerification)) {
                 const auto reading = DeliveryClock::now();
-                const auto& info = attempt.mapped();
+                auto& info = attempt.mapped();
+                info.proof.expectedEvent = row.event;
                 try {
                     if (!fresh) fresh.emplace(source_);
-                    const auto actual = fresh->currentZipDeliveryEvent(row.project, info.zip, info.afterEvent);
-                    if (actual && (!row.event || actual == row.event)) {
+                    if (info.proof.matches(*fresh, row.project)) {
                         observeDelivery(info.probeAttempt, DeliveryProbeStage::readback, DeliveryProbeOutcome::verified,
                                         reading, DeliveryClock::now());
                         ++verified;
@@ -691,14 +708,14 @@ private:
                 failedDelivery_.insert(row.project);
                 sample(DeliveryProbeOutcome::failed);
             } else {
-                ++review;
-                unverifiedDelivery_.insert(row.project);
+                if (!attempt.empty()) unverifiedDelivery_.emplace(row.project, attempt.mapped().proof);
                 sample(DeliveryProbeOutcome::review);
             }
         }
         if (verified) {
             const auto refreshing = DeliveryClock::now();
             store_ = std::move(*fresh);
+            ++snapshotEpoch_;
             reload();
             const auto refreshed = DeliveryClock::now();
             for (std::size_t i = 0; i < probeCount; ++i)
@@ -707,7 +724,6 @@ private:
         }
         deliveryTotals_[0] += verified;
         deliveryTotals_[1] += failed;
-        deliveryTotals_[2] += review;
         showDeliveryTotals();
         if (pendingDelivery_.empty()) deliveryTimer_.stop();
         updateDetails();
@@ -715,7 +731,54 @@ private:
     void showDeliveryTotals()
     {
         deliveryNotice_->setText(QStringLiteral("后台交付：处理中 %1，已核对 %2，失败 %3，待核对 %4。")
-            .arg(pendingDelivery_.size()).arg(deliveryTotals_[0]).arg(deliveryTotals_[1]).arg(deliveryTotals_[2]));
+            .arg(pendingDelivery_.size()).arg(deliveryTotals_[0]).arg(deliveryTotals_[1]).arg(unverifiedDelivery_.size()));
+    }
+
+    std::int64_t selectedRecheckProject() const
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.size() != 1 || archivedView() || searchTimer_.isActive() || recheckResult_.valid()) return 0;
+        const auto* project = model_->projectAt(rows.first().row());
+        return project && !project->blocked && unverifiedDelivery_.contains(project->id) ? project->id : 0;
+    }
+
+    void recheckSelectedDelivery()
+    {
+        const auto id = selectedRecheckProject();
+        if (!id) return;
+        const auto proof = unverifiedDelivery_.at(id);
+        // packaged_task's future never waits on destruction. The pool job owns
+        // only immutable proof and path data, not this window.
+        auto task = std::make_shared<std::packaged_task<std::unique_ptr<ProjectStore>()>>(
+            [source = source_, id, proof]() -> std::unique_ptr<ProjectStore> {
+                auto readOnly = std::make_unique<ProjectStore>(source);
+                return proof.matches(*readOnly, id) ? std::move(readOnly) : nullptr;
+            });
+        recheckResult_ = task->get_future();
+        recheckProject_ = id;
+        recheckEpoch_ = snapshotEpoch_;
+        QThreadPool::globalInstance()->start([task] { (*task)(); });
+        recheckTimer_.start();
+        updateDetails();
+    }
+
+    void finishDeliveryRecheck()
+    {
+        using namespace std::chrono_literals;
+        if (recheckResult_.wait_for(0ms) != std::future_status::ready) return;
+        recheckTimer_.stop();
+        std::unique_ptr<ProjectStore> verified;
+        try { verified = recheckResult_.get(); } catch (const std::exception&) {}
+        if (verified && snapshotEpoch_ == recheckEpoch_ && unverifiedDelivery_.erase(recheckProject_)) {
+            store_ = std::move(*verified);
+            ++snapshotEpoch_;
+            ++deliveryTotals_[0];
+            reload();
+            showDeliveryTotals();
+        } else {
+            deliveryNotice_->setText(QStringLiteral("仍待核对，未重新交付。"));
+        }
+        updateDetails();
     }
 
     void applyFontScale(int percent, bool persist)
@@ -971,6 +1034,7 @@ private:
         archiveAction_->setText(archivedView() ? QStringLiteral("恢复所选项目") : QStringLiteral("归档所选项目"));
         archiveAction_->setEnabled(false);
         if (deliveryAction_) deliveryAction_->setEnabled(selectedDeliveryProject() != nullptr);
+        if (deliveryRecheck_) deliveryRecheck_->setEnabled(selectedRecheckProject() != 0);
         if (rows.isEmpty()) {
             details_->setText(QStringLiteral("选择项目查看摘要。按 Ctrl 或 Shift 可选择多项。"));
             return;
@@ -1114,9 +1178,14 @@ private:
     DeliveryTrialObserver observeDelivery_;
     int nextProbeAttempt_ = 0;
     std::unordered_map<std::int64_t, PendingDelivery> pendingDelivery_;
-    std::unordered_set<std::int64_t> failedDelivery_, unverifiedDelivery_;
-    std::array<int, 3> deliveryTotals_{};
+    std::unordered_set<std::int64_t> failedDelivery_;
+    std::unordered_map<std::int64_t, DeliveryProof> unverifiedDelivery_;
+    std::array<int, 2> deliveryTotals_{};
     QTimer deliveryTimer_;
+    QTimer recheckTimer_;
+    std::future<std::unique_ptr<ProjectStore>> recheckResult_;
+    std::int64_t recheckProject_{};
+    std::uint64_t snapshotEpoch_{}, recheckEpoch_{};
     QTimer searchTimer_;
     QSettings settings_{QSettings::IniFormat, QSettings::UserScope,
                         QStringLiteral("WorkBox"), QStringLiteral("CppPrototype")};
@@ -1144,6 +1213,7 @@ private:
     QPushButton* apply_{};
     QPushButton* archiveAction_{};
     QPushButton* deliveryAction_{};
+    QPushButton* deliveryRecheck_{};
     QLabel* deliveryNotice_{};
     QLabel* message_{};
 };
