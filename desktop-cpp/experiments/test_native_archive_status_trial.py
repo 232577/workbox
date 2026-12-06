@@ -13,6 +13,49 @@ from threading import Thread
 from uuid import uuid4
 
 from delivery_transaction_reference import marker_name, readback, test_snapshot as make_snapshot, worker
+from workbox.projects.original_site import OriginalSiteProjects
+from workbox.team_delivery.contracts import Account, Stage, Task
+
+
+def prepare_supplement(root, token, box, case):
+    """Keep the incumbent confirmation gate independent of the native browser."""
+    # Remove the synthetic association before the first archive, just as for
+    # a user's project delivered before its site task was discovered.
+    with box.db.connect() as db:
+        db.execute("DELETE FROM original_site_bindings WHERE project_id=3")
+    event = worker(root, token, 3)["event"]
+    account = Account("fixture-account", "Anonymous", "material", "fixture-browser", "fixture-account")
+    task = Task("301", "Anonymous reference ZIP 3", account.id, Stage.WORKING, "fixture-revision")
+    site = OriginalSiteProjects(box.db, box.workspaces)
+    assert readback(root, token, 3)=={"project":3,"event":event,"site_pending":False}
+    assert site.bind_existing(account, task, 3, confirmed=True)==3
+    preview=site.preview_delivery_sync(3, account, task)
+    assert preview.event_id==event
+    if case=="supplement-unconfirmed":
+        try:
+            site.queue_existing_delivery(3, account, task, expected_event_id=event)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("default confirmation must not queue")
+    else:
+        assert site.queue_existing_delivery(
+            3, account, task, expected_event_id=event, confirmed=True
+        ).event_id==event
+        if case=="supplement-revised":
+            with box.db.connect() as db:
+                db.execute("UPDATE original_site_bindings SET revision='new-fixture-revision' WHERE project_id=3")
+    return event
+
+
+def archive_snapshot(database, event):
+    with closing(sqlite3.connect(database)) as db:
+        events=db.execute("SELECT * FROM delivery_events ORDER BY id").fetchall()
+        archived,=db.execute("SELECT archive_path FROM delivery_events WHERE id=?", (event,)).fetchone()
+        delivered=db.execute("SELECT delivered_at,delivered_zip_id FROM projects WHERE id=3").fetchone()
+        artifact=Path(archived)
+        archives=tuple(sorted(p.name for p in artifact.parent.iterdir() if p.suffix.lower()==".zip"))
+        return events,delivered,artifact.read_bytes(),archives
 
 
 def scenario(tool, case, expected, sent, board=None):
@@ -20,13 +63,16 @@ def scenario(tool, case, expected, sent, board=None):
         root=Path(folder).resolve(strict=True)
         token=uuid4().hex
         (root / marker_name).write_text(token,encoding="ascii")
-        _, ids=make_snapshot(root)
+        box, ids=make_snapshot(root)
         database=root/"fixture.sqlite3"
         if case=="returned":
             with closing(sqlite3.connect(database)) as db,db:
                 db.execute("UPDATE original_site_bindings SET round=2,return_revision=revision,stage='预审退回' WHERE project_id=3")
-        event=2 if board else 1 if case=="no-archive" else worker(root,token,3)["event"]
-        if case!="no-archive" and not board:
+        supplement=case.startswith("supplement-")
+        event=(prepare_supplement(root,token,box,case) if supplement else
+               2 if board else 1 if case=="no-archive" else worker(root,token,3)["event"])
+        before=archive_snapshot(database,event) if supplement else None
+        if case not in ("no-archive","supplement-unconfirmed") and not board:
             assert readback(root,token,3)["site_pending"]
         identity={"id":"301","account":"fixture-account","owner":"fixture-account",
                   "title":"Anonymous reference ZIP 3","revision":"fixture-revision"}
@@ -119,10 +165,11 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
                         assert output.stdout.strip()==(expected[run] if isinstance(expected,tuple) else expected), output
                 assert len(posts)==sent, posts
                 assert (root/"archive-status-attempt.json").exists()==(sent==1 or case=="wrong-page")
-                assert (bool(reads))==(case!="no-archive")
+                assert (bool(reads))==(case not in ("no-archive","supplement-unconfirmed","supplement-revised"))
                 assert len(starts)==(1 if case in ("ready-lost","start-unchanged","returned","revoke-between") else 0)
                 result=root/"archive-status-result.json"
-                if case in ("success","ready-lost","lost-applied","returned","lost-unchanged","wrong-page"):
+                if case in ("success","ready-lost","lost-applied","returned","lost-unchanged","wrong-page",
+                            "supplement-confirmed"):
                     assert json.loads(result.read_bytes())=={
                         "identity":identity,"project":3,"event":str(event),"zip":str(ids[3]),
                         "round":"2" if case=="returned" else "1",
@@ -131,6 +178,10 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
                     assert not result.exists()
                 if starts and posts:
                     assert reads.index("working")>reads.index("ready" if case=="ready-lost" else "returned")
+                if supplement:
+                    after=archive_snapshot(database,event)
+                    assert after==before, (case, after[0]==before[0], after[1]==before[1],
+                                          after[2]==before[2], after[3]==before[3])
             finally:
                 server.shutdown()
                 t.join()
@@ -146,6 +197,9 @@ if __name__=="__main__":
                                  ("wrong-page","pending",0),("revoked-after-read","refused",0),
                                  ("ready-lost","verified",1),("start-unchanged","pending",0),
                                  ("revoke-between",("pending","refused"),0),
-                                 ("returned","verified",1),("returned-old","refused",0)):
+                                 ("returned","verified",1),("returned-old","refused",0),
+                                 ("supplement-confirmed","verified",1),
+                                 ("supplement-unconfirmed","refused",0),
+                                 ("supplement-revised","refused",0)):
         scenario(Path(sys.argv[1]).resolve(strict=True),name,expected,posts)
-    print("Real isolated ZIP linked to Windows browser: eleven cases including two-stage readback.")
+    print("Real isolated ZIP linked to Windows browser: fourteen cases including supplemental confirmation.")

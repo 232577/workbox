@@ -74,7 +74,7 @@
 | WS05 | 导入看板、任务绑定及重放 | 账号＋任务号防同名串单；已建项目不重复；恢复登记失败 | tests/test_original_site_projects.py、tests/test_site_task_project_import.py | 隔离：同一 Windows 看板刷新、重复导入和账号变化，不含正式网页 |
 | WS06 | 改派、同名冲突、解绑及任务改版 | 区分更名和新轮次；必须重新核对身份，不能自动绑错 | tests/test_original_site_projects.py、tests/team_delivery/test_account_pair.py | 待验收 |
 | WS07 | 首交后提交原站状态并回读 | 先成功归档再写同任务；超时先核对且不误报已完成 | tests/team_delivery/test_site_submission.py、tests/team_delivery/test_site_attempt_history.py | 隔离：Windows 看板交付、分阶段读回、防重复；持久回执绑定任务与交付事件，详情区分本机已交付与原站已确认，状态不明不重发。现用客户端及实站未接入。 |
-| WS08 | 已归档项目补同步原站 | 确认默认否并显示任务号；保留原件、首次交付时间和事件；旧材料不得补到新一轮 | tests/team_delivery/test_personal_desktop_flow.py、tests/test_original_site_projects.py | 待验收 |
+| WS08 | 已归档项目补同步原站 | 确认默认否并显示任务号；保留原件、首次交付时间和事件；旧材料不得补到新一轮 | tests/team_delivery/test_personal_desktop_flow.py、tests/test_original_site_projects.py | 部分隔离验证：沿用 Python 确认及排队规则，验证 Windows C++ 浏览器读回；未确认或任务改版不发送，原归档不变。C++ 确认入口和实站待验收。 |
 | WS09 | 办公室账号配对和团队交件 | 账号和项目配对校验；取消、错账号或资料不全不上传 | tests/team_delivery/test_account_pair.py、tests/team_delivery/test_pair_guard.py | 待验收 |
 | WS10 | 团队收件上传及原件回读 | 确认收件文件与原件一致后才回写原站；两处状态独立 | tests/team_delivery/test_office_handoff.py、tests/team_delivery/test_workbox_upload.py | 隔离：部分收件、回执及并发 |
 | WS11 | 团队页面、接收与操作历史 | 区分待处理、已核对、失联；已处理任务可查，失败有单独恢复入口 | tests/team_delivery/test_office_panel.py、tests/test_team_delivery_workspace.py | 待验收 |
