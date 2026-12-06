@@ -79,6 +79,8 @@ Windows 隔离看板的 `cpp_optional_native_webengine_board_recovery` 同时覆
 
 匿名新任务只在副本试验中先提交项目和绑定，再尝试创建目录。目录被其他文件或未经登记的目录占用时不会覆盖或认领；解除占用后可用同一项目编号重试，即使两个进程同时重试也只登记一个目录。该试验只采用固定匿名任务及临时目录命名，不代替正式目录规则；在创建目录后、登记写库前中断所留下的未登记目录仍需核对。
 
+用原型的 Qt 项目窗分别打开补目录前后的匿名快照：项目在清单、看板各出现一次，切换视图和窗口内刷新不丢选择，已有项目仍可查询。绑定详情显示“工作目录待建立”或“工作目录已登记”，仅陈述数据库登记，不保证路径当前可读；没有工作目录表的旧库不显示未经证实的状态。窗口内更新只改内存快照，并非实时导入或写回。Windows 实际窗口可设 `WORKBOX_CPP_IDENTITY_NATIVE=1` 执行相同专项；服务器默认是离屏测试。
+
 Windows 上可运行 `python desktop-cpp/experiments/test_native_webengine_portable.py <隔离 Qt SDK> <构建目录> <新输出目录>`，用官方 `windeployqt` 备齐依赖，再移动试验包，用只有系统目录的 PATH 重跑匿名登录和看板测试。使用相对路径配置浏览器子进程、资源、插件、语言包，并核对关键文件与 SDK 散列一致。故意拿掉试验包的子进程时，由探针启动预检报错，不借用 SDK 中的程序。参考 [Qt WebEngine 部署说明](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)。试验仍使用宿主 Windows 已有的 VC 运行库，未验证干净系统、真实登录或正式安装。
 
 以现用版 v1.0.0.20261205.1 的[会话恢复](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_session_restore.py#L126-L175)和[保存账号登录](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_saved_login.py#L164-L277)用例为对照。正式客户端必须分别验证：专用数据目录跨进程恢复会话，换数据目录或登出后不误用；只有用户已经明确保存账号时才走原生登录表单；手动输入优先；超时或失败回到手动入口，迟到结果不得提交或修改看板。

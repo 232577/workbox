@@ -886,6 +886,9 @@ private:
             const auto& binding = *project.originalSiteBinding;
             details.append(QStringLiteral("这是家任务编号  %1").arg(decode(binding.taskId)));
             details.append(QStringLiteral("绑定账号  %1").arg(decode(binding.accountUsername)));
+            if (binding.workspaceRegistered.has_value())
+                details.append(*binding.workspaceRegistered ? QStringLiteral("工作目录已登记")
+                                                            : QStringLiteral("工作目录待建立"));
         }
         if (project.originalSiteBatch) {
             const auto& batch = *project.originalSiteBatch;

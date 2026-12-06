@@ -611,6 +611,53 @@ void testCollaborationState(const std::filesystem::path& source, const QString& 
     check(window->grab().save(screenshot), "Unable to capture actual collaboration detail.");
 }
 
+void testImportedWorkspace(const std::filesystem::path& source, bool registered)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    if (QGuiApplication::platformName() == QStringLiteral("windows"))
+        check(QTest::qWaitForWindowExposed(window.get()), "The native window was not exposed.");
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    search.setText(QStringLiteral("Anonymous import retry"));
+    QTest::qWait(260);
+    check(table.model()->rowCount() == 1, "The imported task must be displayed once.");
+    clickProject(table, 0, Qt::NoModifier);
+    const auto directory = registered ? QStringLiteral("工作目录已登记") : QStringLiteral("工作目录待建立");
+    const auto showsState = [&] {
+        for (const auto* label : window->findChildren<QLabel*>()) {
+            const auto lines = label->text().split(u'\n');
+            if (lines.contains(QStringLiteral("这是家任务编号  991001")) && lines.contains(directory))
+                return true;
+        }
+        return false;
+    };
+    check(showsState(), "The selected project has the wrong task or directory state.");
+    auto& layout = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    layout.setCurrentIndex(1);
+    auto& lane = control<QListView>(*window, QStringLiteral("待开发列"));
+    const auto card = lane.model()->index(1, 0);
+    check(lane.model()->rowCount() == 2 &&
+              !lane.model()->index(0, 0).flags().testFlag(Qt::ItemIsSelectable) &&
+              card.data().toString() == QStringLiteral("Anonymous import retry"),
+          "The imported task must be displayed once on the board.");
+    check(!lane.visualRect(card).isEmpty(), "The imported card is not visible.");
+    QTest::mouseClick(lane.viewport(), Qt::LeftButton, Qt::NoModifier, lane.visualRect(card).center());
+    layout.setCurrentIndex(0);
+    check(table.selectionModel()->selectedRows().size() == 1 && showsState(),
+          "Changing the project view lost the current task.");
+    auto* apply = window->findChild<QPushButton*>();
+    check(apply && apply->isEnabled(), "The private snapshot cannot exercise the refresh contract.");
+    QTest::mouseClick(apply, Qt::LeftButton);
+    check(table.model()->rowCount() == 1 && table.selectionModel()->selectedRows().size() == 1 && showsState(),
+          "Local refresh lost or duplicated the imported task.");
+    search.setText(QStringLiteral("Old local title"));
+    QTest::qWait(260);
+    check(table.model()->rowCount() == 1, "The existing project disappeared.");
+    std::cout << "Workspace state and selection checked through "
+              << QGuiApplication::platformName().toStdString() << " Qt window\n";
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -621,6 +668,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 4 && app.arguments().at(1) == QStringLiteral("--imported-workspace-contract")) {
+            testImportedWorkspace(nativePath(app.arguments().at(2)), app.arguments().at(3) == QStringLiteral("registered"));
+            return 0;
+        }
         if (app.arguments().size() == 5 && app.arguments().at(1) == QStringLiteral("--collaboration-state-contract")) {
             testCollaborationState(nativePath(app.arguments().at(2)), app.arguments().at(3), app.arguments().at(4));
             return 0;

@@ -22,6 +22,7 @@ enum class SyncState { absent, pending, applied, review };
 struct OriginalSiteBinding {
     std::string taskId;
     std::string accountUsername;
+    std::optional<bool> workspaceRegistered{};
 };
 
 struct OriginalSiteBatch {

@@ -15,7 +15,7 @@ from create_fixture import create_fixture
 from workbox.storage.workspace_manager import SCHEMA as WORKSPACE_SCHEMA
 
 
-def run(probe):
+def run(probe, board=None):
     with tempfile.TemporaryDirectory(prefix="wb-identity-") as directory:
         # Resolve Windows 8.3 aliases (as used by hosted runners) before passing
         # the fixture to Qt, which canonicalizes its own temp directory.
@@ -222,6 +222,19 @@ def run(probe):
         path = root / f"fixture-project-{next_id}"
         path.write_bytes(b"unrelated file")
         creation("directory-pending")
+        def show_board(state):
+            if board is None:
+                return
+            gui_env = {**env, "QT_QPA_PLATFORM": "windows" if os.name == "nt" and
+                       env.get("WORKBOX_CPP_IDENTITY_NATIVE") == "1" else "offscreen"}
+            saved = hashlib.sha256(copy.read_bytes()).digest()
+            result = subprocess.run([board, "--imported-workspace-contract", copy, state],
+                                    env=gui_env, capture_output=True, timeout=15)
+            assert result.returncode == 0, result
+            print(result.stdout.decode().strip())
+            assert hashlib.sha256(copy.read_bytes()).digest() == saved
+
+        show_board("pending")
         assert path.read_bytes() == b"unrelated file"
         with closing(sqlite3.connect(copy)) as db:
             assert db.execute("SELECT project_id FROM original_site_bindings "
@@ -244,6 +257,7 @@ def run(probe):
         generated.write_bytes(b"keep completed work")
         final_hash = hashlib.sha256(copy.read_bytes()).digest()
         creation("ready")
+        show_board("registered")
         assert generated.read_bytes() == b"keep completed work"
         assert hashlib.sha256(copy.read_bytes()).digest() == final_hash
         with closing(sqlite3.connect(copy)) as db:
@@ -259,4 +273,4 @@ def run(probe):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    run(*sys.argv[1:])

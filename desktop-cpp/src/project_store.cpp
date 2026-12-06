@@ -435,13 +435,23 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
     )sql");
     if (bindingView.next()) {
         // Bindings do not change during this prototype's private snapshot session.
-        Statement bindings(snapshot, R"sql(
+        Statement workspaceTable(snapshot, R"sql(
+            SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_workspaces'
+        )sql");
+        const bool hasWorkspaceTable = workspaceTable.next();
+        Statement bindings(snapshot, hasWorkspaceTable ? R"sql(
+            SELECT active_project_id, task_id, account_username,
+                   EXISTS (SELECT 1 FROM project_workspaces w WHERE w.project_id=b.active_project_id)
+            FROM original_site_active_projects b
+            WHERE task_id<>'' AND account_username<>''
+        )sql" : R"sql(
             SELECT active_project_id, task_id, account_username FROM original_site_active_projects
             WHERE task_id<>'' AND account_username<>''
         )sql");
         while (bindings.next()) {
             originalSiteBindings_.emplace(bindings.integer(0),
-                                          OriginalSiteBinding{bindings.text(1), bindings.text(2)});
+                OriginalSiteBinding{bindings.text(1), bindings.text(2),
+                    hasWorkspaceTable ? std::optional{bindings.integer(3) != 0} : std::nullopt});
         }
         // Older snapshots can expose task bindings without any site-batch metadata.
         Statement columns(snapshot, "PRAGMA table_info(original_site_active_projects)");

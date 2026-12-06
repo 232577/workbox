@@ -194,7 +194,7 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME cpp_original_site_existing_identity
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_original_site_identity_trial.py"
-                    "$<TARGET_FILE:original_site_identity_trial>")
+                    "$<TARGET_FILE:original_site_identity_trial>" "$<TARGET_FILE:project_window_test>")
         set_tests_properties(cpp_original_site_existing_identity PROPERTIES TIMEOUT 85)
 
         add_executable(project_window_test tests/project_window_test.cpp)
