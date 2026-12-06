@@ -1,0 +1,419 @@
+"""Generate an anonymous, real WorkBox-schema database for the native prototype."""
+
+import argparse
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from workbox.projects.database import Database
+
+
+def create_fixture(path: Path, extra_projects: int = 0) -> None:
+    with path.open("xb"):
+        pass
+    db = Database(path)
+    with db.connect() as connection:
+        connection.execute("INSERT INTO batches(id,name) VALUES (1,'Sample 测试批次')")
+        connection.execute("INSERT INTO messages(id,batch_id,raw_text) VALUES (1,1,'匿名原型数据')")
+        projects = [
+            (1, "匿名测试_Alpha", "待开发", 0),
+            (2, "匿名测试百分比%", "开发中", 1),
+            (3, "匿名测试待交件", "待交付", 0),
+            (4, "匿名测试已交件", "已交付", 0),
+            (5, "匿名已归档", "待开发", 0),
+            (6, "匿名已删除", "待开发", 0),
+            (7, "匿名已合并", "待开发", 0),
+            (8, "匿名等待恢复", "待开发", 0),
+        ]
+        states = ("待开发", "开发中", "待交付", "已交付")
+        projects.extend(
+            (number, f"匿名基准项目 {number:04}", states[number % 4], 0)
+            for number in range(9, 9 + extra_projects)
+        )
+        connection.executemany(
+            "INSERT INTO projects(id,message_id,batch_id,name,status,urgent) VALUES (?,1,1,?,?,?)",
+            projects,
+        )
+        connection.execute("""INSERT INTO project_details(project_id,notes,due_date,archived_at) VALUES
+            (1,'review note','2026-12-20',NULL),
+            (3,'','2026-12-10',NULL),
+            (5,'',NULL,'2026-11-01T00:00:00Z')""")
+        connection.execute("INSERT INTO project_deletions(project_id) VALUES (6)")
+        connection.execute("""INSERT INTO project_merges(source_id,target_id,operation_id,snapshot_json)
+            VALUES (7,1,'prototype-merge','{}')""")
+        connection.executemany("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage) VALUES (?,?,?,?,?,?)""",
+            [("fixture-merged", "207", 7, "匿名已合并", "fixture-r1", "进行中"),
+             ("fixture-material", "202", 3, "匿名测试待交件", "fixture-r2", "进行中"),
+             ("fixture-conflict", "204", 4, "匿名测试已交件", "fixture-r3", "已完成")])
+        connection.execute("INSERT INTO site_task_project_links VALUES ('404',4)")
+        connection.execute("""INSERT INTO project_change_blocks
+            VALUES (8,'prototype-recovery','待恢复匿名目录')""")
+        connection.executemany(
+            """INSERT INTO zips(id,project_id,path,filename,size,sha256,mtime_ns)
+               VALUES (?,4,?,'Fixture_SHARED.zip',1,?,0)""",
+            [(1, "prototype-copy-a.zip", "a" * 64), (2, "prototype-copy-b.zip", "b" * 64)],
+        )
+        connection.execute("""UPDATE projects SET delivered_at='2026-11-01T01:00:00Z',
+            delivered_zip_id=1 WHERE id=4""")
+        connection.execute("""INSERT INTO delivery_events(project_id,project_name,batch_name,kind,zip_id,archive_path)
+            VALUES (4,'匿名测试已交件','Sample 测试批次','manual-zip',1,'fixture-archive.zip')""")
+
+
+def verify_round_trip(source: Path) -> None:
+    """Compare native restart checkpoints with the existing Python status workflow."""
+    expected = source.with_name("python-parity.db")
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(expected)) as copy:
+        original.backup(copy)
+    python_store = Database(expected)
+    python_store.bulk_update_projects([1, 3], status="开发中", confirmed_delivered_ids=[])
+    python_store.bulk_update_projects([1, 4], status="待交付", confirmed_delivered_ids=[4])
+
+    # Compare the complete logical database, not file layout or the clock time
+    # at which the two processes committed. Only the three edited rows differ in time.
+    def snapshot(connection: sqlite3.Connection) -> list[str]:
+        connection.execute("UPDATE projects SET updated_at=created_at WHERE id IN (1,3,4)")
+        return list(connection.iterdump())
+
+    for folder in ("native-trial-checkpoint", "native-trial-rollback"):
+        checkpoint = source.parent / folder / "workbox-trial.db"
+        # Use the production Python reader to reopen a disposable native save.
+        if not checkpoint.is_file():
+            raise AssertionError(f"Missing native checkpoint: {folder}")
+        # Compare before the Python constructor can repair or migrate a missing object.
+        with closing(sqlite3.connect(checkpoint)) as actual, closing(sqlite3.connect(expected)) as baseline:
+            if actual.execute("PRAGMA user_version").fetchone() != baseline.execute("PRAGMA user_version").fetchone():
+                raise AssertionError(f"Database version did not survive the native checkpoint: {folder}")
+            if actual.execute("PRAGMA integrity_check").fetchall()[0][0] != "ok":
+                raise AssertionError(f"Integrity check failed: {folder}")
+            if actual.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise AssertionError(f"Foreign keys did not survive the native checkpoint: {folder}")
+            # Normalize in independent in-memory copies; leave saved bytes intact.
+            with closing(sqlite3.connect(":memory:")) as actual_memory, closing(
+                sqlite3.connect(":memory:")
+            ) as baseline_memory:
+                actual.backup(actual_memory)
+                baseline.backup(baseline_memory)
+                if snapshot(actual_memory) != snapshot(baseline_memory):
+                    raise AssertionError(f"Python and C++ disagree on the saved schema or rows: {folder}")
+        with Database(checkpoint).connect() as reopened:
+            if reopened.execute("SELECT status FROM projects WHERE id = 4").fetchone()[0] != "待交付":
+                raise AssertionError(f"Python could not read the saved project status: {folder}")
+
+
+def verify_archive_round_trip(source: Path) -> None:
+    expected = source.with_name("python-archive-parity.db")
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(expected)) as backup:
+        original.backup(backup)
+    legacy = Database(expected)
+    legacy.bulk_update_projects([2, 4, 5], archived=True)
+    legacy.bulk_update_projects([4], archived=False)
+    actual = source.parent / "native-trial-archive" / "workbox-trial.db"
+    assert actual.is_file()
+    dumps = []
+    for file in (expected, actual):
+        with closing(sqlite3.connect(file)) as on_disk, closing(sqlite3.connect(":memory:")) as transient:
+            assert on_disk.execute("PRAGMA foreign_key_check").fetchone() is None
+            on_disk.backup(transient)
+            # Only the new archival timestamp differs between processes.
+            transient.execute(
+                "UPDATE project_details SET archived_at='normalized' "
+                "WHERE project_id=2 AND archived_at IS NOT NULL"
+            )
+            dumps.append(list(transient.iterdump()))
+    assert dumps[0] == dumps[1], "Archive/restore data or delivery history changed unexpectedly"
+
+
+def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
+             verify_original_groups: bool = False) -> None:
+    with TemporaryDirectory(prefix="workbox-cpp-") as folder:
+        source = Path(folder) / "匿名项目.db"
+        create_fixture(source, extra_projects)
+        incompatible = Path(folder) / "incompatible.db"
+        with closing(sqlite3.connect(incompatible)) as db:
+            db.execute("PRAGMA user_version=1")
+        legacy = Path(folder) / "legacy.db"
+        with closing(sqlite3.connect(source)) as current, closing(sqlite3.connect(legacy)) as db:
+            current.backup(db)
+            db.execute("DROP VIEW original_site_active_projects")
+        arguments = [str(executable), str(source), str(incompatible), str(legacy)]
+        if verify_native_save:
+            broken = source.with_name("broken-association.db")
+            with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(broken)) as copy:
+                original.backup(copy)
+                copy.execute("PRAGMA foreign_keys=OFF")
+                with copy:
+                    copy.execute("UPDATE projects SET batch_id=912345 WHERE id=1")
+                assert copy.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+                assert copy.execute("PRAGMA foreign_key_check").fetchone() is not None
+            v0 = source.with_name("unversioned-readable.db")
+            future = source.with_name("future-version.db")
+            for db_path, version in ((v0, 0), (future, 2)):
+                with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(db_path)) as copy:
+                    original.backup(copy)
+                    copy.execute(f"PRAGMA user_version={version}")
+            arguments.extend(map(str, (broken, v0, future)))
+        before = sha256(source.read_bytes()).digest()
+        guarded = {path: sha256(path.read_bytes()).digest() for path in (v0, future)} if verify_native_save else {}
+        subprocess.run(arguments, check=True)
+        if any(sha256(path.read_bytes()).digest() != digest for path, digest in guarded.items()):
+            raise AssertionError("The prototype modified a read-only compatibility fixture.")
+        if sha256(source.read_bytes()).digest() != before:
+            raise AssertionError("The prototype modified its input database.")
+        if verify_native_save:
+            verify_round_trip(source)
+            verify_archive_round_trip(source)
+            exercise_receipt_contract(executable, source.parent)
+            exercise_zip_preflight_contract(executable, source.parent)
+        if verify_native_save or verify_original_groups:
+            exercise_original_batch_contract(executable, source.parent)
+        if verify_original_groups:
+            exercise_urgency_contract(executable, source.parent)
+            exercise_registered_materials(executable, source.parent)
+            exercise_receipt_lane_contract(executable, source.parent)
+            exercise_scrolled_lane_contract(executable, source.parent)
+            exercise_collaboration_status_contract(executable, source.parent)
+            stress = source.with_name("scroll-and-font-876.db")
+            create_fixture(stress, 871)
+            stress_before = sha256(stress.read_bytes()).digest()
+            subprocess.run([str(executable), "--render-timing-contract", str(stress)], check=True)
+            assert sha256(stress.read_bytes()).digest() == stress_before
+
+
+def exercise_registered_materials(executable: Path, folder: Path) -> None:
+    source = folder / "registered-materials.db"
+    create_fixture(source)
+    from workbox.storage.workspace_manager import SCHEMA
+    evidence = folder / "anonymous-evidence.txt"
+    evidence.write_bytes(b"isolated approved record")
+    file_hash = sha256(evidence.read_bytes()).hexdigest()
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript(SCHEMA)
+        db.execute("UPDATE projects SET name='Anonymous title' WHERE id IN (1,3,4)")
+        db.executemany(
+            "INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns) VALUES(?,?,?,?,?,?,0)",
+            [(3, str(evidence), str(evidence), "anonymous-evidence.txt", evidence.stat().st_size, file_hash),
+             (4, str(evidence), str(folder / "item.docx"), "anonymous-other.docx", 42, "f" * 64),
+             (3, str(evidence), str(folder / "broken.docx"), "../broken.docx", 42, "f" * 64)],
+        )
+        db.execute("INSERT INTO zips(id,project_id,path,filename,size,sha256,mtime_ns) VALUES(9,3,?,'anonymous.zip',9,?,0)",
+                   (str(folder / "anonymous.zip"), "d" * 64))
+        assert db.execute("SELECT project_id FROM zip_project_links WHERE zip_id=9").fetchone() == (3,)
+        db.execute("UPDATE zips SET project_id=NULL WHERE project_id=4")
+    original = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--registered-materials-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == original
+    assert sha256(evidence.read_bytes()).hexdigest() == file_hash
+
+
+def exercise_zip_preflight_contract(executable: Path, folder: Path) -> None:
+    source = folder / "zip-delivery-preflight.db"
+    allowed = folder / "delivery-allowed"
+    allowed.mkdir()
+    create_fixture(source, 12)
+    actual = []
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE projects SET status='待交付' WHERE id IN (1,2,3,5,8,10,13,14)")
+        db.execute("""CREATE TABLE IF NOT EXISTS project_workspaces (
+            project_id INTEGER PRIMARY KEY REFERENCES projects(id), path TEXT NOT NULL UNIQUE,
+            group_path TEXT NOT NULL, batch_id INTEGER NOT NULL REFERENCES batches(id))""")
+        db.execute("INSERT INTO project_workspaces VALUES (10,?,?,1)", (str(allowed / "work"), str(allowed)))
+        for row, project, file, make in [
+            (11, 1, allowed / "valid.zip", True),
+            (12, 1, allowed / "review.zip", True),
+            (13, 1, allowed / "missing.zip", False),
+            (21, 2, allowed / "choice-a.zip", True),
+            (22, 2, allowed / "choice-b.ZIP", True),
+            (31, 3, folder / "outside.zip", True),
+            (41, 14, allowed / "replaced.zip", True),
+        ]:
+            if make:
+                with ZipFile(file, "x") as archive:
+                    archive.writestr("anonymous.txt", "anonymous isolated delivery contract")
+                actual.append(file)
+            raw = file.read_bytes() if make else b"missing"
+            size = len(raw) + (row == 41)
+            db.execute("""INSERT INTO zips(id,project_id,path,filename,size,sha256,mtime_ns)
+                          VALUES(?,?,?,?,?,?,0)""",
+                       (row, project, str(file), file.name, size, sha256(raw).hexdigest()))
+        db.execute("""INSERT INTO zip_bundles(zip_id,member_names,match_state,reason)
+                      VALUES(12,'[]','needs-review','anonymous ambiguity')""")
+    alternate = allowed / "same-size-replacement.zip"
+    with ZipFile(alternate, "x") as archive:
+        archive.writestr("anonymous.txt", "anonymous isolated delivery contracx")
+    assert alternate.stat().st_size == (allowed / "valid.zip").stat().st_size
+    actual.append(alternate)
+    before = {file: sha256(file.read_bytes()).digest() for file in [source, *actual]}
+    selected_hash = sha256((allowed / "valid.zip").read_bytes()).hexdigest()
+    subprocess.run([str(executable), "--zip-preflight-contract", str(source), str(allowed), selected_hash], check=True)
+    assert all(sha256(file.read_bytes()).digest() == digest for file, digest in before.items())
+
+
+def exercise_original_batch_contract(executable: Path, folder: Path) -> None:
+    source = folder / "original-batch.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE original_site_bindings SET source_batch_id='orig-61', "
+                   "source_batch_name='同名批次' WHERE task_id IN ('202','207')")
+        db.execute("UPDATE projects SET status='已交付' WHERE id=5")
+        db.executemany("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage,source_batch_id,source_batch_name)
+            VALUES ('fixture-batch',?,?,?,?,?,?,?)""", [
+            ("205", 5, "匿名已归档", "fixture-archived", "已完成", "orig-61", "同名批次"),
+            ("208", 8, "匿名等待恢复", "fixture-other", "进行中", "orig-64", "同名批次"),
+            ("209", 2, "匿名测试百分比%", "fixture-name-only", "进行中", "", "同名批次"),
+        ])
+    deleted, restored = folder / "original-deleted.db", folder / "original-restored.db"
+    with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(deleted)) as copy:
+        db.backup(copy)
+        with copy:
+            copy.execute("INSERT INTO project_deletions(project_id) VALUES(3)")
+    with closing(sqlite3.connect(deleted)) as db, closing(sqlite3.connect(restored)) as copy:
+        db.backup(copy)
+        with copy:
+            copy.execute("DELETE FROM project_deletions WHERE project_id=3")
+    snapshots = {file: sha256(file.read_bytes()).digest() for file in (source, deleted, restored)}
+    subprocess.run([str(executable), "--original-site-batch-contract", *map(str, snapshots)], check=True)
+    assert all(sha256(file.read_bytes()).digest() == digest for file, digest in snapshots.items())
+
+
+def create_receipt_table(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS intake_receipts (
+        id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, raw_text TEXT NOT NULL,
+        candidates TEXT NOT NULL, state TEXT NOT NULL, batch_name TEXT NOT NULL,
+        project_ids TEXT NOT NULL, batch_id INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+
+def exercise_scrolled_lane_contract(executable: Path, folder: Path) -> None:
+    source = folder / "scrolled-lanes.db"
+    create_fixture(source, 80)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executemany("UPDATE projects SET name=? WHERE id=?", [
+            ("项目设备控制联动监测与设备状态复核运行记录台账" * 2 + str(pid), pid)
+            for pid in range(12, 89, 8)
+        ])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--scrolled-lane-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
+
+
+def exercise_collaboration_status_contract(executable: Path, folder: Path) -> None:
+    for status in ('pending','applied','review','stale','missing-entry','wrong-revision','pending-with-receipt','noninteger-event'):
+        path = folder / f'collaboration-{status}.db'
+        create_fixture(path)
+        with closing(sqlite3.connect(path)) as db, db:
+            event, = db.execute('SELECT id FROM delivery_events WHERE project_id=4').fetchone()
+            db.executescript("""CREATE TABLE collaboration_deliveries(
+                request TEXT PRIMARY KEY,state TEXT, expected_revision INTEGER,
+                service_revision INTEGER,service_event INTEGER);
+                CREATE TABLE collaboration_zip_deliveries(event_id INTEGER, request TEXT);
+                CREATE TABLE collaboration_delivery_review(request TEXT);
+            """)
+            applied = status in ('applied','stale','wrong-revision','noninteger-event')
+            if status != 'missing-entry':
+                db.execute('INSERT INTO collaboration_deliveries VALUES (?,?,?,?,?)',
+                           ('anonymous', 'applied' if applied else 'pending', 1,
+                            3 if status == 'wrong-revision' else 2 if applied else None,
+                            'not-a-number' if status == 'noninteger-event' else
+                            99 if applied or status == 'pending-with-receipt' else None))
+            db.execute('INSERT INTO collaboration_zip_deliveries VALUES (?,?)',(event,'anonymous'))
+            if status == 'review':
+                db.execute('INSERT INTO collaboration_delivery_review VALUES (?)',('anonymous',))
+            if status == 'stale':
+                db.execute("""INSERT INTO delivery_events(project_id,project_name,batch_name,kind,archive_path)
+                    SELECT project_id,project_name,batch_name,kind,archive_path FROM delivery_events WHERE id=?""",
+                           (event,))
+        snapshot = sha256(path.read_bytes()).digest()
+        figure = folder / f'collaboration-{status}.png'
+        expected = status if status in ('pending','applied','stale') else 'review'
+        subprocess.run([str(executable),'--collaboration-state-contract',str(path),expected,str(figure)], check=True)
+        assert sha256(path.read_bytes()).digest() == snapshot
+        assert figure.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+
+
+def exercise_urgency_contract(executable: Path, folder: Path) -> None:
+    source = folder / "urgency.db"
+    legacy = folder / "urgency-legacy.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE original_site_bindings SET source_urgency='　非常紧急　' WHERE task_id='207'")
+        db.execute("UPDATE original_site_bindings SET source_urgency='比较紧急' WHERE task_id='202'")
+        db.execute("UPDATE original_site_bindings SET source_urgency='非常紧急' WHERE task_id='204'")
+        db.execute("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage,source_urgency)
+            VALUES ('fixture-normal','208',8,'anonymous','fixture-r4','进行中',' 正常 ')""")
+        db.execute("UPDATE projects SET urgent=1 WHERE id=8")
+    with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(legacy)) as old:
+        db.backup(old)
+        old.execute("DROP VIEW original_site_active_projects")
+        old.execute("""CREATE VIEW original_site_active_projects AS
+            SELECT project_id AS active_project_id, task_id, account_username,
+            source_batch_id, source_batch_name FROM original_site_bindings""")
+    before = [sha256(path.read_bytes()).digest() for path in (source, legacy)]
+    subprocess.run([str(executable), "--urgency-contract", str(source)], check=True)
+    subprocess.run([str(executable), "--legacy-urgency-contract", str(legacy)], check=True)
+    assert [sha256(path.read_bytes()).digest() for path in (source, legacy)] == before
+
+
+def exercise_receipt_lane_contract(executable: Path, folder: Path) -> None:
+    source = folder / "receipt-lanes.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("DELETE FROM original_site_bindings WHERE task_id='207'")
+        db.execute("UPDATE original_site_bindings SET source_batch_id='site-202', "
+                   "source_batch_name='Verified site' WHERE task_id='202'")
+        create_receipt_table(db)
+        db.executemany("""INSERT INTO intake_receipts
+                          (id,fingerprint,raw_text,candidates,state,batch_name,project_ids,batch_id,created_at)
+                          VALUES (?,?,?,'[]','committed','Anonymous fixture',?,1,?)""", [
+            (1, "receipt-recent", "recent", "[7, 1, 2, 3]", "2026-12-04T16:00:00Z"),
+            (2, "receipt-older", "older", "[7]", "2026-12-04T17:00:00+02:00"),
+            (3, "receipt-invalid", "malformed", "[false, 8]", "2026-12-05T12:00:00Z"),
+        ])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--receipt-lane-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
+
+
+def exercise_receipt_contract(executable: Path, folder: Path) -> None:
+    source = folder / "intake-receipt-memberships.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        create_receipt_table(db)
+        db.executemany("""INSERT INTO intake_receipts
+                          (id,fingerprint,raw_text,candidates,state,batch_name,project_ids,batch_id)
+                          VALUES (?,?,?,'[]',?,'Anonymous fixture',?,1)""", [
+            (1, "receipt-one", "anonymous text 1", "committed", "[7, 1, 7]"),
+            (2, "receipt-two", "anonymous text 2", "committed", "[7, 3]"),
+            (3, "bad-bool", "anonymous text 3", "committed", "[false, 2]"),
+            (4, "bad-comma", "anonymous text 4", "committed", "[2,]"),
+            (5, "ignored", "anonymous text 5", "dismissed", "[2]"),
+            (6, "missing-reference", "anonymous text 6", "committed", "[999, 3]"),
+        ])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--receipt-batch-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path, nargs="?")
+    parser.add_argument("--extra-projects", type=int, default=0)
+    parser.add_argument("--test", type=Path)
+    parser.add_argument("--verify-native-save", action="store_true")
+    parser.add_argument("--verify-original-groups", action="store_true")
+    args = parser.parse_args()
+    if args.test and args.path is None and args.extra_projects >= 0:
+        run_test(args.test, args.extra_projects, args.verify_native_save, args.verify_original_groups)
+    elif (args.path and args.test is None and not args.verify_native_save and
+          not args.verify_original_groups and args.extra_projects >= 0):
+        create_fixture(args.path, args.extra_projects)
+    else:
+        parser.error("Specify a fresh fixture path or --test with a C++ test executable.")

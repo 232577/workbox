@@ -1,0 +1,147 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+struct sqlite3;
+
+namespace workbox::prototype {
+
+enum class Status { pending, active, ready, delivered };
+enum class SyncState { absent, pending, applied, review };
+
+struct OriginalSiteBinding {
+    std::string taskId;
+    std::string accountUsername;
+    std::optional<bool> workspaceRegistered{};
+};
+
+struct VerifiedSiteDelivery {
+    std::int64_t eventId;
+    std::int64_t round;
+    std::string account;
+    std::string task;
+    std::string title;
+    std::string revision;
+    std::string returnRevision;
+};
+
+struct OriginalSiteBatch {
+    std::string id;
+    std::string label;
+    std::int64_t total;
+    std::int64_t delivered;
+    std::int64_t pendingDelivery;
+};
+
+struct IntakeReceiptBatch {
+    std::int64_t id;
+    std::int64_t total;
+    std::int64_t delivered;
+    std::int64_t pendingDelivery;
+    std::string label;
+};
+
+struct Project {
+    std::int64_t id;
+    std::string name;
+    Status status;
+    bool urgent;
+    std::string dueDate;
+    std::string batchName;
+    bool blocked;
+    std::optional<OriginalSiteBinding> originalSiteBinding;
+    std::int64_t intakeBatchTotal{};
+    std::optional<OriginalSiteBatch> originalSiteBatch;
+    std::int64_t intakeBatchId{};
+    std::vector<IntakeReceiptBatch> receiptBatches;
+    SyncState collaboration{SyncState::absent};
+    std::string originalUrgency{};
+};
+
+struct ProjectListing {
+    std::vector<Project> projects;
+    std::array<int, 4> statusCounts{};
+    std::size_t receiptWarnings{};
+    std::vector<IntakeReceiptBatch> receiptOptions;
+};
+
+struct RegisteredMaterial {
+    std::string filename;
+    std::int64_t bytes{};
+    bool zipArchive{};
+};
+
+struct RegisteredMaterials {
+    std::vector<RegisteredMaterial> files;
+    bool incomplete{};
+    bool unavailable{};
+};
+
+enum class ZipDeliverySourceState { notReady, workspaceNeedsReview, noFiles, ambiguous, unsafe, singleZip };
+
+struct ZipDeliverySource {
+    ZipDeliverySourceState state;
+    std::optional<std::int64_t> zipId;
+};
+
+// The source is opened read-only. Edits apply to this process's private snapshot.
+class ProjectStore {
+public:
+    explicit ProjectStore(const std::filesystem::path& source);
+    bool canEdit() const noexcept { return editable_; }
+
+    // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
+    std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;
+
+    ProjectListing listProjects(std::string_view search = {},
+                                std::optional<Status> status = std::nullopt,
+                                bool archivedOnly = false,
+                                std::optional<std::int64_t> receiptId = std::nullopt) const;
+    // Registered metadata only; no directory discovery, file open or extraction.
+    RegisteredMaterials listRegisteredMaterials(std::int64_t projectId) const;
+    // Read-only preflight inside an explicitly allowed folder; never extracts nor confirms a delivery.
+    ZipDeliverySource previewZipDelivery(std::int64_t projectId,
+                                         const std::filesystem::path& allowedRoot) const;
+    bool verifyZipDeliverySource(std::int64_t projectId, std::int64_t selectedZip,
+                                 const std::filesystem::path& allowedRoot,
+                                 std::stop_token stop = {}) const;
+    std::int64_t latestDeliveryEventId(std::int64_t projectId) const;
+    std::optional<std::int64_t> currentZipDeliveryEvent(std::int64_t projectId, std::int64_t zipId,
+                                                        std::int64_t afterEvent) const;
+    // Conservative read-only proof from this snapshot, not a site claim.
+    // Use a fresh ProjectStore immediately before each separately authorized phase.
+    std::optional<VerifiedSiteDelivery> verifyPendingZipSiteDelivery(
+        std::int64_t projectId, std::int64_t zipId, std::int64_t eventId,
+        const std::filesystem::path& archiveRoot) const;
+    // Ordinary archive verifier supplied by the disposable browser acceptance harness.
+    using TrialArchiveVerifier = std::function<bool(const std::filesystem::path&, std::string_view, std::string_view)>;
+    std::optional<VerifiedSiteDelivery> verifyPendingFileSiteDelivery(
+        std::int64_t projectId, std::int64_t eventId, const TrialArchiveVerifier& verify) const;
+    void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
+    void setProjectStatus(std::span<const std::int64_t> ids, Status target,
+                          std::span<const std::int64_t> confirmedDelivered = {});
+
+private:
+    struct CloseDatabase {
+        void operator()(sqlite3* connection) const noexcept;
+    };
+    std::unique_ptr<sqlite3, CloseDatabase> connection_;
+    bool editable_ = false;
+    bool originalSiteBatchColumns_ = false;
+    std::unordered_map<std::int64_t, OriginalSiteBinding> originalSiteBindings_;
+    std::unordered_map<std::int64_t, std::string> originalUrgencyByProject_;
+    std::unordered_map<std::int64_t, SyncState> collaborationByProject_;
+};
+
+}  // namespace workbox::prototype

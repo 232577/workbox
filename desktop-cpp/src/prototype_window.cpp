@@ -1,0 +1,1868 @@
+#include "prototype_window.hpp"
+
+#include "project_store.hpp"
+#include "startup_settings_row.hpp"
+#include "startup_preference.hpp"
+
+#include <QAbstractListModel>
+#include <QAbstractTableModel>
+#include <QApplication>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QColor>
+#include <QFontMetrics>
+#include <QFrame>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QItemSelectionModel>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QList>
+#include <QListView>
+#include <QMessageBox>
+#include <QMenu>
+#include <QMetaObject>
+#include <QMouseEvent>
+#include <QPair>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QPersistentModelIndex>
+#include <QPushButton>
+#include <QResizeEvent>
+#include <QScrollBar>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QStyle>
+#include <QStyleHints>
+#include <QStyledItemDelegate>
+#include <QStringList>
+#include <QTableView>
+#include <QThreadPool>
+#include <QTimer>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+#include <QWidgetAction>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <exception>
+#include <future>
+#include <map>
+#include <numeric>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace {
+using namespace workbox::prototype;
+
+constexpr std::array statuses{Status::pending, Status::active, Status::ready, Status::delivered};
+constexpr int editableStatusCount = 3;
+constexpr int minFontScale = 85;
+constexpr int maxFontScale = 110;
+constexpr int defaultFontScale = 100;
+constexpr auto fontScaleKey = "appearance/fontScale";
+constexpr int urgencyCaptionRole = Qt::UserRole + 1;
+
+QFont scaledFont(QFont font, int percent)
+{
+    if (font.pointSizeF() > 0) {
+        font.setPointSizeF(font.pointSizeF() * percent / 100.0);
+    } else if (font.pixelSize() > 0) {
+        font.setPixelSize(std::max(1, static_cast<int>(std::lround(font.pixelSize() * percent / 100.0))));
+    }
+    return font;
+}
+
+QString statusName(Status status)
+{
+    switch (status) {
+    case Status::pending: return QStringLiteral("待开发");
+    case Status::active: return QStringLiteral("开发中");
+    case Status::ready: return QStringLiteral("待交付");
+    case Status::delivered: return QStringLiteral("已交付");
+    }
+    return {};
+}
+
+QString syncStatusLabel(SyncState state, bool compact = false)
+{
+    switch (state) {
+    case SyncState::pending: return compact ? QStringLiteral("待同步") : QStringLiteral("本机已保存，待在线确认");
+    case SyncState::applied: return compact ? QStringLiteral("已同步") : QStringLiteral("在线已确认");
+    case SyncState::review: return compact ? QStringLiteral("待核对") : QStringLiteral("在线未确认，待核对");
+    case SyncState::absent: return {};
+    }
+    return {};
+}
+
+QString withSyncStatus(QString title, SyncState state)
+{
+    const auto label = syncStatusLabel(state, true);
+    if (!label.isEmpty()) title += QStringLiteral(" · ") + label;
+    return title;
+}
+
+QString decode(const std::string& value)
+{
+    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+}
+
+QString boardUrgency(const Project& project)
+{
+    const auto source = decode(project.originalUrgency).trimmed();
+    if (source.isEmpty()) return project.urgent ? QStringLiteral("加急") : QString();
+    if (source == QStringLiteral("普通") || source == QStringLiteral("正常") ||
+        source == QStringLiteral("一般") || source == QStringLiteral("默认")) return {};
+    return source;
+}
+
+void showError(QWidget* owner, const QString& title, const std::exception& error)
+{
+    QMessageBox box(QMessageBox::Warning, title, QString::fromUtf8(error.what()), QMessageBox::Ok, owner);
+    box.setTextFormat(Qt::PlainText);
+    box.exec();
+}
+
+
+class ProjectModel final : public QAbstractTableModel {
+public:
+    using QAbstractTableModel::QAbstractTableModel;
+
+    int rowCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(projects_.size());
+    }
+
+    int columnCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : 6;
+    }
+
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal || role != Qt::DisplayRole || section < 0 || section >= columnCount()) {
+            return {};
+        }
+        const std::array headers{QStringLiteral("项目名称"), QStringLiteral("状态"),
+                                 QStringLiteral("建项批次"), QStringLiteral("截止日期"), QStringLiteral("加急"),
+                                 QStringLiteral("建项批次总数")};
+        return headers[section];
+    }
+
+    QVariant data(const QModelIndex& index, int role) const override
+    {
+        const auto* project = projectAt(index.row());
+        if (!project) {
+            return {};
+        }
+        if (role == Qt::ToolTipRole && index.column() == 0) {
+            return QStringLiteral("<qt>%1</qt>").arg(decode(project->name).toHtmlEscaped());
+        }
+        if (role == Qt::ToolTipRole && index.column() == 1)
+            return syncStatusLabel(project->collaboration);
+        if (role == Qt::ToolTipRole && index.column() == 5) {
+            return QStringLiteral("本地建项批次的全部未删除项目，包含归档项目；不受搜索或状态筛选影响。");
+        }
+        if (role != Qt::DisplayRole && (role != Qt::AccessibleTextRole || index.column() != 1)) {
+            return {};
+        }
+        switch (index.column()) {
+        case 0: return decode(project->name);
+        case 1: return withSyncStatus(statusName(project->status), project->collaboration);
+        case 2: return decode(project->batchName);
+        case 3: return decode(project->dueDate);
+        case 4: return project->urgent ? QStringLiteral("是") : QString();
+        case 5: return QVariant::fromValue(static_cast<qlonglong>(project->intakeBatchTotal));
+        default: return {};
+        }
+    }
+
+    const Project* projectAt(int row) const
+    {
+        if (row < 0 || row >= rowCount()) {
+            return nullptr;
+        }
+        return &projects_[row];
+    }
+
+    std::optional<std::int64_t> selectedReceipt() const { return selectedReceipt_; }
+
+    void replace(std::vector<Project> projects, std::optional<std::int64_t> selectedReceipt)
+    {
+        beginResetModel();
+        projects_ = std::move(projects);
+        selectedReceipt_ = selectedReceipt;
+        endResetModel();
+    }
+
+private:
+    std::vector<Project> projects_;
+    std::optional<std::int64_t> selectedReceipt_;
+};
+
+class ProjectLaneModel final : public QAbstractListModel {
+public:
+    ProjectLaneModel(ProjectModel& source, Status primary, std::optional<Status> secondary, QObject* parent)
+        : QAbstractListModel(parent), source_(source), primary_(primary), secondary_(secondary)
+    {
+        connect(&source_, &QAbstractItemModel::modelReset, this, [this] { rebuild(); });
+        rebuild();
+    }
+
+    int rowCount(const QModelIndex& parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(entries_.size());
+    }
+
+    int projectCount() const { return projectCount_; }
+
+    QVariant data(const QModelIndex& index, int role) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return {};
+        const auto& entry = entries_[index.row()];
+        if (entry.sourceRow < 0) {
+            if (role == Qt::DisplayRole || role == Qt::AccessibleTextRole) return entry.title;
+            if (role == Qt::ToolTipRole) return QStringLiteral("批次总数不随当前筛选变化。");
+            return {};
+        }
+        if (role == Qt::DisplayRole) return entry.title;
+        if (role == urgencyCaptionRole) return entry.urgency;
+        if (role == Qt::ToolTipRole || role == Qt::AccessibleTextRole) {
+            auto caption = entry.title;
+            if (!entry.urgency.isEmpty()) caption += QStringLiteral(" · ") + entry.urgency;
+            return role == Qt::ToolTipRole ? QStringLiteral("<qt>%1</qt>").arg(caption.toHtmlEscaped()) : caption;
+        }
+        return {};
+    }
+
+    Qt::ItemFlags flags(const QModelIndex& index) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return Qt::NoItemFlags;
+        return entries_[index.row()].sourceRow < 0 ? Qt::ItemFlags(Qt::ItemIsEnabled)
+                                                   : Qt::ItemFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    }
+
+    QModelIndex mapToSource(const QModelIndex& index) const
+    {
+        if (index.model() != this || index.row() < 0 || index.row() >= rowCount()) return {};
+        const auto row = entries_[index.row()].sourceRow;
+        return row < 0 ? QModelIndex() : source_.index(row, 0);
+    }
+
+    QModelIndex mapFromSource(const QModelIndex& index) const
+    {
+        if (index.model() != &source_ || index.row() < 0 ||
+                static_cast<std::size_t>(index.row()) >= rowMapping_.size()) return {};
+        const auto row = rowMapping_[index.row()];
+        return row < 0 ? QModelIndex() : this->index(row, 0);
+    }
+
+private:
+    struct Entry {
+        int sourceRow;
+        QString title;
+        std::int64_t projectId{};
+        std::string groupId;
+        QString urgency{};
+
+        bool sameIdentity(const Entry& other) const
+        {
+            return projectId == other.projectId && groupId == other.groupId;
+        }
+    };
+    struct Group { QString title; std::string identity; std::vector<int> sources; };
+
+    void applyEntries(std::vector<Entry> next, std::vector<int> mapping)
+    {
+        const auto oldSize = entries_.size();
+        const auto newSize = next.size();
+        const auto shared = std::min(oldSize, newSize);
+        std::size_t front = 0, back = 0;
+        while (front < shared && entries_[front].sameIdentity(next[front])) ++front;
+        while (front + back < shared &&
+                entries_[oldSize - 1 - back].sameIdentity(next[newSize - 1 - back])) ++back;
+        const auto removed = oldSize - front - back;
+        const auto inserted = newSize - front - back;
+        if (removed && inserted) {
+            beginResetModel();
+            entries_ = std::move(next);
+            rowMapping_ = std::move(mapping);
+            endResetModel();
+            return;
+        }
+        std::vector<int> changed;
+        for (std::size_t i = 0; i < front; ++i) {
+            if (entries_[i].title != next[i].title || entries_[i].urgency != next[i].urgency)
+                changed.push_back(static_cast<int>(i));
+        }
+        for (std::size_t i = 0; i < back; ++i) {
+            const auto oldRow = oldSize - back + i;
+            const auto newRow = newSize - back + i;
+            if (entries_[oldRow].title != next[newRow].title || entries_[oldRow].urgency != next[newRow].urgency)
+                changed.push_back(static_cast<int>(newRow));
+        }
+        if (removed) beginRemoveRows({}, static_cast<int>(front), static_cast<int>(front + removed - 1));
+        if (inserted) beginInsertRows({}, static_cast<int>(front), static_cast<int>(front + inserted - 1));
+        entries_ = std::move(next);
+        rowMapping_ = std::move(mapping);
+        if (removed) endRemoveRows();
+        if (inserted) endInsertRows();
+        for (const auto row : changed) emit dataChanged(index(row, 0), index(row, 0),
+            {Qt::DisplayRole, Qt::AccessibleTextRole, Qt::ToolTipRole, urgencyCaptionRole});
+    }
+
+    void rebuild()
+    {
+        std::vector<Entry> next;
+        std::vector<int> mapping(source_.rowCount(), -1);
+        projectCount_ = 0;
+        enum class BatchSource { creation, receipt, original, unassigned };
+        std::map<std::pair<BatchSource, std::string>, std::size_t> groupPositions;
+        std::vector<Group> groups;
+        const auto appendProject = [this, &mapping, &next](int sourceRow) {
+            const auto& project = *source_.projectAt(sourceRow);
+            mapping[sourceRow] = static_cast<int>(next.size());
+            next.push_back({sourceRow, withSyncStatus(decode(project.name), project.collaboration), project.id, {},
+                            boardUrgency(project)});
+        };
+        for (int i = 0; i < source_.rowCount(); ++i) {
+            const auto& p = *source_.projectAt(i);
+            if (p.status != primary_ && (!secondary_ || p.status != *secondary_)) continue;
+            ++projectCount_;
+            if (primary_ == Status::delivered) {
+                appendProject(i);
+                continue;
+            }
+            const auto selected = source_.selectedReceipt();
+            const auto match = selected ? std::find_if(p.receiptBatches.begin(), p.receiptBatches.end(),
+                [selected](const auto& batch) { return batch.id == *selected; }) : p.receiptBatches.end();
+            const bool explicitReceipt = match != p.receiptBatches.end();
+            const auto site = !explicitReceipt && p.originalSiteBatch.has_value();
+            const bool unassigned = !explicitReceipt && !site && p.originalSiteBinding.has_value();
+            const auto receipt = explicitReceipt ? &*match
+                : !site && !unassigned && !p.receiptBatches.empty() ? &p.receiptBatches.back() : nullptr;
+            const auto key = site ? std::make_pair(BatchSource::original, p.originalSiteBatch->id)
+                : receipt ? std::make_pair(BatchSource::receipt, std::to_string(receipt->id))
+                : unassigned ? std::make_pair(BatchSource::unassigned, std::string{})
+                : std::make_pair(BatchSource::creation, std::to_string(p.intakeBatchId));
+            auto [position, inserted] = groupPositions.emplace(key, groups.size());
+            if (inserted) {
+                const auto name = site
+                    ? QStringLiteral("%1（%2）").arg(decode(p.originalSiteBatch->label), decode(p.originalSiteBatch->id))
+                    : receipt ? decode(receipt->label) : decode(p.batchName);
+                const auto total = site ? p.originalSiteBatch->total : receipt ? receipt->total : p.intakeBatchTotal;
+                groups.push_back({unassigned ? QStringLiteral("未分批")
+                    : name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
+                        + QStringLiteral(" 项"),
+                    std::to_string(static_cast<int>(key.first)) + ":" + key.second, {}});
+            }
+            groups[position->second].sources.push_back(i);
+        }
+        for (const auto& group : groups) {
+            next.push_back({-1, group.title, 0, group.identity});
+            for (const auto row : group.sources) appendProject(row);
+        }
+        applyEntries(std::move(next), std::move(mapping));
+    }
+
+    ProjectModel& source_;
+    Status primary_;
+    std::optional<Status> secondary_;
+    std::vector<Entry> entries_;
+    std::vector<int> rowMapping_;
+    int projectCount_ = 0;
+};
+
+// The board uses Qt's existing virtualized list and selection. An explicit
+// open gesture is independent of Qt style's single-click activation setting.
+class WorkspaceLaneView final : public QListView {
+public:
+    using QListView::QListView;
+    struct InlineDelivery {
+        std::int64_t project;
+        QString title;
+        QString caption;
+        bool eligible;
+    };
+    std::function<void(const QModelIndex&)> openProject;
+    std::function<std::optional<InlineDelivery>(const QModelIndex&)> deliveryState;
+    std::function<void(std::int64_t)> deliver;
+
+    int actionWidth() const
+    {
+        return std::max(54, QFontMetrics(font()).horizontalAdvance(QStringLiteral("交付中")) + 16);
+    }
+
+    void scheduleDeliveryControls()
+    {
+        if (!deliveryState || deliveryRefreshQueued_) return;
+        deliveryRefreshQueued_ = true;
+        QTimer::singleShot(0, this, [this] {
+            deliveryRefreshQueued_ = false;
+            refreshDeliveryControls();
+        });
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        QListView::paintEvent(event);
+        scheduleDeliveryControls();
+    }
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QListView::resizeEvent(event);
+        scheduleDeliveryControls();
+    }
+    void scrollContentsBy(int dx, int dy) override
+    {
+        QListView::scrollContentsBy(dx, dy);
+        scheduleDeliveryControls();
+    }
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier &&
+            openItem(indexAt(event->position().toPoint()))) {
+            event->accept();
+            return;
+        }
+        QListView::mouseDoubleClickEvent(event);
+    }
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
+            (event->modifiers() == Qt::NoModifier || event->modifiers() == Qt::KeypadModifier) &&
+            openItem(currentIndex())) {
+            event->accept();
+            return;
+        }
+        QListView::keyPressEvent(event);
+    }
+private:
+    void refreshDeliveryControls()
+    {
+        if (!isVisible() || !model()) return;
+        std::unordered_set<std::int64_t> visible;
+        const auto viewportRect = viewport()->rect();
+        int y = 0;
+        while (y < viewportRect.height()) {
+            const auto index = indexAt(QPoint(4, y));
+            if (!index.isValid()) {
+                ++y;
+                continue;
+            }
+            const auto rect = visualRect(index);
+            y = std::max(y + 1, rect.bottom() + 1);
+            if (!viewportRect.contains(rect.topLeft()) || rect.bottom() >= viewportRect.height()) continue;
+            const auto state = deliveryState(index);
+            if (!state) continue;
+            visible.insert(state->project);
+            auto [it, added] = deliveryButtons_.try_emplace(state->project, nullptr);
+            if (added) {
+                auto* button = new QPushButton(viewport());
+                button->setObjectName(QStringLiteral("cardDeliveryAction"));
+                button->setProperty("projectId", static_cast<qlonglong>(state->project));
+                button->setFocusPolicy(Qt::StrongFocus);
+                // A button never changes its project identity as other rows move.
+                connect(button, &QPushButton::clicked, this, [this, project = state->project] {
+                    if (deliver) deliver(project);
+                });
+                it->second = button;
+            }
+            auto* button = it->second;
+            const auto width = actionWidth();
+            const QRect geometry(rect.right() - width - 1, rect.top() + 2, width, rect.height() - 4);
+            if (button->geometry() != geometry) button->setGeometry(geometry);
+            if (button->text() != state->caption) button->setText(state->caption);
+            const auto accessible = state->caption + QStringLiteral("：") + state->title;
+            if (button->accessibleName() != accessible) button->setAccessibleName(accessible);
+            if (button->isEnabled() != state->eligible) button->setEnabled(state->eligible);
+            if (!button->isVisible()) button->show();
+        }
+        for (auto it = deliveryButtons_.begin(); it != deliveryButtons_.end();) {
+            if (visible.contains(it->first)) { ++it; continue; }
+            auto* button = it->second;
+            if (button->hasFocus()) setFocus(Qt::OtherFocusReason);
+            button->hide();
+            button->setEnabled(false);
+            button->deleteLater();
+            it = deliveryButtons_.erase(it);
+        }
+    }
+
+    bool openItem(const QModelIndex& index) const
+    {
+        if (!openProject || !index.isValid() || !(index.flags() & Qt::ItemIsSelectable)) return false;
+        openProject(index);
+        return true;
+    }
+    bool deliveryRefreshQueued_ = false;
+    std::unordered_map<std::int64_t, QPushButton*> deliveryButtons_;
+};
+
+class WorkspaceLaneDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    std::function<int(const QModelIndex&)> deliverySpace;
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        auto content = option;
+        if (deliverySpace) content.rect.setRight(content.rect.right() - deliverySpace(index));
+        const auto urgency = index.data(urgencyCaptionRole).toString();
+        if (urgency.isEmpty() || content.rect.width() < 32) {
+            QStyledItemDelegate::paint(painter, content, index);
+            return;
+        }
+        initStyleOption(&content, index);
+        const auto* style = content.widget ? content.widget->style() : QApplication::style();
+        const auto textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &content, content.widget);
+        QFont badgeFont = content.font;
+        if (badgeFont.pointSizeF() > 0) badgeFont.setPointSizeF(badgeFont.pointSizeF() * 0.9);
+        const QFontMetrics metrics(badgeFont, painter->device());
+        const int height = std::min(content.rect.height() - 2, metrics.height() + 2);
+        const int width = std::min(content.rect.width() * 2 / 3, metrics.horizontalAdvance(urgency) + 8);
+        const QRect badge(content.rect.right() - width - 6, content.rect.center().y() - height / 2, width, height);
+        content.text = content.fontMetrics.elidedText(content.text, content.textElideMode,
+            std::max(0, badge.left() - textRect.left() - 8));
+        style->drawControl(QStyle::CE_ItemViewItem, &content, painter, content.widget);
+        const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+        const bool critical = urgency == QStringLiteral("非常紧急");
+        const bool high = urgency == QStringLiteral("比较紧急");
+        const QColor background(critical ? (dark ? "#492E3B" : "#FCECF0") :
+                                high ? (dark ? "#443525" : "#FFF2DE") : (dark ? "#2B334A" : "#EBF0FB"));
+        const QColor foreground(critical ? (dark ? "#FFB0C0" : "#AB3045") :
+                                high ? (dark ? "#F1C27C" : "#87500D") : (dark ? "#A9C2FF" : "#3C55A7"));
+        painter->save();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(background);
+        painter->drawRoundedRect(badge, 3, 3);
+        painter->setFont(badgeFont);
+        painter->setPen(foreground);
+        painter->drawText(badge, Qt::AlignCenter | Qt::TextSingleLine,
+                          metrics.elidedText(urgency, Qt::ElideRight, width - 6));
+        painter->restore();
+    }
+protected:
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
+    {
+        QStyledItemDelegate::initStyleOption(option, index);
+        if (!(index.flags() & Qt::ItemIsSelectable)) {
+            option->font.setWeight(QFont::DemiBold);
+            option->backgroundBrush = option->palette.brush(QPalette::Window);
+        } else {
+            option->backgroundBrush = option->palette.brush(QPalette::Base);
+        }
+    }
+};
+
+void applyWorkspacePalette(QWidget& window)
+{
+    const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+    auto colors = window.palette();
+    colors.setColor(QPalette::Window, QColor(dark ? "#222329" : "#f7f6f5"));
+    colors.setColor(QPalette::AlternateBase, QColor(dark ? "#282930" : "#f2f1f5"));
+    colors.setColor(QPalette::Base, QColor(dark ? "#1d1e24" : "#ffffff"));
+    colors.setColor(QPalette::Button, colors.color(QPalette::Base));
+    colors.setColor(QPalette::Midlight, QColor(dark ? "#434550" : "#d8d6e3"));
+    colors.setColor(QPalette::Highlight, QColor(dark ? "#454370" : "#e9e6ff"));
+    colors.setColor(QPalette::HighlightedText, QColor(dark ? "#f5f3ff" : "#33298c"));
+    window.setPalette(colors);
+    window.setAutoFillBackground(true);
+}
+
+QString workspaceLaneStyle()
+{
+    const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+    return QStringLiteral(
+        "QFrame#workspaceBoardLane { background: %1; border: 1px solid %2; border-radius: 6px; }"
+        "QListView { background: %1; outline: 0; }"
+        "QListView::item { background: %3; border: 1px solid %2; border-radius: 4px; min-height: 23px; padding: 2px 6px; }"
+        "QListView::item:selected { background: %4; color: %5; border-color: %6; }")
+        .arg(dark ? QStringLiteral("#282930") : QStringLiteral("#f7f6f5"),
+             dark ? QStringLiteral("#434550") : QStringLiteral("#d8d6e3"),
+             dark ? QStringLiteral("#1d1e24") : QStringLiteral("#ffffff"),
+             dark ? QStringLiteral("#454370") : QStringLiteral("#eeebff"),
+             dark ? QStringLiteral("#f5f3ff") : QStringLiteral("#33298c"),
+             dark ? QStringLiteral("#7771b7") : QStringLiteral("#7670c7"));
+}
+
+class PrototypeWindow final : public QWidget {
+public:
+    explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {},
+                             DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll,
+                             std::unique_ptr<StartupStore> startupStore = {},
+                             PrototypeLayout layoutMode = PrototypeLayout::projectList,
+                             bool importTrial = false, DeliveryTrialContinuation afterVerified = {},
+                             SupplementalTrialActions supplemental = {})
+        : store_(source), source_(source), observeDelivery_(std::move(observer)),
+          afterVerified_(std::move(afterVerified)), supplemental_(std::move(supplemental)),
+          boardFirst_(layoutMode == PrototypeLayout::boardFirst), importTrial_(importTrial)
+    {
+        setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
+        resize(boardFirst_ ? 1200 : 1010, boardFirst_ ? 780 : 620);
+        setMinimumSize(boardFirst_ ? 660 : 760, boardFirst_ ? 480 : 450);
+
+        auto* layout = new QVBoxLayout(this);
+        QHBoxLayout* navigation = nullptr;
+        if (boardFirst_) {
+            applyWorkspacePalette(*this);
+            auto* header = new QFrame(this);
+            header->setObjectName(QStringLiteral("workspaceNavigation"));
+            navigation = new QHBoxLayout(header);
+            navigation->setContentsMargins(6, 4, 6, 4);
+            navigation->setSpacing(12);
+            auto* brand = new QLabel(QStringLiteral("WorkBox"), header);
+            auto titleFont = brand->font();
+            titleFont.setBold(true);
+            brand->setFont(titleFont);
+            navigation->addWidget(brand);
+            auto* projects = new QToolButton(header);
+            projects->setText(QStringLiteral("项目"));
+            projects->setCheckable(true);
+            projects->setChecked(true);
+            const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+            projects->setStyleSheet(QStringLiteral(
+                "QToolButton { min-height: 26px; padding: 0px 8px; border: 1px solid palette(midlight); border-radius: 6px; }"
+                "QToolButton:checked { background: %1; color: %2; border-color: #7670c7; }")
+                .arg(dark ? QStringLiteral("#454370") : QStringLiteral("#eeebff"),
+                     dark ? QStringLiteral("#f5f3ff") : QStringLiteral("#33298c")));
+            projects->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            projects->setIcon(style()->standardIcon(QStyle::SP_DirIcon));
+            connect(projects, &QToolButton::clicked, this, [this, projects] {
+                projects->setChecked(true);
+                view_->setCurrentIndex(1);
+            });
+            navigation->addWidget(projects);
+            navigation->addStretch();
+            layout->addWidget(header);
+        }
+        auto* filters = new QHBoxLayout;
+        search_ = new QLineEdit;
+        search_->setPlaceholderText(QStringLiteral("搜索项目名称、批次、备注或 ZIP 文件名"));
+        search_->setAccessibleName(QStringLiteral("搜索项目"));
+        search_->setMaxLength(1000);
+        search_->setClearButtonEnabled(true);
+        if (boardFirst_) {
+            const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+            search_->setMinimumHeight(32);
+            search_->setStyleSheet(QStringLiteral(
+                "QLineEdit { border: 1px solid %1; border-radius: 7px; padding: 0px 9px; background: %2; }"
+                "QLineEdit:focus { border-color: #7670c7; }")
+                .arg(dark ? QStringLiteral("#434550") : QStringLiteral("#d8d6e3"),
+                     dark ? QStringLiteral("#1d1e24") : QStringLiteral("#ffffff")));
+        }
+        filter_ = new QComboBox;
+        filter_->setAccessibleName(QStringLiteral("按状态筛选"));
+        filter_->addItem(QStringLiteral("全部状态"));
+        for (Status status : statuses) {
+            filter_->addItem(statusName(status));
+        }
+        filters->addWidget(search_, 1);
+        filters->addWidget(filter_);
+        archiveFilter_ = new QComboBox;
+        archiveFilter_->setAccessibleName(QStringLiteral("归档范围"));
+        archiveFilter_->addItem(QStringLiteral("未归档"));
+        archiveFilter_->addItem(QStringLiteral("已归档"));
+        filters->addWidget(archiveFilter_);
+        receiptFilter_ = new QComboBox;
+        receiptFilter_->setAccessibleName(QStringLiteral("收件回执筛选"));
+        receiptFilter_->setToolTip(QStringLiteral("按已核实的收件回执筛选项目"));
+        receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
+        receiptFilter_->hide();
+        filters->addWidget(receiptFilter_);
+        view_ = new QComboBox;
+        view_->setAccessibleName(QStringLiteral("项目视图"));
+        view_->addItem(QStringLiteral("项目清单"));
+        view_->addItem(QStringLiteral("三栏看板"));
+        if (navigation) navigation->addWidget(view_);
+        else filters->addWidget(view_);
+        layout->addLayout(filters);
+
+        auto* appearancePanel = new QWidget;
+        auto* appearance = new QHBoxLayout(appearancePanel);
+        appearance->setContentsMargins(boardFirst_ ? 8 : 0, boardFirst_ ? 6 : 0,
+                                       boardFirst_ ? 8 : 0, boardFirst_ ? 6 : 0);
+        auto* scaleLabel = new QLabel(QStringLiteral("界面字号"));
+        scale_ = new QSlider(Qt::Horizontal);
+        scale_->setAccessibleName(scaleLabel->text());
+        scale_->setRange(minFontScale, maxFontScale);
+        scale_->setSingleStep(1);
+        scale_->setPageStep(5);
+        scale_->setMaximumWidth(160);
+        scaleLabel->setBuddy(scale_);
+        scalePreview_ = new QLabel;
+        scalePreview_->setAccessibleName(QStringLiteral("字号预览"));
+        scalePreview_->setFixedWidth(112);
+        appearance->addWidget(scaleLabel);
+        appearance->addWidget(scale_);
+        appearance->addWidget(scalePreview_);
+        appearance->addStretch();
+        if (navigation) {
+            auto* appearanceButton = new QToolButton(this);
+            appearanceButton->setText(QStringLiteral("外观"));
+            appearanceButton->setAccessibleName(QStringLiteral("外观与界面字号"));
+            appearanceButton->setPopupMode(QToolButton::InstantPopup);
+            auto* appearanceMenu = new QMenu(appearanceButton);
+            auto* sliderAction = new QWidgetAction(appearanceMenu);
+            sliderAction->setDefaultWidget(appearancePanel);
+            appearanceMenu->addAction(sliderAction);
+            appearanceButton->setMenu(appearanceMenu);
+            navigation->insertWidget(navigation->count() - 1, appearanceButton);
+        } else {
+            layout->addWidget(appearancePanel);
+        }
+        if (startupStore) {
+            const auto utf8 = source.u8string();
+            const auto database = QString::fromUtf8(reinterpret_cast<const char*>(utf8.data()),
+                                                     static_cast<qsizetype>(utf8.size()));
+            layout->addWidget(createStartupSettingsRow(this, std::move(startupStore),
+                QCoreApplication::applicationFilePath(), database), 0, Qt::AlignLeft);
+        }
+
+        counts_ = new QLabel;
+        layout->addWidget(counts_);
+
+        auto* splitter = new QSplitter(Qt::Horizontal);
+        table_ = new QTableView;
+        model_ = new ProjectModel(table_);
+        table_->setModel(model_);
+        table_->setAccessibleName(QStringLiteral("项目清单"));
+        table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        table_->setAlternatingRowColors(true);
+        table_->setWordWrap(false);
+        table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table_->setColumnWidth(1, 118);
+        table_->setColumnWidth(2, 128);
+        table_->setColumnWidth(3, 104);
+        table_->setColumnWidth(4, 56);
+        table_->setColumnWidth(5, 116);
+        table_->verticalHeader()->hide();
+        baseRowHeight_ = table_->verticalHeader()->defaultSectionSize();
+        table_->verticalHeader()->setMinimumSectionSize(1);
+        table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+        projectViews_ = new QStackedWidget;
+        projectViews_->addWidget(table_);
+        splitter->addWidget(projectViews_);
+
+        auto* side = new QWidget;
+        detailsPane_ = side;
+        detailsPane_->setObjectName(QStringLiteral("projectDetailsPane"));
+        side->setMinimumWidth(224);
+        auto* sideLayout = new QVBoxLayout(side);
+        selected_ = new QLabel;
+        if (!boardFirst_) sideLayout->addWidget(selected_);
+        if (boardFirst_) {
+            auto* header = new QHBoxLayout;
+            auto* title = new QLabel(QStringLiteral("项目详情"), side);
+            auto headingFont = title->font();
+            headingFont.setWeight(QFont::DemiBold);
+            title->setFont(headingFont);
+            auto* closeDetails = new QToolButton(side);
+            closeDetails->setText(QStringLiteral("收起详情"));
+            closeDetails->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            closeDetails->setIcon(style()->standardIcon(QStyle::SP_ArrowRight));
+            connect(closeDetails, &QToolButton::clicked, this, [this] {
+                detailOpen_ = false;
+                updateDetailsPaneVisibility();
+            });
+            header->addWidget(title);
+            header->addStretch();
+            header->addWidget(selected_);
+            header->addWidget(closeDetails);
+            sideLayout->addLayout(header);
+        }
+        details_ = new QLabel;
+        details_->setWordWrap(true);
+        details_->setTextFormat(Qt::PlainText);
+        sideLayout->addWidget(details_);
+        materialState_ = new QLabel(side);
+        materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
+        materialState_->setTextFormat(Qt::PlainText);
+        materialState_->setWordWrap(true);
+        sideLayout->addWidget(materialState_);
+        materialFiles_ = new QTreeWidget(side);
+        materialFiles_->setObjectName(QStringLiteral("registeredMaterials"));
+        materialFiles_->setAccessibleName(QStringLiteral("已登记材料"));
+        materialFiles_->setHeaderLabels({QStringLiteral("文件名"), QStringLiteral("类别"), QStringLiteral("大小")});
+        materialFiles_->setRootIsDecorated(false);
+        materialFiles_->setUniformRowHeights(true);
+        materialFiles_->setAlternatingRowColors(true);
+        materialFiles_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        materialFiles_->setMinimumHeight(74);
+        materialFiles_->hide();
+        materialFiles_->header()->setStretchLastSection(false);
+        materialFiles_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+        materialFiles_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        materialFiles_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        sideLayout->addWidget(materialFiles_, 1);
+        if (supplemental_.lookup && supplemental_.submit) {
+            supplementalAction_ = new QPushButton(QStringLiteral("补同步到原站…"), side);
+            supplementalAction_->setObjectName(QStringLiteral("trialSupplementalAction"));
+            sideLayout->addWidget(supplementalAction_);
+            connect(supplementalAction_, &QPushButton::clicked, this, [this] { confirmSupplemental(); });
+        }
+        auto* targetLabel = new QLabel(QStringLiteral("设置选中项目的状态"));
+        target_ = new QComboBox;
+        target_->setAccessibleName(targetLabel->text());
+        for (int i = 0; i < editableStatusCount; ++i) {
+            target_->addItem(statusName(statuses[i]));
+        }
+        targetLabel->setBuddy(target_);
+        sideLayout->addWidget(targetLabel);
+        sideLayout->addWidget(target_);
+        apply_ = new QPushButton(QStringLiteral("更新所选项目"));
+        archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
+        archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
+        if (boardFirst_) {
+            auto* statusActions = new QHBoxLayout;
+            statusActions->addWidget(apply_, 1);
+            statusActions->addWidget(archiveAction_, 1);
+            sideLayout->addLayout(statusActions);
+        } else {
+            sideLayout->addWidget(apply_);
+            sideLayout->addWidget(archiveAction_);
+        }
+        if (trial && store_.canEdit()) {
+            DeliveryQueue::ResultReady resultReady;
+            if (wake == DeliveryTrialWake::queued) {
+                resultReady = [this] {
+                    QMetaObject::invokeMethod(this, [this] { readDeliveryResults(); }, Qt::QueuedConnection);
+                };
+            }
+            delivery_.emplace(std::move(trial), static_cast<bool>(observeDelivery_), std::move(resultReady));
+            deliveryAction_ = new QPushButton(QStringLiteral("交付所选项目"));
+            deliveryAction_->setObjectName(QStringLiteral("trialDeliveryAction"));
+            sideLayout->addWidget(deliveryAction_);
+            deliveryRecheck_ = new QPushButton(QStringLiteral("重新核对所选项目"));
+            deliveryRecheck_->setObjectName(QStringLiteral("trialDeliveryRecheck"));
+            sideLayout->addWidget(deliveryRecheck_);
+            deliveryNotice_ = new QLabel;
+            deliveryNotice_->setObjectName(QStringLiteral("trialDeliveryResult"));
+            deliveryNotice_->setTextFormat(Qt::PlainText);
+            deliveryNotice_->setWordWrap(true);
+            if (!boardFirst_) sideLayout->addWidget(deliveryNotice_);
+            connect(deliveryAction_, &QPushButton::clicked, this, [this] { queueSelectedDelivery(); });
+            connect(deliveryRecheck_, &QPushButton::clicked, this, [this] { recheckSelectedDelivery(); });
+            recheckTimer_.setInterval(35);
+            connect(&recheckTimer_, &QTimer::timeout, this, [this] { finishDeliveryRecheck(); });
+            deliveryTimer_.setInterval(wake == DeliveryTrialWake::poll ? 35 : 250);
+            connect(&deliveryTimer_, &QTimer::timeout, this, [this] { readDeliveryResults(); });
+        }
+        splitter->addWidget(side);
+        splitter->setStretchFactor(0, 1);
+        splitter->setCollapsible(0, false);
+        splitter->setCollapsible(1, false);
+        layout->addWidget(splitter, 1);
+        if (boardFirst_ && deliveryNotice_) layout->addWidget(deliveryNotice_);
+
+        message_ = new QLabel(store_.canEdit() && !importTrial_
+            ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
+            : QStringLiteral("此数据库未标记版本，暂仅浏览；不会修改原文件。"));
+        message_->setWordWrap(true);
+        layout->addWidget(message_);
+
+        searchTimer_.setSingleShot(true);
+        searchTimer_.setInterval(120);
+        connect(&searchTimer_, &QTimer::timeout, this, [this] { reload(); });
+        connect(search_, &QLineEdit::textChanged, this, [this] {
+            searchTimer_.start();
+            updateDetails();
+        });
+        connect(filter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(receiptFilter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(table_->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] { updateDetails(); });
+        connect(table_->selectionModel(), &QItemSelectionModel::currentRowChanged, this, [this] { updateDetails(); });
+        connect(apply_, &QPushButton::clicked, this, [this] { applyStatus(); });
+        connect(archiveFilter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reload();
+        });
+        connect(archiveAction_, &QPushButton::clicked, this, [this] { applyArchive(); });
+        connect(view_, &QComboBox::currentIndexChanged, this, [this](int index) {
+            if (index != 0) ensureBoard();
+            projectViews_->setCurrentIndex(index);
+            updateDetailsPaneVisibility();
+            refreshBoardLanes();
+        });
+
+        baseFont_ = font();
+        scaleTimer_.setSingleShot(true);
+        scaleTimer_.setInterval(100);
+        connect(&scaleTimer_, &QTimer::timeout, this, [this] { applyFontScale(scale_->value(), true); });
+        connect(scale_, &QSlider::sliderPressed, &scaleTimer_, &QTimer::stop);
+        connect(scale_, &QSlider::sliderReleased, this, [this] {
+            scaleTimer_.stop();
+            applyFontScale(scale_->value(), true);
+        });
+        connect(scale_, &QSlider::valueChanged, this, [this](int value) {
+            previewFontScale(value);
+            if (!scale_->isSliderDown()) scaleTimer_.start();
+        });
+        bool valid = false;
+        const int saved = settings_.value(QLatin1String(fontScaleKey), defaultFontScale).toInt(&valid);
+        const int initial = valid && saved >= minFontScale && saved <= maxFontScale ? saved : defaultFontScale;
+        {
+            const QSignalBlocker blockScale(scale_);
+            scale_->setValue(initial);
+        }
+        previewFontScale(initial);
+        applyFontScale(initial, false);
+        render(store_.listProjects());
+        if (boardFirst_) view_->setCurrentIndex(1);
+    }
+
+    bool refreshImportTrial(std::int64_t expectedProject)
+    {
+        if (!importTrial_ || expectedProject < 1 || delivery_) return false;
+        try {
+            ProjectStore snapshot(source_);
+            const auto listing = snapshot.listProjects();
+            const auto expected = std::find_if(listing.projects.begin(), listing.projects.end(), [&](const Project& row) {
+                const auto& binding = row.originalSiteBinding;
+                return row.id == expectedProject && binding && binding->accountUsername == "fixture-a" &&
+                    binding->taskId == "991001" && binding->workspaceRegistered == true;
+            });
+            if (expected == listing.projects.end()) return false;
+            store_ = std::move(snapshot);
+            loadedMaterialsProject_.reset();
+            reload();
+            return true;
+        } catch (const std::exception&) { return false; }
+    }
+
+    bool setTrialSiteState(VerifiedTrialDelivery receipt, TrialSiteState state)
+    {
+        if (!afterVerified_ || receipt.project<=0 || receipt.event<=0 || receipt.zip<=0) return false;
+        try {
+            const ProjectStore fresh(source_);
+            if (fresh.currentZipDeliveryEvent(receipt.project,receipt.zip,receipt.event-1)!=receipt.event) return false;
+            siteResults_[receipt.project] = {receipt,state};
+            updateDetails();
+            return true;
+        } catch (const std::exception&) { return false; }
+    }
+
+    ~PrototypeWindow() override
+    {
+        deliveryTimer_.stop();
+        delivery_.reset();
+    }
+
+protected:
+    void closeEvent(QCloseEvent* event) override
+    {
+        if (!delivery_) {
+            QWidget::closeEvent(event);
+            return;
+        }
+        // Match the stable panel's close-to-background distinction in this trial.
+        hide();
+        event->ignore();
+    }
+
+private:
+    std::optional<SupplementalTrialPreview> supplementalPreview(std::int64_t project) const
+    {
+        try {
+            const auto proof = supplemental_.lookup(project);
+            if (!proof || proof->project != project || proof->zip <= 0 || proof->event <= 0 ||
+                proof->round != 1 || proof->account.empty() || proof->task.empty() || proof->revision.empty()) return {};
+            return proof;
+        } catch (const std::exception&) { return {}; }
+    }
+
+    std::int64_t selectedSupplementalProject() const
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.size() != 1) return 0;
+        const auto* project = model_->projectAt(rows.first().row());
+        return project && project->status == Status::delivered && !project->blocked &&
+            project->originalSiteBinding ? project->id : 0;
+    }
+
+    void confirmSupplemental()
+    {
+        const auto project = selectedSupplementalProject();
+        if (!project || supplementalBusy_) return;
+        const auto shown = supplementalPreview(project);
+        if (!shown) {
+            message_->setText(QStringLiteral("原站关联或归档已变化，未提交。"));
+            return;
+        }
+        supplementalBusy_ = true;
+        supplementalAction_->setEnabled(false);
+        QMessageBox dialog(QMessageBox::Question, QStringLiteral("补同步到原站"),
+            QStringLiteral("原站任务 #%1（账号 %2）。沿用已有本机归档和首次交付记录，不重新归档。")
+                .arg(decode(shown->task), decode(shown->account)),
+            QMessageBox::Yes | QMessageBox::No, this);
+        dialog.setObjectName(QStringLiteral("trialSupplementalConfirm"));
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.button(QMessageBox::Yes)->setText(QStringLiteral("确认补同步"));
+        dialog.button(QMessageBox::No)->setText(QStringLiteral("取消"));
+        dialog.setDefaultButton(QMessageBox::No);
+        dialog.setEscapeButton(QMessageBox::No);
+        if (dialog.exec() != QMessageBox::Yes) {
+            supplementalBusy_ = false;
+            updateDetails();
+            return;
+        }
+        QTimer::singleShot(0, this, [this, project, shown] {
+            supplementalBusy_ = false;
+            if (selectedSupplementalProject() == project && supplementalPreview(project) == shown)
+                supplemental_.submit(*shown);
+            else
+                message_->setText(QStringLiteral("原站关联或归档已变化，未提交。"));
+            updateDetails();
+        });
+    }
+
+    void previewFontScale(int percent)
+    {
+        scalePreview_->setFont(scaledFont(baseFont_, percent));
+        scalePreview_->setText(QStringLiteral("预览 %1%").arg(percent));
+    }
+
+    const Project* selectedDeliveryProject() const
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.size() != 1) return nullptr;
+        const auto* project = model_->projectAt(rows.first().row());
+        return project && canQueueDelivery(*project) ? project : nullptr;
+    }
+
+    bool canQueueDelivery(const Project& project) const
+    {
+        return delivery_ && !archivedView() && !searchTimer_.isActive() &&
+            project.status == Status::ready && !project.blocked &&
+            !pendingDelivery_.contains(project.id) && !unverifiedDelivery_.contains(project.id);
+    }
+
+    using DeliveryClock = std::chrono::steady_clock;
+    struct DeliveryProof {
+        std::int64_t zip;
+        std::int64_t afterEvent;
+        std::optional<std::int64_t> expectedEvent{};
+        bool matches(const ProjectStore& store, std::int64_t project) const
+        {
+            const auto actual = store.currentZipDeliveryEvent(project, zip, afterEvent);
+            return actual && (!expectedEvent || expectedEvent == actual);
+        }
+    };
+    struct PendingDelivery {
+        DeliveryProof proof;
+        int probeAttempt;
+        DeliveryClock::time_point probeStart;
+    };
+
+    void observeDelivery(int attempt, DeliveryProbeStage stage, DeliveryProbeOutcome outcome,
+                         DeliveryClock::time_point start, DeliveryClock::time_point finish) noexcept
+    {
+        if (!observeDelivery_) return;
+        try {
+            observeDelivery_({attempt, stage, outcome,
+                std::chrono::duration_cast<std::chrono::microseconds>(finish - start).count()});
+        } catch (...) {
+            // Diagnostic failures cannot change acceptance or receipt state.
+        }
+    }
+
+    void queueSelectedDelivery()
+    {
+        const auto* project = selectedDeliveryProject();
+        if (project) queueDeliveryFor(project->id);
+    }
+
+    void queueDeliveryFor(std::int64_t id)
+    {
+        const auto started = DeliveryClock::now();
+        // A board card can move during a refresh and need not be selected.
+        // Programmatic and row actions share the same current eligibility gate.
+        const Project* liveProject = nullptr;
+        for (int row = 0; row < model_->rowCount(); ++row) {
+            const auto* candidate = model_->projectAt(row);
+            if (candidate && candidate->id == id) {
+                liveProject = candidate;
+                break;
+            }
+        }
+        if (!liveProject || !canQueueDelivery(*liveProject)) return;
+        std::pair<std::int64_t, std::int64_t> proof;
+        try {
+            const auto candidate = store_.previewZipDelivery(id, source_.parent_path());
+            if (candidate.state != ZipDeliverySourceState::singleZip || !candidate.zipId) {
+                deliveryNotice_->setText(QStringLiteral("未找到唯一可交付的 ZIP，请先核对材料。"));
+                return;
+            }
+            proof = {*candidate.zipId, store_.latestDeliveryEventId(id)};
+        } catch (const std::exception&) {
+            deliveryNotice_->setText(QStringLiteral("无法核对本机交付记录，未加入队列。"));
+            return;
+        }
+        const auto preflight = DeliveryClock::now();
+        const auto admitted = delivery_->enqueue(id);
+        const auto enqueued = DeliveryClock::now();
+        if (admitted != DeliveryQueue::Enqueue::accepted) {
+            deliveryNotice_->setText(admitted == DeliveryQueue::Enqueue::full
+                ? QStringLiteral("交付队列已满，请稍后重试。")
+                : QStringLiteral("此项目暂不能入队，请先核对当前结果。"));
+            return;
+        }
+        if (pendingDelivery_.empty()) deliveryTotals_.fill(0);
+        failedDelivery_.erase(id);
+        const auto probe = observeDelivery_ ? ++nextProbeAttempt_ : 0;
+        pendingDelivery_.emplace(id, PendingDelivery{{proof.first, proof.second}, probe, started});
+        observeDelivery(probe, DeliveryProbeStage::preflight, DeliveryProbeOutcome::measured, started, preflight);
+        observeDelivery(probe, DeliveryProbeStage::admitted, DeliveryProbeOutcome::measured, started, enqueued);
+        showDeliveryTotals();
+        if (!deliveryTimer_.isActive()) deliveryTimer_.start();
+        updateDetails();
+    }
+
+    void readDeliveryResults()
+    {
+        if (!delivery_) return;
+        const auto results = delivery_->takeResults();
+        if (results.empty()) return;
+        const auto polled = DeliveryClock::now();
+        std::optional<ProjectStore> fresh;
+        std::array<int, 500> verifiedProbes{};
+        std::size_t probeCount = 0;
+        int verified = 0, failed = 0;
+        for (const auto& row : results) {
+            const auto attempt = pendingDelivery_.extract(row.project);
+            if (!attempt.empty() && row.timing) {
+                const auto id = attempt.mapped().probeAttempt;
+                const auto& time = *row.timing;
+                observeDelivery(id, DeliveryProbeStage::queueWait, DeliveryProbeOutcome::measured,
+                                time.enqueued, time.workerStart);
+                observeDelivery(id, DeliveryProbeStage::worker, DeliveryProbeOutcome::measured,
+                                time.workerStart, time.workerFinish);
+                observeDelivery(id, DeliveryProbeStage::resultPoll, DeliveryProbeOutcome::measured,
+                                time.published, polled);
+            }
+            const auto sample = [&](DeliveryProbeOutcome outcome) {
+                if (!attempt.empty()) {
+                    const auto& info = attempt.mapped();
+                    observeDelivery(info.probeAttempt, DeliveryProbeStage::receipt, outcome,
+                                    info.probeStart, DeliveryClock::now());
+                }
+            };
+            if (!attempt.empty() && (row.outcome == DeliveryQueue::Outcome::committed ||
+                                     row.outcome == DeliveryQueue::Outcome::awaitingVerification)) {
+                const auto reading = DeliveryClock::now();
+                auto& info = attempt.mapped();
+                info.proof.expectedEvent = row.event;
+                try {
+                    if (!fresh) fresh.emplace(source_);
+                    const auto event = fresh->currentZipDeliveryEvent(row.project, info.proof.zip, info.proof.afterEvent);
+                    if (event && (!info.proof.expectedEvent || event == info.proof.expectedEvent)) {
+                        delivery_->acceptVerifiedCommit(row.project);
+                        observeDelivery(info.probeAttempt, DeliveryProbeStage::readback, DeliveryProbeOutcome::verified,
+                                        reading, DeliveryClock::now());
+                        ++verified;
+                        if (observeDelivery_ && probeCount < verifiedProbes.size())
+                            verifiedProbes[probeCount++] = info.probeAttempt;
+                        sample(DeliveryProbeOutcome::verified);
+                        if (afterVerified_) {
+                            const VerifiedTrialDelivery verifiedReceipt{row.project,info.proof.zip,*event};
+                            QTimer::singleShot(0, this, [this,verifiedReceipt]{
+                                try {afterVerified_(verifiedReceipt);} catch (const std::exception&) {
+                                    // A fixture-side continuation cannot invalidate the verified local delivery.
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                } catch (const std::exception&) {
+                    // No advance when the committed event cannot be read back.
+                }
+                observeDelivery(info.probeAttempt, DeliveryProbeStage::readback, DeliveryProbeOutcome::review,
+                                reading, DeliveryClock::now());
+            }
+            if (row.outcome == DeliveryQueue::Outcome::failed || row.outcome == DeliveryQueue::Outcome::cancelled) {
+                ++failed;
+                failedDelivery_.insert(row.project);
+                sample(DeliveryProbeOutcome::failed);
+            } else {
+                if (!attempt.empty()) unverifiedDelivery_.emplace(row.project, attempt.mapped().proof);
+                sample(DeliveryProbeOutcome::review);
+            }
+        }
+        if (verified) {
+            const auto refreshing = DeliveryClock::now();
+            store_ = std::move(*fresh);
+            ++snapshotEpoch_;
+            reload();
+            const auto refreshed = DeliveryClock::now();
+            for (std::size_t i = 0; i < probeCount; ++i)
+                observeDelivery(verifiedProbes[i], DeliveryProbeStage::refresh, DeliveryProbeOutcome::measured,
+                                refreshing, refreshed);
+        }
+        deliveryTotals_[0] += verified;
+        deliveryTotals_[1] += failed;
+        showDeliveryTotals();
+        if (pendingDelivery_.empty()) deliveryTimer_.stop();
+        updateDetails();
+    }
+    void showDeliveryTotals()
+    {
+        deliveryNotice_->setText(QStringLiteral("后台交付：处理中 %1，已核对 %2，失败 %3，待核对 %4。")
+            .arg(pendingDelivery_.size()).arg(deliveryTotals_[0]).arg(deliveryTotals_[1]).arg(unverifiedDelivery_.size()));
+    }
+
+    std::int64_t selectedRecheckProject() const
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.size() != 1 || archivedView() || searchTimer_.isActive() || recheckResult_.valid()) return 0;
+        const auto* project = model_->projectAt(rows.first().row());
+        return project && !project->blocked && unverifiedDelivery_.contains(project->id) ? project->id : 0;
+    }
+
+    void recheckSelectedDelivery()
+    {
+        const auto id = selectedRecheckProject();
+        if (!id) return;
+        const auto proof = unverifiedDelivery_.at(id);
+        // packaged_task's future never waits on destruction. The pool job owns
+        // only immutable proof and path data, not this window.
+        auto task = std::make_shared<std::packaged_task<std::unique_ptr<ProjectStore>()>>(
+            [source = source_, id, proof]() -> std::unique_ptr<ProjectStore> {
+                auto readOnly = std::make_unique<ProjectStore>(source);
+                return proof.matches(*readOnly, id) ? std::move(readOnly) : nullptr;
+            });
+        recheckResult_ = task->get_future();
+        recheckProject_ = id;
+        recheckEpoch_ = snapshotEpoch_;
+        QThreadPool::globalInstance()->start([task] { (*task)(); });
+        recheckTimer_.start();
+        updateDetails();
+    }
+
+    void finishDeliveryRecheck()
+    {
+        using namespace std::chrono_literals;
+        if (recheckResult_.wait_for(0ms) != std::future_status::ready) return;
+        recheckTimer_.stop();
+        std::unique_ptr<ProjectStore> verified;
+        try { verified = recheckResult_.get(); } catch (const std::exception&) {}
+        if (verified && snapshotEpoch_ == recheckEpoch_ && unverifiedDelivery_.erase(recheckProject_)) {
+            delivery_->acceptVerifiedCommit(recheckProject_);
+            store_ = std::move(*verified);
+            ++snapshotEpoch_;
+            ++deliveryTotals_[0];
+            reload();
+            showDeliveryTotals();
+        } else {
+            deliveryNotice_->setText(QStringLiteral("仍待核对，未重新交付。"));
+        }
+        updateDetails();
+    }
+
+    void applyFontScale(int percent, bool persist)
+    {
+        if (percent == activeScale_) return;
+        struct LaneAnchor {
+            QPersistentModelIndex item;
+            int offset{};
+        };
+        std::array<LaneAnchor, 3> visibleLanes{};
+        for (std::size_t i = 0; i < laneViews_.size(); ++i) {
+            auto* lane = laneViews_[i];
+            if (!lane || !lane->isVisible() || !lane->verticalScrollBar()->value()) continue;
+            const auto top = lane->indexAt(QPoint(lane->viewport()->width() / 2, 0));
+            if (top.isValid()) visibleLanes[i] = {QPersistentModelIndex(top), lane->visualRect(top).top()};
+        }
+        const int anchor = table_->rowAt(0);
+        const int offset = anchor < 0 ? 0 : table_->rowViewportPosition(anchor);
+        const auto changed = scaledFont(baseFont_, percent);
+        setFont(changed);
+        table_->verticalHeader()->setDefaultSectionSize(
+            std::max(QFontMetrics(changed).height() + 6, baseRowHeight_ * percent / 100));
+        if (anchor >= 0) {
+            table_->scrollTo(model_->index(anchor, 0), QAbstractItemView::PositionAtTop);
+            const int delta = table_->rowViewportPosition(anchor) - offset;
+            const int clip = std::max(0, -offset);
+            const int correction = std::max(0, clip - table_->rowHeight(anchor) + 1);
+            table_->verticalScrollBar()->setValue(table_->verticalScrollBar()->value() + delta - correction);
+        }
+        for (std::size_t i = 0; i < visibleLanes.size(); ++i) {
+            const auto& saved = visibleLanes[i];
+            if (!saved.item.isValid()) continue;
+            auto* lane = laneViews_[i];
+            lane->scrollTo(saved.item, QAbstractItemView::PositionAtTop);
+            const auto rect = lane->visualRect(saved.item);
+            const int target = std::max(saved.offset, 1 - rect.height());
+            auto* scroll = lane->verticalScrollBar();
+            scroll->setValue(scroll->value() + rect.top() - target);
+        }
+        activeScale_ = percent;
+        if (persist) settings_.setValue(QLatin1String(fontScaleKey), percent);
+    }
+
+    bool archivedView() const { return archiveFilter_->currentIndex() == 1; }
+
+    void updateDetailsPaneVisibility()
+    {
+        if (boardFirst_) detailsPane_->setVisible(view_->currentIndex() == 0 || detailOpen_);
+        updateMaterials();
+    }
+
+    void updateMaterials()
+    {
+        if (detailsPane_->isHidden() || loadedMaterialsProject_ == detailsProject_) return;
+        loadedMaterialsProject_ = detailsProject_;
+        materialFiles_->clear();
+        if (!detailsProject_) {
+            materialFiles_->hide();
+            materialState_->clear();
+            return;
+        }
+        const auto docs = store_.listRegisteredMaterials(*detailsProject_);
+        materialState_->setText(docs.unavailable ? QStringLiteral("暂时无法读取登记材料") :
+            docs.incomplete ? QStringLiteral("部分材料登记无法核对") :
+            docs.files.empty() ? QStringLiteral("暂无已登记材料") : QStringLiteral("已登记材料"));
+        for (const auto& doc : docs.files) {
+            const auto name = decode(doc.filename);
+            auto* item = new QTreeWidgetItem(materialFiles_, {name,
+                doc.zipArchive ? QStringLiteral("ZIP归档") : QStringLiteral("工作文件"),
+                locale().formattedDataSize(doc.bytes, 1)});
+            item->setToolTip(0, QStringLiteral("<qt>%1</qt>").arg(name.toHtmlEscaped()));
+        }
+        materialFiles_->setVisible(!docs.files.empty());
+    }
+
+    void ensureBoard()
+    {
+        if (projectViews_->count() > 1) return;
+        auto* board = new QWidget;
+        auto* layout = new QHBoxLayout(board);
+        layout->setContentsMargins(0, 0, 0, 0);
+        constexpr std::array keys{Status::pending, Status::ready, Status::delivered};
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            auto* pane = new QFrame(board);
+            pane->setObjectName(QStringLiteral("workspaceBoardLane"));
+            auto* column = new QVBoxLayout(pane);
+            column->setContentsMargins(boardFirst_ ? 8 : 0, boardFirst_ ? 8 : 0,
+                                       boardFirst_ ? 8 : 0, boardFirst_ ? 8 : 0);
+            laneHeaders_[i] = new QLabel(pane);
+            if (boardFirst_) {
+                auto font = laneHeaders_[i]->font();
+                font.setBold(true);
+                laneHeaders_[i]->setFont(font);
+            }
+            column->addWidget(laneHeaders_[i]);
+            auto* workspaceLane = boardFirst_ ? new WorkspaceLaneView(pane) : nullptr;
+            auto* lane = workspaceLane ? workspaceLane : new QListView(pane);
+            lane->setAccessibleName(i == 2 ? QStringLiteral("已完成列") : statusName(keys[i]) + QStringLiteral("列"));
+            auto* proxy = new ProjectLaneModel(*model_, keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
+            lane->setModel(proxy);
+            lane->setModelColumn(0);
+            lane->setWordWrap(true);
+            lane->setResizeMode(QListView::Adjust);
+            lane->setLayoutMode(QListView::Batched);
+            lane->setBatchSize(100);
+            lane->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+            lane->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            lane->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+            if (boardFirst_) {
+                lane->setFrameShape(QFrame::NoFrame);
+                lane->setSpacing(2);
+                auto* delegate = new WorkspaceLaneDelegate(lane);
+                lane->setItemDelegate(delegate);
+                pane->setStyleSheet(workspaceLaneStyle());
+                workspaceLane->openProject = [this, proxy](const QModelIndex& visible) {
+                    const auto source = proxy->mapToSource(visible);
+                    if (!source.isValid()) return;
+                    table_->selectionModel()->setCurrentIndex(source,
+                        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                    detailOpen_ = true;
+                    updateDetailsPaneVisibility();
+                };
+                if (keys[i] == Status::ready && delivery_) {
+                    workspaceLane->deliveryState = [this, proxy](const QModelIndex& index)
+                        -> std::optional<WorkspaceLaneView::InlineDelivery> {
+                        const auto source = proxy->mapToSource(index);
+                        const auto* project = source.isValid() ? model_->projectAt(source.row()) : nullptr;
+                        if (!project || archivedView()) return std::nullopt;
+                        const auto caption = pendingDelivery_.contains(project->id) ? QStringLiteral("交付中")
+                            : unverifiedDelivery_.contains(project->id) ? QStringLiteral("待核对")
+                            : failedDelivery_.contains(project->id) ? QStringLiteral("重试") : QStringLiteral("交付");
+                        return WorkspaceLaneView::InlineDelivery{project->id, decode(project->name), caption,
+                                                                 canQueueDelivery(*project)};
+                    };
+                    workspaceLane->deliver = [this](std::int64_t id) { queueDeliveryFor(id); };
+                    delegate->deliverySpace = [workspaceLane](const QModelIndex& index) {
+                        return workspaceLane->deliveryState(index) ? workspaceLane->actionWidth() + 5 : 0;
+                    };
+                }
+            }
+            auto* bar = lane->verticalScrollBar();
+            bar->setFixedWidth(16);
+            bar->setStyleSheet(QStringLiteral("QScrollBar::handle:vertical:disabled { background: transparent; }"));
+            connect(bar, &QScrollBar::rangeChanged, bar, [bar](int minimum, int maximum) {
+                bar->setEnabled(maximum > minimum);
+            });
+            bar->setEnabled(false);
+            connect(lane, &QListView::clicked, this, [this, proxy](const QModelIndex& visible) {
+                const auto source = proxy->mapToSource(visible);
+                if (source.isValid()) {
+                    table_->selectionModel()->setCurrentIndex(source,
+                        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+                }
+            });
+            laneViews_[i] = lane;
+            laneModels_[i] = proxy;
+            column->addWidget(lane, 1);
+            layout->addWidget(pane, 1);
+        }
+        projectViews_->addWidget(board);
+    }
+
+    void refreshBoardLanes()
+    {
+        if (!laneViews_[0]) return;
+        const auto* selected = table_->selectionModel();
+        const auto row = selected->currentIndex().row();
+        const auto current = row >= 0 && selected->isRowSelected(row, {})
+            ? model_->index(row, 0) : QModelIndex();
+        const std::array titles{QStringLiteral("待开发"), QStringLiteral("待交付"), QStringLiteral("已完成")};
+        for (std::size_t i = 0; i < laneViews_.size(); ++i) {
+            laneHeaders_[i]->setText(QStringLiteral("%1 · 当前 %2 项").arg(titles[i]).arg(laneModels_[i]->projectCount()));
+            const auto projected = laneModels_[i]->mapFromSource(current);
+            auto* selection = laneViews_[i]->selectionModel();
+            if (projected.isValid()) {
+                selection->setCurrentIndex(projected, QItemSelectionModel::ClearAndSelect);
+            } else {
+                selection->clear();
+            }
+            if (boardFirst_) static_cast<WorkspaceLaneView*>(laneViews_[i])->scheduleDeliveryControls();
+        }
+    }
+
+    std::optional<std::int64_t> selectedReceipt() const
+    {
+        const auto id = receiptFilter_->currentData().toLongLong();
+        return id > 0 ? std::optional<std::int64_t>(id) : std::nullopt;
+    }
+
+    void updateReceiptFilter(const std::vector<IntakeReceiptBatch>& options)
+    {
+        const qlonglong id = receiptFilter_->currentData().toLongLong();
+        QList<QPair<qlonglong, QString>> entries;
+        for (auto iter = options.rbegin(); iter != options.rend(); ++iter) {
+            entries.append({static_cast<qlonglong>(iter->id), decode(iter->label)});
+        }
+        if (id > 0 && std::none_of(entries.begin(), entries.end(), [id](const auto& e) {
+                return e.first == id;
+            })) {
+            entries.append({id, QStringLiteral("回执 #%1（暂不可用）").arg(id)});
+        }
+        bool same = receiptFilter_->count() == entries.size() + 1;
+        for (qsizetype i = 0; same && i < entries.size(); ++i) {
+            const auto row = static_cast<int>(i) + 1;
+            same = receiptFilter_->itemData(row).toLongLong() == entries[i].first &&
+                receiptFilter_->itemText(row) == entries[i].second;
+        }
+        if (!same) {
+            const QSignalBlocker block(receiptFilter_);
+            receiptFilter_->clear();
+            receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
+            for (const auto& [key, label] : entries) receiptFilter_->addItem(label, key);
+            receiptFilter_->setCurrentIndex(std::max(0, receiptFilter_->findData(id)));
+        }
+        receiptFilter_->setVisible(!entries.empty());
+    }
+
+    void reload()
+    {
+        const int selectedFilter = filter_->currentIndex();
+        std::optional<Status> status;
+        if (selectedFilter > 0) {
+            status = statuses[selectedFilter - 1];
+        }
+        try {
+            const auto search = search_->text().trimmed().toUtf8().toStdString();
+            const auto archive = archivedView();
+            const auto receipt = selectedReceipt();
+            if (pendingDelivery_.empty() && unverifiedDelivery_.empty()) {
+                render(store_.listProjects(search, status, archive, receipt));
+                return;
+            }
+            // A fresh snapshot can contain a later commit whose result this window
+            // has not verified. Keep its display state (and status-filter counts)
+            // pending until its own proof succeeds. Do not alter the snapshot.
+            auto listing = store_.listProjects(search, std::nullopt, archive, receipt);
+            for (auto& project : listing.projects) {
+                if (project.status != Status::delivered ||
+                    (!pendingDelivery_.contains(project.id) && !unverifiedDelivery_.contains(project.id))) continue;
+                --listing.statusCounts[static_cast<std::size_t>(Status::delivered)];
+                ++listing.statusCounts[static_cast<std::size_t>(Status::ready)];
+                project.status = Status::ready;
+                project.collaboration = SyncState::absent;
+            }
+            if (status) std::erase_if(listing.projects, [status](const Project& row) { return row.status != *status; });
+            render(std::move(listing));
+        } catch (const std::exception& error) {
+            showError(this, QStringLiteral("无法刷新项目清单"), error);
+        }
+    }
+
+    void render(ProjectListing listing)
+    {
+        updateReceiptFilter(listing.receiptOptions);
+        auto* selectionModel = table_->selectionModel();
+        std::unordered_set<std::int64_t> selectedIds;
+        for (const auto& index : selectionModel->selectedRows()) {
+            selectedIds.insert(model_->projectAt(index.row())->id);
+        }
+        const auto* current = model_->projectAt(selectionModel->currentIndex().row());
+        const auto currentId = current ? current->id : 0;
+        const int topRow = table_->rowAt(0);
+        const auto* top = model_->projectAt(topRow);
+        const auto topId = top ? top->id : 0;
+        const int topOffset = top ? table_->rowViewportPosition(topRow) : 0;
+        const int previousScroll = table_->verticalScrollBar()->value();
+
+        {
+            const QSignalBlocker blockSelection(selectionModel);
+            model_->replace(std::move(listing.projects), selectedReceipt());
+            QItemSelection restored;
+            QModelIndex firstSelected;
+            QModelIndex currentIndex;
+            QModelIndex topIndex;
+            for (int row = 0; row < model_->rowCount(); ++row) {
+                const auto id = model_->projectAt(row)->id;
+                const auto index = model_->index(row, 0);
+                if (selectedIds.contains(id)) {
+                    restored.select(index, index);
+                    if (!firstSelected.isValid()) {
+                        firstSelected = index;
+                    }
+                }
+                if (id == currentId) {
+                    currentIndex = index;
+                }
+                if (id == topId) {
+                    topIndex = index;
+                }
+            }
+            selectionModel->select(restored, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            selectionModel->setCurrentIndex(currentIndex.isValid() ? currentIndex : firstSelected,
+                                            QItemSelectionModel::NoUpdate);
+            if (topIndex.isValid()) {
+                table_->scrollTo(topIndex, QAbstractItemView::PositionAtTop);
+                const int offset = table_->rowViewportPosition(topIndex.row()) - topOffset;
+                table_->verticalScrollBar()->setValue(table_->verticalScrollBar()->value() + offset);
+            } else {
+                table_->verticalScrollBar()->setValue(previousScroll);
+            }
+        }
+
+        QStringList counts;
+        const auto total = std::accumulate(listing.statusCounts.begin(), listing.statusCounts.end(), 0);
+        counts.append(QStringLiteral("共 %1 项").arg(total));
+        for (std::size_t i = 0; i < statuses.size(); ++i) {
+            counts.append(QStringLiteral("%1 %2").arg(statusName(statuses[i])).arg(listing.statusCounts[i]));
+        }
+        counts_->setText(counts.join(QStringLiteral("  ·  ")));
+        if (listing.receiptWarnings != 0) {
+            counts_->setText(counts_->text() + QStringLiteral("  ·  有收件回执无法核实，保留已确认的批次依据"));
+        }
+        updateDetails();
+    }
+
+    void updateDetails()
+    {
+        refreshBoardLanes();
+        const auto* selectionModel = table_->selectionModel();
+        const auto rows = selectionModel->selectedRows();
+        selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
+        target_->setEnabled(false);
+        apply_->setEnabled(false);
+        archiveAction_->setText(archivedView() ? QStringLiteral("恢复所选项目") : QStringLiteral("归档所选项目"));
+        archiveAction_->setEnabled(false);
+        if (deliveryAction_) deliveryAction_->setEnabled(selectedDeliveryProject() != nullptr);
+        if (deliveryRecheck_) deliveryRecheck_->setEnabled(selectedRecheckProject() != 0);
+        if (supplementalAction_) {
+            const bool eligible = selectedSupplementalProject() > 0;
+            supplementalAction_->setVisible(eligible);
+            supplementalAction_->setEnabled(eligible && !supplementalBusy_);
+        }
+        if (rows.isEmpty()) {
+            detailsProject_.reset();
+            updateMaterials();
+            details_->setText(QStringLiteral("选择项目查看摘要。按 Ctrl 或 Shift 可选择多项。"));
+            return;
+        }
+
+        const auto focusedRow = selectionModel->currentIndex().row();
+        const bool currentSelected = focusedRow >= 0 && selectionModel->isRowSelected(focusedRow, {});
+        const auto& project = *model_->projectAt(currentSelected ? focusedRow : rows.first().row());
+        detailsProject_ = project.id;
+        updateMaterials();
+        QStringList details{decode(project.name), statusName(project.status)};
+        if (pendingDelivery_.contains(project.id)) details.append(QStringLiteral("后台交付中"));
+        else if (unverifiedDelivery_.contains(project.id)) details.append(QStringLiteral("交付结果待核对，暂不重试"));
+        else if (failedDelivery_.contains(project.id)) details.append(QStringLiteral("交付失败，可以重试"));
+        const auto sync = syncStatusLabel(project.collaboration);
+        if (!sync.isEmpty()) details.append(sync);
+        if (!project.batchName.empty()) {
+            details.append(QStringLiteral("批次  %1").arg(decode(project.batchName)));
+        }
+        if (!project.dueDate.empty()) {
+            details.append(QStringLiteral("截止  %1").arg(decode(project.dueDate)));
+        }
+        if (project.originalSiteBinding) {
+            const auto& binding = *project.originalSiteBinding;
+            const auto original = siteResults_.find(project.id);
+            if (original!=siteResults_.end() && project.status==Status::delivered &&
+                    store_.latestDeliveryEventId(project.id)==original->second.first.event) {
+                switch (original->second.second) {
+                case TrialSiteState::pending: details.append(QStringLiteral("本机已交付，原站待确认")); break;
+                case TrialSiteState::verified: details.append(QStringLiteral("原站已读回确认")); break;
+                case TrialSiteState::review: details.append(QStringLiteral("原站结果待核对，不自动重发")); break;
+                }
+            }
+            details.append(QStringLiteral("这是家任务编号  %1").arg(decode(binding.taskId)));
+            details.append(QStringLiteral("绑定账号  %1").arg(decode(binding.accountUsername)));
+            if (binding.workspaceRegistered.has_value())
+                details.append(*binding.workspaceRegistered ? QStringLiteral("工作目录已登记")
+                                                            : QStringLiteral("工作目录待建立"));
+        }
+        if (project.originalSiteBatch) {
+            const auto& batch = *project.originalSiteBatch;
+            details.append(QStringLiteral("原站批次  %1（%2）· 共 %3 项")
+                .arg(decode(batch.label), decode(batch.id)).arg(static_cast<qlonglong>(batch.total)));
+        }
+        if (!project.receiptBatches.empty()) {
+            QStringList receiptSummaries;
+            const auto visibleCount = std::min<std::size_t>(project.receiptBatches.size(), 4);
+            for (std::size_t i = 0; i < visibleCount; ++i) {
+                const auto& batch = project.receiptBatches[i];
+                receiptSummaries.append(QStringLiteral("#%1 共 %2 项")
+                    .arg(static_cast<qlonglong>(batch.id)).arg(static_cast<qlonglong>(batch.total)));
+            }
+            if (visibleCount < project.receiptBatches.size()) receiptSummaries.append(QStringLiteral("…"));
+            details.append(QStringLiteral("收件回执  ") + receiptSummaries.join(QStringLiteral("、")));
+        }
+
+        bool blocked = false;
+        bool unresolvedDelivery = false;
+        for (const auto& index : rows) {
+            const auto& row = *model_->projectAt(index.row());
+            blocked = blocked || row.blocked;
+            unresolvedDelivery = unresolvedDelivery || row.collaboration == SyncState::pending ||
+                                 row.collaboration == SyncState::review;
+        }
+        if (blocked) {
+            details.append(QStringLiteral("所选项目中有工作目录需要恢复的项目。"));
+        } else if (rows.size() > 500) {
+            details.append(QStringLiteral("一次最多更新 500 项。"));
+        } else if (!searchTimer_.isActive() && !delivery_) {
+            target_->setEnabled(!importTrial_ && store_.canEdit() && !archivedView() && !unresolvedDelivery);
+            apply_->setEnabled(!importTrial_ && store_.canEdit() && !archivedView() && !unresolvedDelivery);
+            archiveAction_->setEnabled(!importTrial_ && store_.canEdit());
+        }
+        details_->setText(details.join(u'\n'));
+    }
+
+    void applyStatus()
+    {
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (importTrial_ || delivery_ || !store_.canEdit() || archivedView() || searchTimer_.isActive() ||
+                rows.isEmpty() || rows.size() > 500) {
+            return;
+        }
+        const auto target = statuses[target_->currentIndex()];
+        std::vector<std::int64_t> selectedIds;
+        std::vector<std::int64_t> deliveredIds;
+        selectedIds.reserve(rows.size());
+        for (const auto& index : rows) {
+            const auto& project = *model_->projectAt(index.row());
+            if (project.blocked) {
+                return;
+            }
+            selectedIds.push_back(project.id);
+            if (project.status == Status::delivered) {
+                deliveredIds.push_back(project.id);
+            }
+        }
+        if (!deliveredIds.empty()) {
+            const auto answer = QMessageBox::question(this, QStringLiteral("重设已交付项目状态"),
+                QStringLiteral("将选中的 %1 个项目设为「%2」？其中 %3 个项目已交付。\n\n"
+                               "继续操作会清除当前的交付确认，历史交付记录保留。")
+                    .arg(selectedIds.size()).arg(statusName(target)).arg(deliveredIds.size()),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (answer != QMessageBox::Yes) {
+                return;
+            }
+        }
+
+        try {
+            store_.setProjectStatus(selectedIds, target, deliveredIds);
+        } catch (const std::exception& error) {
+            showError(this, QStringLiteral("批量状态未更新"), error);
+            return;
+        }
+        searchTimer_.stop();
+        reload();
+        message_->setText(QStringLiteral("已在本窗口将 %1 个项目设为「%2」。")
+            .arg(selectedIds.size()).arg(statusName(target)));
+    }
+
+    void applyArchive()
+    {
+        if (importTrial_ || !archiveAction_->isEnabled() || !store_.canEdit() || searchTimer_.isActive()) {
+            return;
+        }
+        const auto rows = table_->selectionModel()->selectedRows();
+        if (rows.isEmpty() || rows.size() > 500) {
+            return;
+        }
+        std::vector<std::int64_t> ids;
+        ids.reserve(rows.size());
+        for (const auto& index : rows) {
+            const auto* project = model_->projectAt(index.row());
+            if (!project || project->blocked) return;
+            ids.push_back(project->id);
+        }
+        const bool archive = !archivedView();
+        try {
+            store_.setProjectArchived(ids, archive);
+        } catch (const std::exception& error) {
+            showError(this, QStringLiteral("未能更新归档状态"), error);
+            return;
+        }
+        reload();
+        message_->setText(archive ? QStringLiteral("已在本窗口归档 %1 个项目。").arg(ids.size())
+                                  : QStringLiteral("已在本窗口恢复 %1 个项目。").arg(ids.size()));
+    }
+
+    ProjectStore store_;
+    std::filesystem::path source_;
+    std::optional<DeliveryQueue> delivery_;
+    DeliveryTrialObserver observeDelivery_;
+    DeliveryTrialContinuation afterVerified_;
+    SupplementalTrialActions supplemental_;
+    bool supplementalBusy_{};
+    std::unordered_map<std::int64_t, std::pair<VerifiedTrialDelivery,TrialSiteState>> siteResults_;
+    int nextProbeAttempt_ = 0;
+    std::unordered_map<std::int64_t, PendingDelivery> pendingDelivery_;
+    std::unordered_set<std::int64_t> failedDelivery_;
+    std::unordered_map<std::int64_t, DeliveryProof> unverifiedDelivery_;
+    std::array<int, 2> deliveryTotals_{};
+    QTimer deliveryTimer_;
+    QTimer recheckTimer_;
+    std::future<std::unique_ptr<ProjectStore>> recheckResult_;
+    std::int64_t recheckProject_{};
+    std::uint64_t snapshotEpoch_{}, recheckEpoch_{};
+    QTimer searchTimer_;
+    QSettings settings_{QSettings::IniFormat, QSettings::UserScope,
+                        QStringLiteral("WorkBox"), QStringLiteral("CppPrototype")};
+    QTimer scaleTimer_;
+    QFont baseFont_;
+    int baseRowHeight_{};
+    int activeScale_{defaultFontScale};
+    QSlider* scale_{};
+    QLabel* scalePreview_{};
+    QLineEdit* search_{};
+    QComboBox* filter_{};
+    QComboBox* archiveFilter_{};
+    QComboBox* receiptFilter_{};
+    QComboBox* view_{};
+    QStackedWidget* projectViews_{};
+    QWidget* detailsPane_{};
+    bool boardFirst_{};
+    bool importTrial_{};
+    bool detailOpen_{};
+    std::array<QLabel*, 3> laneHeaders_{};
+    std::array<QListView*, 3> laneViews_{};
+    std::array<ProjectLaneModel*, 3> laneModels_{};
+    QLabel* counts_{};
+    QTableView* table_{};
+    ProjectModel* model_{};
+    QLabel* selected_{};
+    QLabel* details_{};
+    QLabel* materialState_{};
+    QTreeWidget* materialFiles_{};
+    std::optional<std::int64_t> detailsProject_;
+    std::optional<std::int64_t> loadedMaterialsProject_;
+    QComboBox* target_{};
+    QPushButton* apply_{};
+    QPushButton* archiveAction_{};
+    QPushButton* deliveryAction_{};
+    QPushButton* deliveryRecheck_{};
+    QPushButton* supplementalAction_{};
+    QLabel* deliveryNotice_{};
+    QLabel* message_{};
+};
+}
+
+namespace workbox::prototype {
+
+std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source, PrototypeLayout layout)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+                                             DeliveryTrialWake::poll, nullptr, layout);
+}
+
+std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+                                             DeliveryTrialWake::poll, nullptr, PrototypeLayout::boardFirst, true);
+}
+
+bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->refreshImportTrial(expectedProject);
+}
+
+std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
+                                                 std::unique_ptr<StartupStore> store)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+                                              DeliveryTrialWake::poll, std::move(store));
+}
+
+std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
+                                                  DeliveryTrialObserver observer, DeliveryTrialWake wake,
+                                                  PrototypeLayout layout, DeliveryTrialContinuation afterVerified)
+{
+    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer), wake, nullptr, layout,
+                                             false, std::move(afterVerified));
+}
+
+bool setDeliveryTrialSiteState(QWidget& window, VerifiedTrialDelivery receipt, TrialSiteState state)
+{
+    auto* prototype=dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->setTrialSiteState(receipt,state);
+}
+
+std::unique_ptr<QWidget> createSupplementalTrialWindow(const std::filesystem::path& source,
+                                                        SupplementalTrialActions actions)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+        DeliveryTrialWake::poll, nullptr, PrototypeLayout::boardFirst, false,
+        DeliveryTrialContinuation{}, std::move(actions));
+}
+
+}  // namespace workbox::prototype

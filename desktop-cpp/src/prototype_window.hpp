@@ -1,0 +1,62 @@
+#pragma once
+
+#include "delivery_queue.hpp"
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+class QWidget;
+
+namespace workbox::prototype {
+
+enum class PrototypeLayout { projectList, boardFirst };
+std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source,
+                                              PrototypeLayout layout = PrototypeLayout::projectList);
+// Fixture windows follow committed snapshots without permitting local edits.
+std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source);
+bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject);
+class StartupStore;
+std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
+                                                 std::unique_ptr<StartupStore> store);
+
+// Only the isolated acceptance harness supplies a storage backend and observer.
+enum class DeliveryProbeStage { preflight, admitted, queueWait, worker, resultPoll, readback, refresh, receipt };
+enum class DeliveryProbeOutcome { measured, verified, failed, review };
+struct DeliveryProbeSample {
+    int attempt; // A window-local counter, not the project/receipt ID.
+    DeliveryProbeStage stage;
+    DeliveryProbeOutcome outcome;
+    std::int64_t elapsedUs;
+};
+using DeliveryTrialObserver = std::function<void(DeliveryProbeSample)>;
+struct VerifiedTrialDelivery {
+    std::int64_t project;
+    std::int64_t zip;
+    std::int64_t event;
+};
+// Optional continuation for isolated fixture windows only. It must not block the UI.
+using DeliveryTrialContinuation = std::function<void(VerifiedTrialDelivery)>;
+struct SupplementalTrialPreview {
+    std::int64_t project, zip, event, round;
+    std::string account, task, revision;
+    bool operator==(const SupplementalTrialPreview&) const = default;
+};
+// No production caller supplies these fixture capabilities; lookup reads a fresh snapshot.
+struct SupplementalTrialActions {
+    std::function<std::optional<SupplementalTrialPreview>(std::int64_t)> lookup;
+    std::function<void(const SupplementalTrialPreview&)> submit;
+};
+std::unique_ptr<QWidget> createSupplementalTrialWindow(const std::filesystem::path& source,
+                                                        SupplementalTrialActions actions);
+enum class TrialSiteState { pending, verified, review };
+bool setDeliveryTrialSiteState(QWidget& window, VerifiedTrialDelivery receipt, TrialSiteState state);
+enum class DeliveryTrialWake { poll, queued, fallbackOnly };
+std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
+                                                   DeliveryTrialObserver observer = {},
+                                                   DeliveryTrialWake wake = DeliveryTrialWake::poll,
+                                                   PrototypeLayout layout = PrototypeLayout::projectList,
+                                                   DeliveryTrialContinuation afterVerified = {});
+
+}  // namespace workbox::prototype
