@@ -63,6 +63,8 @@ C++ 桌面端在功能验收后合入现有 `main`。原站联动纳入正式版
 
 网页定位 JSON 和浏览器数据目录分别验收。保持同一个浏览器数据目录和同一个测试站，改网页列表控件 ID 且不再发 Cookie：旧定位找不到控件，但登录没有失效；只改 JSON 后能找到新控件。无效 JSON 不访问测试站，恢复有效配置后会话仍可用。换浏览器数据目录则不能恢复原登录，即使定位配置有效。
 
+补测不带过期时间的会话 Cookie：在各自隔离的测试目录中，Qt 的 `AllowPersistentCookies` 在正常退出后不恢复此 Cookie，现用版采用的 `ForcePersistentCookies` 可恢复，但服务端撤销后仍不能读取待办。对齐选项仅用于匿名试验，不改变现用版配置或新应用默认值。已保存账号表单登录另验。
+
 Windows 隔离看板的 `cpp_optional_native_webengine_board_recovery` 同时覆盖无痕及已登录两条链路。先由独立进程取得测试会话，退出后启动看板；站点首次响应 503，恢复后不再下发登录 Cookie，并提供一项新待办。点击一次重试即在同一窗口自动刷新只读列表，源项目状态、选择以及数据库均不变。已验证同名不同编号、重复刷新、切换匿名身份和合法空清单，尚未将线上待办导入项目库。
 
 Windows 上可运行 `python desktop-cpp/experiments/test_native_webengine_portable.py <隔离 Qt SDK> <构建目录> <新输出目录>`，用官方 `windeployqt` 备齐依赖，再移动试验包，用只有系统目录的 PATH 重跑匿名登录和看板测试。使用相对路径配置浏览器子进程、资源、插件、语言包，并核对关键文件与 SDK 散列一致。故意拿掉试验包的子进程时，由探针启动预检报错，不借用 SDK 中的程序。参考 [Qt WebEngine 部署说明](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)。试验仍使用宿主 Windows 已有的 VC 运行库，未验证干净系统、真实登录或正式安装。

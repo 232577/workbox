@@ -18,6 +18,7 @@ def run(probe):
     request = local()
     mode = "seed"
     control = "work-items-v2"
+    persistent_cookie = True
 
     def observe(_path, headers):
         cookies = SimpleCookie(headers.get("Cookie", ""))
@@ -29,7 +30,8 @@ def run(probe):
         if path == "/material-fixture":
             page = (f'<meta charset="utf-8"><header id="who">Alias · {MATERIAL}</header>'
                     f'<section id="{control}">Tasks</section>').encode()
-            headers = (("Set-Cookie", f"workbox_fixture={credential}; Path=/; Max-Age=600; HttpOnly; SameSite=Strict"),)
+            expiry = "; Max-Age=600" if persistent_cookie else ""
+            headers = (("Set-Cookie", f"workbox_fixture={credential}; Path=/; HttpOnly; SameSite=Strict{expiry}"),)
             return (200, "text/html; charset=utf-8", page, *headers) if mode == "seed" else (
                 200, "text/html; charset=utf-8", page)
         if path == "/api/me":
@@ -40,7 +42,7 @@ def run(probe):
         return 404, media, {}
 
     with ExitStack() as stack:
-        paths = [Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="wb-native-session-"))) for _ in range(2)]
+        paths = [Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="wb-native-session-"))) for _ in range(3)]
         config = paths[0] / "profile.json"
         def write_locator(value):
             config.write_text(json.dumps({"version": 1, "locators": {"materialList": value}}), encoding="utf-8")
@@ -49,10 +51,12 @@ def run(probe):
         port, calls = stack.enter_context(serve(respond, observe))
         another_port, other_calls = stack.enter_context(serve(respond, observe))
 
-        def attempt(case, profile, authenticated, used_port=port, observed=calls, *, listed=True):
+        def attempt(case, profile, authenticated, used_port=port, observed=calls, *, listed=True, parity=False):
             args = [probe, str(config), str(used_port)]
             if profile is not None:
                 args.append(str(profile))
+            if parity:
+                args.append("--fixture-session-cookie-parity")
             before = len(observed)
             result = subprocess.run(args, capture_output=True, timeout=18)
             actual = observed[before:]
@@ -93,7 +97,17 @@ def run(probe):
                                 capture_output=True, timeout=18)
         assert result.returncode == 2 and not result.stdout, "unsafe profile root must be rejected"
         assert len(calls) == before, "unsafe profile root must not open the fixture"
-    print("11 tests passed; no production profile, foreign request, or state write")
+
+        persistent_cookie = False
+        mode = "seed"
+        attempt("ordinary session cookie is usable before exit", paths[2], True)
+        attempt("session cookie with stable policy is usable before exit", paths[2], True, parity=True)
+        mode = "restart"
+        attempt("default policy does not restore a session-only cookie after clean exit", paths[2], False)
+        attempt("stable policy restores a session-only cookie after clean exit", paths[2], True, parity=True)
+        mode = "revoked"
+        attempt("stable policy still respects server revocation", paths[2], False, parity=True)
+    print("16 tests passed; no production profile, foreign request, or state write")
 
 
 if __name__ == "__main__":

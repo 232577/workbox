@@ -46,7 +46,11 @@ def serve(respond, observe=None):
             self.send_header("Content-Type", media)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                # Browser may cancel a request while closing; it remains in history.
+                pass
 
         do_GET = do_POST = reply
 

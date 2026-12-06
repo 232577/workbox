@@ -14,6 +14,7 @@
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineScript>
+#include <QWebEngineSettings>
 #include <QWebEngineUrlRequestInfo>
 #include <QWebEngineUrlRequestInterceptor>
 #include <iostream>
@@ -124,11 +125,12 @@ int main(int argc, char** argv) {
         }
     }
     bool portOk = false;
-    const auto port = (args.size() == 3 || args.size() == 4) ? args[2].toInt(&portOk) : 0;
+    const auto sessionCookieParity = args.size() == 5 && args[4] == QStringLiteral("--fixture-session-cookie-parity");
+    const auto port = (args.size() == 3 || args.size() == 4 || sessionCookieParity) ? args[2].toInt(&portOk) : 0;
     if (!portOk || port < 1024 || port > 65535)
         return 2;
     QString isolatedStorage;
-    if (args.size() == 4) {
+    if (args.size() >= 4) {
         // Persistent sessions are allowed only in a disposable fixture folder, isolated per server port.
         const QFileInfo root(args[3]);
         const QRegularExpression temporaryName(QStringLiteral("^wb-native-session-[a-z0-9_]{8}$"));
@@ -137,6 +139,8 @@ int main(int argc, char** argv) {
             root.dir().canonicalPath() != QDir(QDir::tempPath()).canonicalPath())
             return 2;
         isolatedStorage = root.canonicalFilePath() + QStringLiteral("/site-%1").arg(port);
+        if (sessionCookieParity)
+            isolatedStorage += QStringLiteral("-session-cookie");
         const QFileInfo data(isolatedStorage);
         if (data.isSymLink() || data.isJunction() || (data.exists() && !data.isDir()))
             return 2;
@@ -164,10 +168,13 @@ int main(int argc, char** argv) {
     profile.setUrlRequestInterceptor(&requests);
     profile.setHttpCacheType(QWebEngineProfile::NoCache);
     profile.setPersistentCookiesPolicy(isolatedStorage.isEmpty()
-        ? QWebEngineProfile::NoPersistentCookies : QWebEngineProfile::AllowPersistentCookies);
+        ? QWebEngineProfile::NoPersistentCookies
+        : sessionCookieParity ? QWebEngineProfile::ForcePersistentCookies
+                              : QWebEngineProfile::AllowPersistentCookies);
     QObject::connect(&profile, &QWebEngineProfile::downloadRequested, &app,
                      [](QWebEngineDownloadRequest* request) { request->cancel(); });
     FixturePage page(&profile, entry);
+    page.settings()->setAttribute(QWebEngineSettings::ErrorPageEnabled, false);
     const auto read = QStringLiteral(R"JS((() => {
         const [requestedId] = %1;
         const label = () => document.getElementById('who')?.textContent?.trim() ?? '';

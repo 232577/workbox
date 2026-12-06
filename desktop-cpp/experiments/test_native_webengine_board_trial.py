@@ -34,7 +34,7 @@ def run(board, restored=False):
         if method == "GET" and path == "/material-fixture":
             page_reads += 1
             if not issuing and page_reads == 1:
-                return 503, media, {}
+                return 503, "text/html; charset=utf-8", b'<link rel="icon" href="data:,"><p>Unavailable</p>'
             page = f'<header id="who">Alias · {MATERIAL}</header><section id="work-items-v2">Tasks</section>'
             header = ("Set-Cookie", f"workbox_fixture={cookie}; Path=/; HttpOnly; Max-Age=600; SameSite=Strict")
             return (200, "text/html; charset=utf-8", page.encode(), header) if issuing else (
