@@ -14,6 +14,7 @@
 #include <QList>
 #include <QListView>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QPair>
 #include <QPersistentModelIndex>
 #include <QPushButton>
@@ -344,7 +345,7 @@ private:
 class PrototypeWindow final : public QWidget {
 public:
     explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {},
-                             DeliveryTrialObserver observer = {})
+                             DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll)
         : store_(source), source_(source), observeDelivery_(std::move(observer))
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
@@ -455,7 +456,13 @@ public:
         archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
         sideLayout->addWidget(archiveAction_);
         if (trial && store_.canEdit()) {
-            delivery_.emplace(std::move(trial), static_cast<bool>(observeDelivery_));
+            DeliveryQueue::ResultReady resultReady;
+            if (wake == DeliveryTrialWake::queued) {
+                resultReady = [this] {
+                    QMetaObject::invokeMethod(this, [this] { readDeliveryResults(); }, Qt::QueuedConnection);
+                };
+            }
+            delivery_.emplace(std::move(trial), static_cast<bool>(observeDelivery_), std::move(resultReady));
             deliveryAction_ = new QPushButton(QStringLiteral("交付所选项目"));
             deliveryAction_->setObjectName(QStringLiteral("trialDeliveryAction"));
             sideLayout->addWidget(deliveryAction_);
@@ -465,7 +472,7 @@ public:
             deliveryNotice_->setWordWrap(true);
             sideLayout->addWidget(deliveryNotice_);
             connect(deliveryAction_, &QPushButton::clicked, this, [this] { queueSelectedDelivery(); });
-            deliveryTimer_.setInterval(35);
+            deliveryTimer_.setInterval(wake == DeliveryTrialWake::poll ? 35 : 250);
             connect(&deliveryTimer_, &QTimer::timeout, this, [this] { readDeliveryResults(); });
         }
         splitter->addWidget(side);
@@ -532,6 +539,12 @@ public:
         previewFontScale(initial);
         applyFontScale(initial, false);
         render(store_.listProjects());
+    }
+
+    ~PrototypeWindow() override
+    {
+        deliveryTimer_.stop();
+        delivery_.reset();
     }
 
 private:
@@ -611,6 +624,7 @@ private:
 
     void readDeliveryResults()
     {
+        if (!delivery_) return;
         const auto results = delivery_->takeResults();
         if (results.empty()) return;
         const auto polled = DeliveryClock::now();
@@ -1111,9 +1125,9 @@ std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& sour
 }
 
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
-                                                  DeliveryTrialObserver observer)
+                                                  DeliveryTrialObserver observer, DeliveryTrialWake wake)
 {
-    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer));
+    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer), wake);
 }
 
 }  // namespace workbox::prototype

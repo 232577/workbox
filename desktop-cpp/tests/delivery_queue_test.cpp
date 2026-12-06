@@ -91,6 +91,36 @@ void testUncertainCommitDoesNotBlockOtherProjects()
           queue.enqueue(1) == E::accepted, "Explicitly verified negative result did not permit retry");
 }
 
+void testReadyHint()
+{
+    std::promise<void> firstHint, nextHint;
+    auto first = firstHint.get_future();
+    auto next = nextHint.get_future();
+    DeliveryQueue* consumer = nullptr;
+    int notifications = 0;
+    std::vector<DeliveryQueue::Result> drained;
+    DeliveryQueue queue([](auto id, auto) -> std::optional<DeliveryQueue::Id> { return id + 100; },
+        false, [&] {
+            if (notifications++ == 0) {
+                firstHint.set_value();
+                throw std::runtime_error("lost wake");
+            }
+            // Must be callable without holding the queue's mutex.
+            drained = consumer->takeResults();
+            nextHint.set_value();
+        });
+    consumer = &queue;
+    using E = DeliveryQueue::Enqueue;
+    check(queue.enqueue(1) == E::accepted && first.wait_for(3s) == std::future_status::ready,
+          "First result did not notify");
+    const auto fallback = queue.takeResults();
+    check(fallback.size() == 1 && fallback.front().event == 101, "Lost hint lost the result");
+    check(queue.enqueue(2) == E::accepted && next.wait_for(3s) == std::future_status::ready,
+          "Next result did not notify after drain");
+    check(drained.size() == 1 && drained.front().event == 102 && queue.takeResults().empty(),
+          "Result was duplicated or lost");
+}
+
 void testShutdown()
 {
     std::promise<void> started;
@@ -120,6 +150,7 @@ int main()
         check(unbound.enqueue(1) == DeliveryQueue::Enqueue::unavailable, "Unbound queue allowed a fake delivery");
         testIndependentFailures();
         testUncertainCommitDoesNotBlockOtherProjects();
+        testReadyHint();
         testShutdown();
         return 0;
     } catch (const std::exception& error) {

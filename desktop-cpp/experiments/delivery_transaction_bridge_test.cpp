@@ -38,6 +38,10 @@ namespace {
 int exerciseBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
                   workbox::prototype::DeliveryTrialObserver observer = {}, QJsonArray* clicks = nullptr)
 {
+    using workbox::prototype::DeliveryTrialWake;
+    const auto mode = qgetenv("WORKBOX_CPP_DELIVERY_WAKE_TRIAL");
+    const auto wake = mode == "queued" ? DeliveryTrialWake::queued
+        : mode == "fallback" ? DeliveryTrialWake::fallbackOnly : DeliveryTrialWake::poll;
     const auto path = args[3] + QStringLiteral("/fixture.sqlite3");
 #ifdef _WIN32
     const std::filesystem::path source(path.toStdWString());
@@ -49,7 +53,7 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     const auto precedingEvent = before.latestDeliveryEventId(3);
     if (!pendingZip) return 22;
     if (workbox::prototype::createPrototypeWindow(source)->findChild<QPushButton*>("trialDeliveryAction")) return 10;
-    auto window = workbox::prototype::createDeliveryTrialWindow(source, archive, std::move(observer));
+    auto window = workbox::prototype::createDeliveryTrialWindow(source, archive, std::move(observer), wake);
     window->show();
     if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get()))
         return 24;
@@ -94,7 +98,9 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     if (card(done, 1).isValid() || card(done, 3).isValid()) return 16;
     start.store(true);
     const auto deadline = std::chrono::steady_clock::now() + 25s;
-    while ((!card(done, 1).isValid() || !card(done, 3).isValid()) &&
+    // A store refresh can reveal another committed item before its own result is drained.
+    const auto pendingCleared = [&] { return notice->text().contains(QStringLiteral("处理中 0，")); };
+    while ((!card(done, 1).isValid() || !card(done, 3).isValid() || !pendingCleared()) &&
             std::chrono::steady_clock::now() < deadline) QTest::qWait(20);
     const auto failed = card(ready, 2);
     if (!card(done, 1).isValid() || !card(done, 3).isValid() || !failed.isValid() || card(done, 2).isValid())
@@ -117,7 +123,8 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     click();
     if (action->isEnabled()) return 20;
     const auto retryDeadline = std::chrono::steady_clock::now() + 10s;
-    while (!card(done, 2).isValid() && std::chrono::steady_clock::now() < retryDeadline) QTest::qWait(20);
+    while ((!card(done, 2).isValid() || !pendingCleared()) &&
+           std::chrono::steady_clock::now() < retryDeadline) QTest::qWait(20);
     return card(done, 2).isValid() && !card(ready, 2).isValid() &&
            notice->text().contains(QStringLiteral("已核对 1，失败 0")) ? 0 : 21;
 }

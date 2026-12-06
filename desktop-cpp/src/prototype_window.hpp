@@ -21,7 +21,9 @@ struct DeliveryProbeSample {
     std::int64_t elapsedUs;
 };
 using DeliveryTrialObserver = std::function<void(DeliveryProbeSample)>;
+enum class DeliveryTrialWake { poll, queued, fallbackOnly };
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
-                                                   DeliveryTrialObserver observer = {});
+                                                   DeliveryTrialObserver observer = {},
+                                                   DeliveryTrialWake wake = DeliveryTrialWake::poll);
 
 }  // namespace workbox::prototype

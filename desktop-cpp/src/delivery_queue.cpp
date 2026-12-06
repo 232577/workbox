@@ -5,8 +5,9 @@
 
 namespace workbox::prototype {
 
-DeliveryQueue::DeliveryQueue(Archive archive, bool measureTiming)
+DeliveryQueue::DeliveryQueue(Archive archive, bool measureTiming, ResultReady resultReady)
     : archive_(std::move(archive)), measureTiming_(measureTiming),
+      resultReady_(std::move(resultReady)),
       worker_([this](std::stop_token stop) { run(stop); })
 {}
 
@@ -79,12 +80,18 @@ void DeliveryQueue::run(std::stop_token stop)
         if (event && *event <= 0) event.reset();
         const auto state = event ? Outcome::committed : receiptUnavailable ? Outcome::awaitingVerification
             : stop.stop_requested() ? Outcome::cancelled : Outcome::failed;
+        bool notify = false;
         {
             const std::scoped_lock guard(lock_);
+            notify = results_.empty();
             if (receiptUnavailable) unverified_.insert(project);
             results_.push_back({project, state, event, measureTiming_
                 ? std::optional{Timing{pending.enqueued, begin, finish, Clock::now()}} : std::nullopt});
             outstanding_.erase(project);
+        }
+        if (notify && resultReady_ && !stop.stop_requested()) {
+            try { resultReady_(); }
+            catch (...) { /* The consumer's fallback timer can still drain the queue. */ }
         }
     }
 }

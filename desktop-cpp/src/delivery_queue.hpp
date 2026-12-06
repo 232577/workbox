@@ -30,7 +30,9 @@ public:
     struct Result { Id project; Outcome outcome; std::optional<Id> event; std::optional<Timing> timing; };
     using Archive = std::function<std::optional<Id>(Id project, std::stop_token stop)>;
 
-    explicit DeliveryQueue(Archive archive, bool measureTiming = false);
+    // Optional worker-thread wake hint; consumers must still drain and verify results.
+    using ResultReady = std::function<void()>;
+    explicit DeliveryQueue(Archive archive, bool measureTiming = false, ResultReady resultReady = {});
     ~DeliveryQueue();
 
     Enqueue enqueue(Id project);
@@ -46,6 +48,7 @@ private:
     static constexpr std::size_t capacity = 500;
     const Archive archive_;
     const bool measureTiming_;
+    const ResultReady resultReady_;
     std::mutex lock_;
     std::condition_variable_any wake_;
     struct Pending { Id project; Clock::time_point enqueued; };
