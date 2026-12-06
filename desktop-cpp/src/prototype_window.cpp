@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <map>
@@ -342,8 +343,9 @@ private:
 
 class PrototypeWindow final : public QWidget {
 public:
-    explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {})
-        : store_(source), source_(source)
+    explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {},
+                             DeliveryTrialObserver observer = {})
+        : store_(source), source_(source), observeDelivery_(std::move(observer))
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
         resize(1010, 620);
@@ -549,8 +551,29 @@ private:
             ? project : nullptr;
     }
 
+    using DeliveryClock = std::chrono::steady_clock;
+    struct PendingDelivery {
+        std::int64_t zip;
+        std::int64_t afterEvent;
+        int probeAttempt;
+        DeliveryClock::time_point probeStart;
+    };
+
+    void observeDelivery(int attempt, DeliveryProbeStage stage, DeliveryProbeOutcome outcome,
+                         DeliveryClock::time_point start, DeliveryClock::time_point finish) noexcept
+    {
+        if (!observeDelivery_) return;
+        try {
+            observeDelivery_({attempt, stage, outcome,
+                std::chrono::duration_cast<std::chrono::microseconds>(finish - start).count()});
+        } catch (...) {
+            // Diagnostic failures cannot change acceptance or receipt state.
+        }
+    }
+
     void queueSelectedDelivery()
     {
+        const auto started = DeliveryClock::now();
         const auto* project = selectedDeliveryProject();
         if (!delivery_ || !project) return;
         const auto id = project->id;
@@ -566,7 +589,9 @@ private:
             deliveryNotice_->setText(QStringLiteral("无法核对本机交付记录，未加入队列。"));
             return;
         }
+        const auto preflight = DeliveryClock::now();
         const auto admitted = delivery_->enqueue(id);
+        const auto enqueued = DeliveryClock::now();
         if (admitted != DeliveryQueue::Enqueue::accepted) {
             deliveryNotice_->setText(admitted == DeliveryQueue::Enqueue::full
                 ? QStringLiteral("交付队列已满，请稍后重试。")
@@ -575,7 +600,10 @@ private:
         }
         if (pendingDelivery_.empty()) deliveryTotals_.fill(0);
         failedDelivery_.erase(id);
-        pendingDelivery_.emplace(id, proof);
+        const auto probe = observeDelivery_ ? ++nextProbeAttempt_ : 0;
+        pendingDelivery_.emplace(id, PendingDelivery{proof.first, proof.second, probe, started});
+        observeDelivery(probe, DeliveryProbeStage::preflight, DeliveryProbeOutcome::measured, started, preflight);
+        observeDelivery(probe, DeliveryProbeStage::admitted, DeliveryProbeOutcome::measured, started, enqueued);
         showDeliveryTotals();
         if (!deliveryTimer_.isActive()) deliveryTimer_.start();
         updateDetails();
@@ -589,14 +617,22 @@ private:
         int verified = 0, failed = 0, review = 0;
         for (const auto& row : results) {
             const auto attempt = pendingDelivery_.extract(row.project);
+            const auto sample = [&](DeliveryProbeOutcome outcome) {
+                if (!attempt.empty()) {
+                    const auto& info = attempt.mapped();
+                    observeDelivery(info.probeAttempt, DeliveryProbeStage::receipt, outcome,
+                                    info.probeStart, DeliveryClock::now());
+                }
+            };
             if (!attempt.empty() && (row.outcome == DeliveryQueue::Outcome::committed ||
                                      row.outcome == DeliveryQueue::Outcome::awaitingVerification)) {
                 try {
                     if (!fresh) fresh.emplace(source_);
-                    const auto [zip, afterEvent] = attempt.mapped();
-                    const auto actual = fresh->currentZipDeliveryEvent(row.project, zip, afterEvent);
+                    const auto& info = attempt.mapped();
+                    const auto actual = fresh->currentZipDeliveryEvent(row.project, info.zip, info.afterEvent);
                     if (actual && (!row.event || actual == row.event)) {
                         ++verified;
+                        sample(DeliveryProbeOutcome::verified);
                         continue;
                     }
                 } catch (const std::exception&) {
@@ -606,9 +642,11 @@ private:
             if (row.outcome == DeliveryQueue::Outcome::failed || row.outcome == DeliveryQueue::Outcome::cancelled) {
                 ++failed;
                 failedDelivery_.insert(row.project);
+                sample(DeliveryProbeOutcome::failed);
             } else {
                 ++review;
                 unverifiedDelivery_.insert(row.project);
+                sample(DeliveryProbeOutcome::review);
             }
         }
         if (verified) {
@@ -1002,7 +1040,9 @@ private:
     ProjectStore store_;
     std::filesystem::path source_;
     std::optional<DeliveryQueue> delivery_;
-    std::unordered_map<std::int64_t, std::pair<std::int64_t, std::int64_t>> pendingDelivery_;
+    DeliveryTrialObserver observeDelivery_;
+    int nextProbeAttempt_ = 0;
+    std::unordered_map<std::int64_t, PendingDelivery> pendingDelivery_;
     std::unordered_set<std::int64_t> failedDelivery_, unverifiedDelivery_;
     std::array<int, 3> deliveryTotals_{};
     QTimer deliveryTimer_;
@@ -1045,9 +1085,10 @@ std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& sour
     return std::make_unique<PrototypeWindow>(source);
 }
 
-std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive)
+std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
+                                                  DeliveryTrialObserver observer)
 {
-    return std::make_unique<PrototypeWindow>(source, std::move(archive));
+    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer));
 }
 
 }  // namespace workbox::prototype

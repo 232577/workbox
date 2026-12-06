@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -108,7 +109,25 @@ def restore_fixture(root: Path, token: str) -> None:
     candidate.replace(original)
 
 
-def exercise(executable: Path, *, ui: bool = False) -> None:
+def check_diagnostic_delivery(stdout: str, expected_platform: str) -> None:
+    envelope = json.loads(stdout)
+    assert envelope["platform"] == expected_platform and envelope["dropped"] == 0
+    clicks = envelope["click_us"]
+    rows = envelope["metrics"]
+    assert len(clicks) == 4 and len(rows) == 12, envelope
+    for index, expected in enumerate(("verified", "failed", "verified", "verified"), 1):
+        trio = [row for row in rows if row.get("operation") == index]
+        assert all(row.keys() == {"v", "event", "operation", "elapsed_us", "outcome"} and row["v"] == 1 for row in trio)
+        assert [row["event"] for row in trio] == ["delivery.preflight", "delivery.admitted", "delivery.receipt"], trio
+        assert [row["outcome"] for row in trio] == ["ok", "ok", expected], trio
+        preflight, admitted, receipt = (row["elapsed_us"] for row in trio)
+        assert 0 <= preflight <= admitted <= receipt and admitted <= clicks[index - 1], envelope
+        print(json.dumps({"attempt": index, "preflight_us": preflight, "admitted_us": admitted,
+                          "click_handler_us": clicks[index - 1], "receipt_us": receipt,
+                          "outcome": expected, "qt_platform": expected_platform}))
+
+
+def exercise(executable: Path, *, ui: bool = False, diagnostic: bool = False) -> None:
     with TemporaryDirectory(prefix="wb-native-delivery-oracle-") as directory:
         root=Path(directory).resolve(strict=True)
         token=uuid4().hex
@@ -117,11 +136,18 @@ def exercise(executable: Path, *, ui: bool = False) -> None:
         source_id = box.get_project(2)["zips"][0]["sha256"]
         before={p:sha256(p.read_bytes()).digest() for p in root.glob("*.zip")}
         arguments = [str(executable),sys.executable,str(Path(__file__).resolve()),str(root),token]
-        if ui:
+        env = dict(os.environ)
+        if diagnostic:
+            env["QT_QPA_PLATFORM"] = ("windows" if os.name == "nt" and env.get("WORKBOX_CPP_DIAGNOSTIC_NATIVE") == "1"
+                                      else "offscreen")
+            arguments.append("--ui-logged")
+        elif ui:
             arguments.append("--ui")
         completed=subprocess.run(arguments,
-                                 capture_output=True,text=True,timeout=40)
+                                 capture_output=True,text=True,timeout=40,env=env)
         assert completed.returncode==0, (completed.returncode, completed.stdout, completed.stderr)
+        if diagnostic:
+            check_diagnostic_delivery(completed.stdout, env["QT_QPA_PLATFORM"])
         with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
             rows=conn.execute("SELECT id,status,delivered_zip_id FROM projects ORDER BY id").fetchall()
             target_2 = (2, "已交付", ids[2]) if ui else (2, "待交付", None)
@@ -146,8 +172,9 @@ def exercise(executable: Path, *, ui: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv)==3 and sys.argv[1] in ("--exercise", "--exercise-ui"):
-        exercise(Path(sys.argv[2]).resolve(strict=True), ui=sys.argv[1]=="--exercise-ui")
+    if len(sys.argv)==3 and sys.argv[1] in ("--exercise", "--exercise-ui", "--exercise-ui-logged"):
+        exercise(Path(sys.argv[2]).resolve(strict=True), ui=sys.argv[1]!="--exercise",
+                 diagnostic=sys.argv[1]=="--exercise-ui-logged")
     elif len(sys.argv)==5 and sys.argv[1]=="--worker":
         print(json.dumps(worker(Path(sys.argv[2]).resolve(strict=True),sys.argv[3],int(sys.argv[4]))))
     elif len(sys.argv)==5 and sys.argv[1]=="--readback":

@@ -4,12 +4,16 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QListView>
 #include <QProcess>
 #include <QPushButton>
+#include <QSettings>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QWidget>
 
@@ -20,11 +24,19 @@
 #include <stdexcept>
 #include <type_traits>
 
+#ifdef WORKBOX_DELIVERY_TRIAL_LOGS
+#include "diagnostic_log_event.hpp"
+#include <spdlog/async.h>
+#include <spdlog/sinks/rotating_file_sink.h>
+#include <future>
+#endif
+
 using workbox::prototype::DeliveryQueue;
 using namespace std::chrono_literals;
 
 namespace {
-int exerciseBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive)
+int exerciseBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
+                  workbox::prototype::DeliveryTrialObserver observer = {}, QJsonArray* clicks = nullptr)
 {
     const auto path = args[3] + QStringLiteral("/fixture.sqlite3");
 #ifdef _WIN32
@@ -37,8 +49,10 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     const auto precedingEvent = before.latestDeliveryEventId(3);
     if (!pendingZip) return 22;
     if (workbox::prototype::createPrototypeWindow(source)->findChild<QPushButton*>("trialDeliveryAction")) return 10;
-    auto window = workbox::prototype::createDeliveryTrialWindow(source, archive);
+    auto window = workbox::prototype::createDeliveryTrialWindow(source, archive, std::move(observer));
     window->show();
+    if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get()))
+        return 24;
     const auto find = [&](const auto& widgets, const QString& name) {
         using Pointer = typename std::decay_t<decltype(widgets)>::value_type;
         for (const auto widget : widgets)
@@ -49,6 +63,13 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     auto* action = window->findChild<QPushButton*>("trialDeliveryAction");
     const auto* notice = window->findChild<QLabel*>("trialDeliveryResult");
     if (!view || !action || !notice) return 11;
+    const auto click = [&] {
+        const auto begin = std::chrono::steady_clock::now();
+        QTest::mouseClick(action, Qt::LeftButton);
+        if (clicks)
+            clicks->append(static_cast<qint64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - begin).count()));
+    };
     view->setCurrentIndex(1);
     QTest::qWait(30);
     auto* ready = find(window->findChildren<QListView*>(), QStringLiteral("待交付列"));
@@ -67,7 +88,7 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
         if (!index.isValid()) return 13;
         QTest::mouseClick(ready->viewport(), Qt::LeftButton, Qt::NoModifier, ready->visualRect(index).center());
         if (!action->isEnabled()) return 14;
-        QTest::mouseClick(action, Qt::LeftButton);
+        click();
         if (action->isEnabled()) return 15;
     }
     if (card(done, 1).isValid() || card(done, 3).isValid()) return 16;
@@ -93,21 +114,73 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
         std::cerr << restore.readAllStandardError().constData();
         return 19;
     }
-    QTest::mouseClick(action, Qt::LeftButton);
+    click();
     if (action->isEnabled()) return 20;
     const auto retryDeadline = std::chrono::steady_clock::now() + 10s;
     while (!card(done, 2).isValid() && std::chrono::steady_clock::now() < retryDeadline) QTest::qWait(20);
     return card(done, 2).isValid() && !card(ready, 2).isValid() &&
            notice->text().contains(QStringLiteral("已核对 1，失败 0")) ? 0 : 21;
 }
+
+#ifdef WORKBOX_DELIVERY_TRIAL_LOGS
+int exerciseLoggedBoard(const QStringList& values, std::atomic_bool& start, const DeliveryQueue::Archive& archive)
+{
+    using namespace workbox::diagnostics_trial;
+    using namespace workbox::prototype;
+    const QTemporaryDir directory;
+    if (!directory.isValid()) return 25;
+    const auto path = directory.filePath("delivery.jsonl");
+    auto setting = std::async(std::launch::async, [&] {
+        return std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+#ifdef SPDLOG_WCHAR_FILENAMES
+            path.toStdWString(),
+#else
+            path.toStdString(),
+#endif
+            65536, 2);
+    });
+    auto pool = std::make_shared<spdlog::details::thread_pool>(32, 1);
+    auto log = std::make_shared<spdlog::async_logger>("isolated-delivery", setting.get(), pool,
+        spdlog::async_overflow_policy::discard_new);
+    log->set_pattern("%v");
+    QJsonArray clicks;
+    const auto code = exerciseBoard(values, start, archive, [&](DeliveryProbeSample metric) {
+        const auto event = metric.stage == DeliveryProbeStage::preflight ? Event::deliveryPreflight
+            : metric.stage == DeliveryProbeStage::admitted ? Event::deliveryAdmitted : Event::deliveryReceipt;
+        const auto outcome = metric.outcome == DeliveryProbeOutcome::verified ? Outcome::verified
+            : metric.outcome == DeliveryProbeOutcome::failed ? Outcome::failed
+            : metric.outcome == DeliveryProbeOutcome::review ? Outcome::review : Outcome::ok;
+        const auto line = encode(event, metric.attempt, metric.elapsedUs, outcome);
+        log->info(spdlog::string_view_t(line.constData(), static_cast<std::size_t>(line.size())));
+    }, &clicks);
+    if (code) return code;
+    const auto dropped = static_cast<qint64>(pool->discard_counter());
+    log->flush();
+    pool.reset();
+    log.reset();
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return 26;
+    QJsonArray metrics;
+    while (!file.atEnd())
+        metrics.append(QJsonDocument::fromJson(file.readLine()).object());
+    const QJsonObject result{{"platform", QGuiApplication::platformName()}, {"dropped", dropped},
+                             {"click_us", clicks}, {"metrics", metrics}};
+    std::cout << QJsonDocument(result).toJson(QJsonDocument::Compact).constData() << '\n';
+    return 0;
+}
+#endif
 }
 
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
     const auto values = app.arguments();
-    const bool ui = values.size() == 6 && values[5] == "--ui";
+    const bool logged = values.size() == 6 && values[5] == "--ui-logged";
+    const bool ui = (values.size() == 6 && values[5] == "--ui") || logged;
     if (values.size() != 5 && !ui) return 2;
+    const QTemporaryDir preferences;
+    if (!preferences.isValid()) return 25;
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
     std::atomic_bool start{!ui};
     const auto archive = [&](std::int64_t id, std::stop_token stop) -> std::optional<std::int64_t> {
         while (!start.load() && !stop.stop_requested()) std::this_thread::sleep_for(5ms);
@@ -141,6 +214,13 @@ int main(int argc, char** argv)
         if (event <= 0 || id == 3) throw DeliveryQueue::ReceiptUnavailable{};
         return event;
     };
+    if (logged) {
+#ifdef WORKBOX_DELIVERY_TRIAL_LOGS
+        return exerciseLoggedBoard(values, start, archive);
+#else
+        return 2;
+#endif
+    }
     if (ui)
         return exerciseBoard(values, start, archive);
     DeliveryQueue queue(archive);

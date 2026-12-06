@@ -87,6 +87,8 @@ Windows 隔离看板的 `cpp_optional_native_webengine_board_recovery` 同时覆
 
 `cpp_optional_diagnostic_window` 在同一份 876 项匿名数据上打开生产代码所用的原型控件，比对关闭日志、正常记录、队列被测试 sink 刻意阻塞三种情况。各重复 3 轮，每轮 48 次等量字号松手操作，并轮换执行顺序。采样时钟独立于写盘，记录松手处理返回、处理事件及绘制表格视口；没有测首屏、桌面合成器延迟或交付吞吐。正常模式要求 48 对完整日志，饱和模式单独计数，不以缺失日志计算百分位。设置 `WORKBOX_CPP_DIAGNOSTIC_NATIVE=1` 用 Windows 原生显示平台复测。日志还未接入默认程序。
 
+`cpp_optional_diagnostic_delivery` 仅给匿名 ZIP 交付试验窗装观察回调。同一窗口连续点三个项目，第二项故意失败，第三项仍能完成；核对材料后重试第二项。每次用窗口内部临时序号关联前置校验、入队及本机回读结果；点击返回时间由窗口测试量，不用日志落盘时间推算。真实回执被故意隐藏的第三项，只在独立回读数据库日志后显示核对成功。回读总耗时含后台、轮询及读取，目前未拆分。窗口不连接原站，日志不携带真实项目编号、文件路径或凭据。
+
 Windows 上可运行 `python desktop-cpp/experiments/test_native_webengine_portable.py <隔离 Qt SDK> <构建目录> <新输出目录>`，用官方 `windeployqt` 备齐依赖，再移动试验包，用只有系统目录的 PATH 重跑匿名登录和看板测试。使用相对路径配置浏览器子进程、资源、插件、语言包，并核对关键文件与 SDK 散列一致。故意拿掉试验包的子进程时，由探针启动预检报错，不借用 SDK 中的程序。参考 [Qt WebEngine 部署说明](https://doc.qt.io/qt-6.8/qtwebengine-deploying.html)。试验仍使用宿主 Windows 已有的 VC 运行库，未验证干净系统、真实登录或正式安装。
 
 以现用版 v1.0.0.20261205.1 的[会话恢复](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_session_restore.py#L126-L175)和[保存账号登录](https://github.com/232577/workbox/blob/v1.0.0.20261205.1/tests/team_delivery/test_qt_site_saved_login.py#L164-L277)用例为对照。正式客户端必须分别验证：专用数据目录跨进程恢复会话，换数据目录或登出后不误用；只有用户已经明确保存账号时才走原生登录表单；手动输入优先；超时或失败回到手动入口，迟到结果不得提交或修改看板。

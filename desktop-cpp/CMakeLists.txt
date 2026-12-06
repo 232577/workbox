@@ -191,6 +191,17 @@ if(BUILD_TESTING)
             target_compile_options(delivery_transaction_bridge_test PRIVATE /utf-8)
         endif()
         target_link_libraries(delivery_transaction_bridge_test PRIVATE workbox_prototype_window Qt6::Test)
+        if(WORKBOX_CPP_SPDLOG_INCLUDE)
+            target_include_directories(delivery_transaction_bridge_test SYSTEM PRIVATE "${WORKBOX_CPP_SPDLOG_INCLUDE}")
+            target_compile_definitions(delivery_transaction_bridge_test PRIVATE WORKBOX_DELIVERY_TRIAL_LOGS)
+            if(MSVC)
+                target_compile_definitions(delivery_transaction_bridge_test PRIVATE SPDLOG_WCHAR_FILENAMES)
+            endif()
+            add_test(NAME cpp_optional_diagnostic_delivery
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
+                        --exercise-ui-logged "$<TARGET_FILE:delivery_transaction_bridge_test>")
+            set_tests_properties(cpp_optional_diagnostic_delivery PROPERTIES TIMEOUT 60)
+        endif()
         add_test(NAME cpp_legacy_delivery_transaction_bridge
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
                     --exercise "$<TARGET_FILE:delivery_transaction_bridge_test>")
