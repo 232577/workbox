@@ -1,4 +1,4 @@
-"""Run the visible browser only after the real local disposable ZIP transaction."""
+"""Run the visible browser only after a real disposable archive transaction."""
 from contextlib import closing
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,14 +48,64 @@ def prepare_supplement(root, token, box, case):
     return event
 
 
+def prepare_ordinary(box, case):
+    with box.db.connect() as db:
+        db.execute("DELETE FROM original_site_bindings WHERE project_id=3")
+    box.ensure_workspaces(3)
+    source=Path(box.workspaces.get_workspace(3)["path"])
+    (source/"guide.txt").write_bytes(b"fixture guide v1\n")
+    (source/"notes.txt").write_bytes(b"fixture release notes\n")
+    delivery=box.confirm_delivery(3, confirmed=True)
+    event=delivery["event_id"]
+    account=Account("fixture-account", "Anonymous", "material", "fixture-browser", "fixture-account")
+    task=Task("301", "Anonymous reference ZIP 3", account.id, Stage.WORKING, "fixture-revision")
+    site=OriginalSiteProjects(box.db,box.workspaces)
+    assert site.delivery_for_event(event) is None and site.bind_existing(account,task,3,confirmed=True)==3
+    assert site.preview_delivery_sync(3,account,task).event_id==event
+    if case!="ordinary-unconfirmed":
+        assert site.queue_existing_delivery(3,account,task,expected_event_id=event,confirmed=True).event_id==event
+    return event,Path(delivery["archive"]["path"]),source
+
+
 def archive_snapshot(database, event):
     with closing(sqlite3.connect(database)) as db:
         events=db.execute("SELECT * FROM delivery_events ORDER BY id").fetchall()
         archived,=db.execute("SELECT archive_path FROM delivery_events WHERE id=?", (event,)).fetchone()
         delivered=db.execute("SELECT delivered_at,delivered_zip_id FROM projects WHERE id=3").fetchone()
         artifact=Path(archived)
-        archives=tuple(sorted(p.name for p in artifact.parent.iterdir() if p.suffix.lower()==".zip"))
-        return events,delivered,artifact.read_bytes(),archives
+        archives=tuple(sorted(p.name for p in artifact.parent.iterdir()
+                              if (p.is_dir() if artifact.is_dir() else p.suffix.lower()==".zip")))
+        payload=(tuple((p.name,p.read_bytes()) for p in sorted(artifact.iterdir()))
+                 if artifact.is_dir() else artifact.read_bytes())
+        return events,delivered,archives,payload
+
+
+def ordinary_scenario(tool, case):
+    with TemporaryDirectory(prefix="wb-native-delivery-oracle-") as folder:
+        root=Path(folder).resolve(strict=True)
+        box,_=make_snapshot(root)
+        database=root/"fixture.sqlite3"
+        event,archive,source=prepare_ordinary(box,case)
+        if case=="ordinary-tampered":
+            (archive/"guide.txt").write_bytes(b"fixture guide v2\n")
+        if case=="ordinary-unlisted-stream":
+            (archive/"guide.txt:unexpected").write_bytes(b"anonymous alternate stream")
+        original=archive_snapshot(database,event)
+        env={**os.environ,**dict.fromkeys(("TMPDIR","TMP","TEMP"),str(root.parent))}
+
+        def check(expected):
+            result=subprocess.run([str(tool),"--proof-files",str(root),str(event)],cwd=tool.parent,env=env,
+                                  capture_output=True,text=True,timeout=7,check=True)
+            assert result.stdout.strip()==expected,(case,result)
+
+        check("verified" if case in ("ordinary-confirmed","ordinary-revised-after-preview") else "refused")
+        if case=="ordinary-revised-after-preview":
+            with box.db.connect() as db:
+                db.execute("UPDATE original_site_bindings SET revision='new-fixture-revision' WHERE project_id=3")
+            check("refused")
+        assert archive_snapshot(database,event)==original
+        assert (source/"guide.txt").read_bytes()==b"fixture guide v1\n"
+        assert (source/"notes.txt").read_bytes()==b"fixture release notes\n"
 
 
 def scenario(tool, case, expected, sent, board=None):
@@ -168,10 +218,13 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
                         assert capture[:8]==b"\x89PNG\r\n\x1a\n" and len(capture)>2000
                 else:
                     for run in range(2):
-                        output=subprocess.run([str(tool),str(root),str(server.server_port),"--actual-zip",
-                                               str(ids[3]),str(event)],cwd=root,env=env,capture_output=True,text=True,
-                                              timeout=8,check=True)
-                        assert output.stdout.strip()==(expected[run] if isinstance(expected,tuple) else expected), output
+                        try:
+                            output=subprocess.run([str(tool),str(root),str(server.server_port),"--actual-zip",
+                                                   str(ids[3]),str(event)],cwd=tool.parent,env=env,capture_output=True,text=True,
+                                                  timeout=8,check=True)
+                        except subprocess.TimeoutExpired as error:
+                            raise AssertionError((case,run,posts,reads,error.stdout,error.stderr)) from error
+                        assert output.stdout.strip()==(expected[run] if isinstance(expected,tuple) else expected), (case,output)
                 assert len(posts)==sent, posts
                 assert (root/"archive-status-attempt.json").exists()==(sent==1 or case=="wrong-page")
                 assert (bool(reads))==(case not in ("no-archive","supplement-unconfirmed","supplement-revised"))
@@ -188,15 +241,20 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
                 if starts and posts:
                     assert reads.index("working")>reads.index("ready" if case=="ready-lost" else "returned")
                 if supplement:
-                    after=archive_snapshot(database,event)
-                    assert after==before, (case, after[0]==before[0], after[1]==before[1],
-                                          after[2]==before[2], after[3]==before[3])
+                    assert archive_snapshot(database,event)==before, case
             finally:
                 server.shutdown()
                 t.join()
 
 
 if __name__=="__main__":
+    if len(sys.argv)==3 and sys.argv[2]=="--ordinary":
+        browser=Path(sys.argv[1]).resolve(strict=True)
+        for name in ("ordinary-confirmed","ordinary-unconfirmed","ordinary-tampered",
+                     "ordinary-revised-after-preview","ordinary-unlisted-stream"):
+            ordinary_scenario(browser,name)
+        print("Five ordinary archive byte-proof cases checked on Windows without any site write.")
+        raise SystemExit(0)
     if len(sys.argv)==3:
         browser=Path(sys.argv[1]).resolve(strict=True)
         board=Path(sys.argv[2]).resolve(strict=True)

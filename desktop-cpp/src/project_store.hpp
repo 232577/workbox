@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,7 +26,7 @@ struct OriginalSiteBinding {
     std::optional<bool> workspaceRegistered{};
 };
 
-struct VerifiedZipSiteDelivery {
+struct VerifiedSiteDelivery {
     std::int64_t eventId;
     std::int64_t round;
     std::string account;
@@ -120,9 +121,13 @@ public:
                                                         std::int64_t afterEvent) const;
     // Conservative read-only proof from this snapshot, not a site claim.
     // Use a fresh ProjectStore immediately before each separately authorized phase.
-    std::optional<VerifiedZipSiteDelivery> verifyPendingZipSiteDelivery(
+    std::optional<VerifiedSiteDelivery> verifyPendingZipSiteDelivery(
         std::int64_t projectId, std::int64_t zipId, std::int64_t eventId,
         const std::filesystem::path& archiveRoot) const;
+    // Ordinary archive verifier supplied by the disposable browser acceptance harness.
+    using TrialArchiveVerifier = std::function<bool(const std::filesystem::path&, std::string_view, std::string_view)>;
+    std::optional<VerifiedSiteDelivery> verifyPendingFileSiteDelivery(
+        std::int64_t projectId, std::int64_t eventId, const TrialArchiveVerifier& verify) const;
     void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});

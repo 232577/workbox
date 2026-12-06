@@ -808,12 +808,12 @@ std::optional<std::int64_t> ProjectStore::currentZipDeliveryEvent(std::int64_t p
     return check.next() ? std::optional{check.integer(0)} : std::nullopt;
 }
 
-std::optional<VerifiedZipSiteDelivery> ProjectStore::verifyPendingZipSiteDelivery(
+std::optional<VerifiedSiteDelivery> ProjectStore::verifyPendingZipSiteDelivery(
     std::int64_t projectId, std::int64_t zipId, std::int64_t eventId,
     const std::filesystem::path& archiveRoot) const
 {
     if (projectId <= 0 || zipId <= 0 || eventId <= 0 || !validLocalPath(archiveRoot)) return {};
-    const auto read = [&]() -> std::optional<std::tuple<VerifiedZipSiteDelivery, std::string, std::int64_t, std::string>> {
+    const auto read = [&]() -> std::optional<std::tuple<VerifiedSiteDelivery, std::string, std::int64_t, std::string>> {
         Statement row(connection_.get(), R"sql(
           SELECT b.round,b.account_username,b.task_id,s.title,b.revision,e.archive_path,z.size,z.sha256,b.return_revision
           FROM delivery_events e JOIN projects p ON p.id=e.project_id
@@ -841,7 +841,7 @@ std::optional<VerifiedZipSiteDelivery> ProjectStore::verifyPendingZipSiteDeliver
         row.bind(2, zipId);
         row.bind(3, eventId);
         if (!row.next()) return {};
-        return std::tuple(VerifiedZipSiteDelivery{eventId,row.integer(0),row.text(1),row.text(2),row.text(3),row.text(4),row.text(8)},
+        return std::tuple(VerifiedSiteDelivery{eventId,row.integer(0),row.text(1),row.text(2),row.text(3),row.text(4),row.text(8)},
                           row.text(5),row.integer(6),row.text(7));
     };
     try {
@@ -856,6 +856,46 @@ std::optional<VerifiedZipSiteDelivery> ProjectStore::verifyPendingZipSiteDeliver
     } catch (const std::exception&) {
         return {}; // Unrecognized older schema or unavailable bytes cannot approve a write.
     }
+}
+
+std::optional<VerifiedSiteDelivery> ProjectStore::verifyPendingFileSiteDelivery(
+    std::int64_t projectId, std::int64_t eventId, const TrialArchiveVerifier& verify) const
+{
+    if (projectId<=0 || eventId<=0 || !verify) return {};
+    try {
+        Statement row(connection_.get(), R"sql(
+          SELECT b.account_username,b.task_id,s.title,b.revision,a.path,a.signature,a.manifest
+          FROM delivery_events e JOIN projects p ON p.id=e.project_id
+          JOIN project_delivery_archives a ON a.project_id=p.id AND a.path=e.archive_path
+                                          AND a.signature=e.archive_signature
+          JOIN original_site_deliveries s ON s.event_id=e.id
+          JOIN original_site_active_projects b ON b.project_id=s.project_id AND b.active_project_id=p.id
+          LEFT JOIN project_details d ON d.project_id=p.id
+          WHERE p.id=? AND e.id=? AND e.kind='manual-files' AND e.zip_id IS NULL
+            AND p.delivered_zip_id IS NULL AND p.status='已交付' AND p.delivered_at=e.occurred_at
+            AND e.id=(SELECT max(id) FROM delivery_events WHERE project_id=p.id)
+            AND NOT COALESCE((SELECT voided FROM delivery_event_actions WHERE event_id=e.id ORDER BY id DESC LIMIT 1),0)
+            AND NOT EXISTS(SELECT 1 FROM project_merges WHERE target_id=p.id AND created_at>=e.occurred_at)
+            AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=p.id)
+            AND NOT EXISTS(SELECT 1 FROM project_change_blocks WHERE project_id=p.id)
+            AND d.archived_at IS NULL AND b.available=1 AND b.round=1 AND s.round=1
+            AND b.title=s.title AND b.return_revision='' AND s.return_revision=''
+            AND s.status='pending' AND s.claim_token='' AND s.approved_revision=b.revision AND b.revision!=''
+            AND b.stage IN ('待制作','进行中')
+            AND NOT EXISTS(SELECT 1 FROM original_site_deliveries old JOIN original_site_bindings other
+                           ON other.project_id=old.project_id WHERE other.task_id=b.task_id
+                          AND old.event_id<>e.id AND old.status IN ('pending','needs_check','completed'))
+        )sql");
+        row.bind(1,projectId);
+        row.bind(2,eventId);
+        if (!row.next()) return {};
+        const auto archive=std::filesystem::u8path(row.text(4));
+        const auto signature=row.text(5), manifest=row.text(6);
+        VerifiedSiteDelivery proof{eventId,1,row.text(0),row.text(1),row.text(2),row.text(3),{}};
+        if (proof.account.empty() || proof.task.empty() || proof.title.empty() ||
+            manifest.empty() || manifest.size()>65536 || !validLocalPath(archive) || !verify(archive,signature,manifest)) return {};
+        return proof;
+    } catch (const std::exception&) { return {}; }
 }
 
 void ProjectStore::setProjectArchived(std::span<const std::int64_t> ids, bool archived) {

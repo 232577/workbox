@@ -1,8 +1,10 @@
 // Visible, disposable WS07 loopback page; no profiles or credentials.
 #include "original_site_status_fixture.hpp"
 #include "project_store.hpp"
+#include "zip_source_integrity.hpp"
 
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QEventLoop>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -23,6 +25,12 @@
 #include <QWebEngineUrlRequestInterceptor>
 #include <QWebEngineView>
 #include <iostream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 class LocalStatusRequests final : public QWebEngineUrlRequestInterceptor {
@@ -82,8 +90,8 @@ std::filesystem::path nativePath(const QString& input)
 #endif
 }
 
-using workbox::prototype::VerifiedZipSiteDelivery;
-QJsonObject siteIdentity(const VerifiedZipSiteDelivery& proof)
+using workbox::prototype::VerifiedSiteDelivery;
+QJsonObject siteIdentity(const VerifiedSiteDelivery& proof)
 {
     return {{"id",QString::fromStdString(proof.task)},{"account",QString::fromStdString(proof.account)},
             {"owner",QString::fromStdString(proof.account)},{"title",QString::fromStdString(proof.title)},
@@ -109,6 +117,64 @@ QString readStage(int port, const QJsonObject& identity)
     auto object=QJsonDocument::fromJson(reply->read(4097)).object();
     const auto stage=object.take("stage").toString();
     return object == identity ? stage : QString{};
+}
+
+bool verifyOrdinaryFixture(const QDir& root, const std::filesystem::path& archive,
+                           std::string_view signature, std::string_view serialized)
+{
+    const auto utf8=archive.generic_u8string();
+    const QString folder=QString::fromUtf8(reinterpret_cast<const char*>(utf8.data()),qsizetype(utf8.size()));
+    const QFileInfo dir(folder);
+    if (!dir.isDir() || dir.isSymLink() || dir.isJunction() || dir.canonicalFilePath()!=folder ||
+            !folder.startsWith(root.canonicalPath()+'/')) return false;
+    const QStringList names{QStringLiteral("guide.txt"),QStringLiteral("notes.txt")};
+    const auto inventory=[&] {
+        if (QDir(folder).entryList(QDir::AllEntries|QDir::NoDotAndDotDot|QDir::System|QDir::Hidden,QDir::Name)!=names)
+            return false;
+#ifdef _WIN32
+        for (const auto& name:names) {
+            WIN32_FIND_STREAM_DATA stream{};
+            const auto path=QDir::toNativeSeparators(QDir(folder).filePath(name)).toStdWString();
+            const auto it=FindFirstStreamW(path.c_str(),FindStreamInfoStandard,&stream,0);
+            if (it==INVALID_HANDLE_VALUE) return false;
+            const bool plain=std::wstring_view(stream.cStreamName)==L"::$DATA" &&
+                !FindNextStreamW(it,&stream) && GetLastError()==ERROR_HANDLE_EOF;
+            FindClose(it);
+            if (!plain) return false;
+        }
+        return true;
+#else
+        return false;
+#endif
+    };
+    if (!inventory()) return false;
+    const auto manifest=QJsonDocument::fromJson(QByteArray(serialized.data(),qsizetype(serialized.size()))).array();
+    if (manifest.size()!=names.size()) return false;
+    QJsonArray binding;
+    std::array<std::int64_t,2> sizes{};
+    std::array<std::string,2> digests;
+    for (qsizetype i=0;i<names.size();++i) {
+        const auto row=manifest[i].toObject();
+        const auto name=row.value("path").toString();
+        const auto bytes=row.value("size").toInteger(-1);
+        const auto digest=row.value("sha256").toString();
+        if (row.size()!=3 || name!=names[i] || bytes<1 || bytes>4096 || digest.size()!=64) return false;
+        const QFileInfo file(QDir(folder).filePath(name));
+        if (!file.isFile() || file.isSymLink() || file.isJunction() || file.canonicalFilePath()!=file.absoluteFilePath())
+            return false;
+        const auto slot=static_cast<std::size_t>(i);
+        sizes[slot]=bytes; digests[slot]=digest.toStdString();
+        binding.append(QJsonArray{name,digest});
+    }
+    if (QCryptographicHash::hash(QJsonDocument(binding).toJson(QJsonDocument::Compact),
+                                QCryptographicHash::Sha256).toHex().toStdString()!=signature) return false;
+    // Use the established Windows locked byte reader for both known fixture files.
+    // This accepts only the fixture's two small plain files, not a general folder upload.
+    const auto one=nativePath(QDir::toNativeSeparators(QDir(folder).filePath(names[0])));
+    const auto two=nativePath(QDir::toNativeSeparators(QDir(folder).filePath(names[1])));
+    return workbox::prototype::withVerifiedZipSourceForTrial(one,sizes[0],digests[0],{},[&]{
+        return workbox::prototype::withVerifiedZipSourceForTrial(two,sizes[1],digests[1],{},inventory);
+    });
 }
 
 const char* realArchiveTrial(QWebEnginePage& page, const QUrl& entry, const QDir& root,
@@ -194,8 +260,36 @@ const char* realArchiveTrial(QWebEnginePage& page, const QUrl& entry, const QDir
 }
 }
 
+std::optional<QDir> isolatedDeliveryRoot(const QString& path)
+{
+    const QFileInfo fixture(path);
+    if (fixture.isDir() && !fixture.isSymLink() && !fixture.isJunction() &&
+        fixture.dir().canonicalPath() == QDir(QDir::tempPath()).canonicalPath() &&
+        QRegularExpression(QStringLiteral("^wb-native-delivery-oracle-[a-z0-9_]{8}$")).match(fixture.fileName()).hasMatch())
+        return QDir(fixture.canonicalFilePath());
+    return {};
+}
+
 int main(int argc, char** argv)
 {
+    if (argc==4 && std::string_view(argv[1])=="--proof-files") {
+        QCoreApplication app(argc,argv);
+        const auto args=app.arguments();
+        const auto root=isolatedDeliveryRoot(args[2]);
+        bool valid=false;
+        const auto event=args[3].toLongLong(&valid);
+        if (!root || !valid || event<=0) return 2;
+        const QFileInfo db(root->filePath("fixture.sqlite3"));
+        if (!db.isFile() || db.isSymLink() || db.isJunction() || db.canonicalFilePath()!=db.absoluteFilePath()) return 2;
+        const workbox::prototype::ProjectStore snapshot(nativePath(db.absoluteFilePath()));
+        const auto proof=snapshot.verifyPendingFileSiteDelivery(3,event,[&](const auto& dir,auto sha,auto manifest) {
+            return verifyOrdinaryFixture(*root,dir,sha,manifest);
+        });
+        const bool match=proof && proof->account=="fixture-account" && proof->task=="301" &&
+            proof->title=="Anonymous reference ZIP 3" && proof->revision=="fixture-revision";
+        std::cout<<(match?"verified":"refused")<<'\n';
+        return 0;
+    }
     QApplication app(argc, argv);
     const auto args = app.arguments();
     bool valid = false;
@@ -206,13 +300,7 @@ int main(int argc, char** argv)
     bool zipOk=false,eventOk=false;
     const auto zip = actual ? args[4].toLongLong(&zipOk) : 0;
     const auto event = actual ? args[5].toLongLong(&eventOk) : 0;
-    if (actual && zipOk && eventOk && zip>0 && event>0) {
-        const QFileInfo fixture(args[1]);
-        if (fixture.isDir() && !fixture.isSymLink() && !fixture.isJunction() &&
-           fixture.dir().canonicalPath() == QDir(QDir::tempPath()).canonicalPath() &&
-           QRegularExpression(QStringLiteral("^wb-native-delivery-oracle-[a-z0-9_]{8}$")).match(fixture.fileName()).hasMatch())
-            root=QDir(fixture.canonicalFilePath());
-    }
+    if (actual && zipOk && eventOk && zip>0 && event>0) root=isolatedDeliveryRoot(args[1]);
     if (!root) return 2;
 
     const QUrl entry(QStringLiteral("http://127.0.0.1:%1/fixture/page").arg(port));
