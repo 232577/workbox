@@ -79,10 +79,26 @@ if(WORKBOX_CPP_BUILD_GUI)
     qt_add_executable(WorkBoxCppPrototype src/main.cpp)
     target_link_libraries(WorkBoxCppPrototype PRIVATE workbox_prototype_window)
     set_target_properties(WorkBoxCppPrototype PROPERTIES WIN32_EXECUTABLE TRUE)
+    if(WORKBOX_CPP_WEBENGINE_PROBE)
+        find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Test)
+        add_executable(native_webengine_board_trial experiments/native_webengine_board_trial.cpp)
+        target_link_libraries(native_webengine_board_trial PRIVATE workbox_prototype_window Qt6::Test)
+        add_dependencies(native_webengine_board_trial native_webengine_loopback)
+        if(MSVC)
+            target_compile_options(native_webengine_board_trial PRIVATE /utf-8 /W4 /WX)
+        endif()
+    endif()
 endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    if(TARGET native_webengine_board_trial)
+        add_test(NAME cpp_optional_native_webengine_board_recovery
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_board_trial.py"
+                    "$<TARGET_FILE:native_webengine_board_trial>")
+        set_tests_properties(cpp_optional_native_webengine_board_recovery PROPERTIES TIMEOUT 60
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
+    endif()
     if(WORKBOX_CPP_LIBARCHIVE_PROBE)
         add_test(NAME cpp_optional_libarchive_zip_probe
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_libarchive_zip_probe.py"
