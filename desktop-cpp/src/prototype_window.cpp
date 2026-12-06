@@ -689,6 +689,7 @@ private:
                 try {
                     if (!fresh) fresh.emplace(source_);
                     if (info.proof.matches(*fresh, row.project)) {
+                        delivery_->acceptVerifiedCommit(row.project);
                         observeDelivery(info.probeAttempt, DeliveryProbeStage::readback, DeliveryProbeOutcome::verified,
                                         reading, DeliveryClock::now());
                         ++verified;
@@ -770,6 +771,7 @@ private:
         std::unique_ptr<ProjectStore> verified;
         try { verified = recheckResult_.get(); } catch (const std::exception&) {}
         if (verified && snapshotEpoch_ == recheckEpoch_ && unverifiedDelivery_.erase(recheckProject_)) {
+            delivery_->acceptVerifiedCommit(recheckProject_);
             store_ = std::move(*verified);
             ++snapshotEpoch_;
             ++deliveryTotals_[0];

@@ -37,6 +37,9 @@ public:
 
     Enqueue enqueue(Id project);
     std::vector<Result> takeResults();
+    // Release a drained reservation once the consumer confirmed the committed
+    // receipt from storage. This is not permission to redeliver the project.
+    bool acceptVerifiedCommit(Id project);
     // Call only after authoritative verification that there was no commit.
     bool allowRetryAfterVerifiedNoCommit(Id project);
 
@@ -45,6 +48,7 @@ public:
 
 private:
     void run(std::stop_token stop);
+    bool releaseVerification(Id project);
     static constexpr std::size_t capacity = 500;
     const Archive archive_;
     const bool measureTiming_;
@@ -55,6 +59,7 @@ private:
     std::deque<Pending> queued_;
     std::unordered_set<Id> outstanding_;
     std::unordered_set<Id> unverified_;
+    std::size_t undrainedUnverified_ = 0; // Also represented by results_ until taken.
     std::vector<Result> results_;
     std::jthread worker_;
 };

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <semaphore>
 #include <stdexcept>
 
 using workbox::prototype::DeliveryQueue;
@@ -121,6 +122,53 @@ void testReadyHint()
           "Result was duplicated or lost");
 }
 
+void testCapacityCountsEachUnresolvedProjectOnce()
+{
+    using E = DeliveryQueue::Enqueue;
+    std::promise<void> secondStarted;
+    auto started = secondStarted.get_future();
+    DeliveryQueue queue([&](auto id, std::stop_token stop) -> std::optional<DeliveryQueue::Id> {
+        if (id == 1) throw DeliveryQueue::ReceiptUnavailable{};
+        if (id == 2) {
+            secondStarted.set_value();
+            while (!stop.stop_requested()) std::this_thread::sleep_for(2ms);
+        }
+        return std::nullopt;
+    });
+    check(queue.enqueue(1) == E::accepted && queue.enqueue(2) == E::accepted, "Fixture admission");
+    check(started.wait_for(3s) == std::future_status::ready, "First result not published");
+    check(queue.enqueue(1) == E::awaitingVerification, "An unread uncertain result must still block duplicates");
+    check(!queue.acceptVerifiedCommit(1) && !queue.allowRetryAfterVerifiedNoCommit(1),
+          "An unread result must not lose its reservation");
+    for (int id = 3; id <= 500; ++id) check(queue.enqueue(id) == E::accepted, "One project counted twice");
+    check(queue.enqueue(501) == E::full, "Exceeded genuine capacity");
+    const auto result = queue.takeResults();
+    check(result.size() == 1 && result.front().project == 1, "Uncertain result missing");
+    check(queue.enqueue(501) == E::full, "Unverified project prematurely freed");
+    check(queue.acceptVerifiedCommit(1) && !queue.acceptVerifiedCommit(1) && queue.enqueue(501) == E::accepted,
+          "Verification did not release exactly one slot");
+    check(queue.enqueue(502) == E::full, "Release opened more than one slot");
+}
+
+void testVerifiedCommitsDoNotAccumulate()
+{
+    using E = DeliveryQueue::Enqueue;
+    std::binary_semaphore ready(0);
+    DeliveryQueue queue([](auto, auto) -> std::optional<DeliveryQueue::Id> {
+        throw DeliveryQueue::ReceiptUnavailable{};
+    }, false, [&] { ready.release(); });
+    for (int id = 1; id <= 550; ++id) {
+        check(queue.enqueue(id) == E::accepted, "Previously verified projects filled the queue");
+        check(ready.try_acquire_for(3s), "Expected result never published");
+        const auto result = queue.takeResults();
+        check(result.size() == 1 && result.front().project == id &&
+              result.front().outcome == DeliveryQueue::Outcome::awaitingVerification, "Wrong result");
+        check(queue.enqueue(id) == E::awaitingVerification, "Unverified project accepted twice");
+        if (id != 1) check(queue.acceptVerifiedCommit(id), "Verified reservation not released");
+    }
+    check(queue.enqueue(1) == E::awaitingVerification, "Other verifications cleared an unrelated reservation");
+}
+
 void testShutdown()
 {
     std::promise<void> started;
@@ -151,6 +199,8 @@ int main()
         testIndependentFailures();
         testUncertainCommitDoesNotBlockOtherProjects();
         testReadyHint();
+        testCapacityCountsEachUnresolvedProjectOnce();
+        testVerifiedCommitsDoNotAccumulate();
         testShutdown();
         return 0;
     } catch (const std::exception& error) {

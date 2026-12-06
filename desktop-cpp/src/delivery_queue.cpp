@@ -30,7 +30,8 @@ DeliveryQueue::Enqueue DeliveryQueue::enqueue(Id project)
                 std::any_of(results_.begin(), results_.end(), [project](const Result& result) {
                     return result.project == project;
                 })) return Enqueue::duplicate;
-        if (results_.size() + outstanding_.size() + unverified_.size() >= capacity) return Enqueue::full;
+        if (results_.size() + outstanding_.size() + unverified_.size() - undrainedUnverified_ >= capacity)
+            return Enqueue::full;
         outstanding_.insert(project);
         try {
             queued_.push_back({project, measureTiming_ ? Clock::now() : Clock::time_point{}});
@@ -46,12 +47,26 @@ DeliveryQueue::Enqueue DeliveryQueue::enqueue(Id project)
 std::vector<DeliveryQueue::Result> DeliveryQueue::takeResults()
 {
     const std::scoped_lock guard(lock_);
+    undrainedUnverified_ = 0;
     return std::exchange(results_, {});
+}
+
+bool DeliveryQueue::acceptVerifiedCommit(Id project)
+{
+    return releaseVerification(project);
 }
 
 bool DeliveryQueue::allowRetryAfterVerifiedNoCommit(Id project)
 {
+    return releaseVerification(project);
+}
+
+bool DeliveryQueue::releaseVerification(Id project)
+{
     const std::scoped_lock guard(lock_);
+    if (!unverified_.contains(project) ||
+        std::any_of(results_.begin(), results_.end(), [project](const Result& row) { return row.project == project; }))
+        return false;
     return unverified_.erase(project) != 0;
 }
 
@@ -84,7 +99,10 @@ void DeliveryQueue::run(std::stop_token stop)
         {
             const std::scoped_lock guard(lock_);
             notify = results_.empty();
-            if (receiptUnavailable) unverified_.insert(project);
+            if (receiptUnavailable) {
+                unverified_.insert(project);
+                ++undrainedUnverified_;
+            }
             results_.push_back({project, state, event, measureTiming_
                 ? std::optional{Timing{pending.enqueued, begin, finish, Clock::now()}} : std::nullopt});
             outstanding_.erase(project);
