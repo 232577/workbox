@@ -455,7 +455,7 @@ public:
         archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
         sideLayout->addWidget(archiveAction_);
         if (trial && store_.canEdit()) {
-            delivery_.emplace(std::move(trial));
+            delivery_.emplace(std::move(trial), static_cast<bool>(observeDelivery_));
             deliveryAction_ = new QPushButton(QStringLiteral("交付所选项目"));
             deliveryAction_->setObjectName(QStringLiteral("trialDeliveryAction"));
             sideLayout->addWidget(deliveryAction_);
@@ -613,10 +613,23 @@ private:
     {
         const auto results = delivery_->takeResults();
         if (results.empty()) return;
+        const auto polled = DeliveryClock::now();
         std::optional<ProjectStore> fresh;
+        std::array<int, 500> verifiedProbes{};
+        std::size_t probeCount = 0;
         int verified = 0, failed = 0, review = 0;
         for (const auto& row : results) {
             const auto attempt = pendingDelivery_.extract(row.project);
+            if (!attempt.empty() && row.timing) {
+                const auto id = attempt.mapped().probeAttempt;
+                const auto& time = *row.timing;
+                observeDelivery(id, DeliveryProbeStage::queueWait, DeliveryProbeOutcome::measured,
+                                time.enqueued, time.workerStart);
+                observeDelivery(id, DeliveryProbeStage::worker, DeliveryProbeOutcome::measured,
+                                time.workerStart, time.workerFinish);
+                observeDelivery(id, DeliveryProbeStage::resultPoll, DeliveryProbeOutcome::measured,
+                                time.published, polled);
+            }
             const auto sample = [&](DeliveryProbeOutcome outcome) {
                 if (!attempt.empty()) {
                     const auto& info = attempt.mapped();
@@ -626,18 +639,25 @@ private:
             };
             if (!attempt.empty() && (row.outcome == DeliveryQueue::Outcome::committed ||
                                      row.outcome == DeliveryQueue::Outcome::awaitingVerification)) {
+                const auto reading = DeliveryClock::now();
+                const auto& info = attempt.mapped();
                 try {
                     if (!fresh) fresh.emplace(source_);
-                    const auto& info = attempt.mapped();
                     const auto actual = fresh->currentZipDeliveryEvent(row.project, info.zip, info.afterEvent);
                     if (actual && (!row.event || actual == row.event)) {
+                        observeDelivery(info.probeAttempt, DeliveryProbeStage::readback, DeliveryProbeOutcome::verified,
+                                        reading, DeliveryClock::now());
                         ++verified;
+                        if (observeDelivery_ && probeCount < verifiedProbes.size())
+                            verifiedProbes[probeCount++] = info.probeAttempt;
                         sample(DeliveryProbeOutcome::verified);
                         continue;
                     }
                 } catch (const std::exception&) {
                     // No advance when the committed event cannot be read back.
                 }
+                observeDelivery(info.probeAttempt, DeliveryProbeStage::readback, DeliveryProbeOutcome::review,
+                                reading, DeliveryClock::now());
             }
             if (row.outcome == DeliveryQueue::Outcome::failed || row.outcome == DeliveryQueue::Outcome::cancelled) {
                 ++failed;
@@ -650,8 +670,13 @@ private:
             }
         }
         if (verified) {
+            const auto refreshing = DeliveryClock::now();
             store_ = std::move(*fresh);
             reload();
+            const auto refreshed = DeliveryClock::now();
+            for (std::size_t i = 0; i < probeCount; ++i)
+                observeDelivery(verifiedProbes[i], DeliveryProbeStage::refresh, DeliveryProbeOutcome::measured,
+                                refreshing, refreshed);
         }
         deliveryTotals_[0] += verified;
         deliveryTotals_[1] += failed;

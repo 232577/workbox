@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -22,10 +23,14 @@ public:
     enum class Outcome { committed, failed, cancelled, awaitingVerification };
     // May only be raised when the archive could already have been committed.
     struct ReceiptUnavailable {};
-    struct Result { Id project; Outcome outcome; std::optional<Id> event; };
+    using Clock = std::chrono::steady_clock;
+    struct Timing {
+        Clock::time_point enqueued, workerStart, workerFinish, published;
+    };
+    struct Result { Id project; Outcome outcome; std::optional<Id> event; std::optional<Timing> timing; };
     using Archive = std::function<std::optional<Id>(Id project, std::stop_token stop)>;
 
-    explicit DeliveryQueue(Archive archive);
+    explicit DeliveryQueue(Archive archive, bool measureTiming = false);
     ~DeliveryQueue();
 
     Enqueue enqueue(Id project);
@@ -40,9 +45,11 @@ private:
     void run(std::stop_token stop);
     static constexpr std::size_t capacity = 500;
     const Archive archive_;
+    const bool measureTiming_;
     std::mutex lock_;
     std::condition_variable_any wake_;
-    std::deque<Id> queued_;
+    struct Pending { Id project; Clock::time_point enqueued; };
+    std::deque<Pending> queued_;
     std::unordered_set<Id> outstanding_;
     std::unordered_set<Id> unverified_;
     std::vector<Result> results_;

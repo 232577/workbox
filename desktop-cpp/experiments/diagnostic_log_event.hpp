@@ -5,7 +5,10 @@
 
 namespace workbox::diagnostics_trial {
 
-enum class Event { boardRefresh, fontReleaseHandler, fontReleasePaint, deliveryPreflight, deliveryAdmitted, deliveryReceipt };
+enum class Event {
+    boardRefresh, fontReleaseHandler, fontReleasePaint, deliveryPreflight, deliveryAdmitted,
+    deliveryQueueWait, deliveryWorker, deliveryResultPoll, deliveryReadback, deliveryRefresh, deliveryReceipt
+};
 enum class Outcome { ok, verified, failed, review };
 
 inline QByteArray encode(Event event, int operation, qint64 elapsedUs, Outcome outcome = Outcome::ok) {
@@ -15,6 +18,11 @@ inline QByteArray encode(Event event, int operation, qint64 elapsedUs, Outcome o
     case Event::fontReleasePaint: label = "font.release.paint"; break;
     case Event::deliveryPreflight: label = "delivery.preflight"; break;
     case Event::deliveryAdmitted: label = "delivery.admitted"; break;
+    case Event::deliveryQueueWait: label = "delivery.queue_wait"; break;
+    case Event::deliveryWorker: label = "delivery.worker"; break;
+    case Event::deliveryResultPoll: label = "delivery.result_poll"; break;
+    case Event::deliveryReadback: label = "delivery.readback"; break;
+    case Event::deliveryRefresh: label = "delivery.refresh"; break;
     case Event::deliveryReceipt: label = "delivery.receipt"; break;
     case Event::boardRefresh: break;
     }

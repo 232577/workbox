@@ -5,8 +5,9 @@
 
 namespace workbox::prototype {
 
-DeliveryQueue::DeliveryQueue(Archive archive)
-    : archive_(std::move(archive)), worker_([this](std::stop_token stop) { run(stop); })
+DeliveryQueue::DeliveryQueue(Archive archive, bool measureTiming)
+    : archive_(std::move(archive)), measureTiming_(measureTiming),
+      worker_([this](std::stop_token stop) { run(stop); })
 {}
 
 DeliveryQueue::~DeliveryQueue()
@@ -31,7 +32,7 @@ DeliveryQueue::Enqueue DeliveryQueue::enqueue(Id project)
         if (results_.size() + outstanding_.size() + unverified_.size() >= capacity) return Enqueue::full;
         outstanding_.insert(project);
         try {
-            queued_.push_back(project);
+            queued_.push_back({project, measureTiming_ ? Clock::now() : Clock::time_point{}});
         } catch (...) {
             outstanding_.erase(project);
             throw;
@@ -56,13 +57,15 @@ bool DeliveryQueue::allowRetryAfterVerifiedNoCommit(Id project)
 void DeliveryQueue::run(std::stop_token stop)
 {
     while (!stop.stop_requested()) {
-        Id project;
+        Pending pending;
         {
             std::unique_lock guard(lock_);
             if (!wake_.wait(guard, stop, [this] { return !queued_.empty(); }) || stop.stop_requested()) return;
-            project = queued_.front();
+            pending = queued_.front();
             queued_.pop_front();
         }
+        const auto project = pending.project;
+        const auto begin = measureTiming_ ? Clock::now() : Clock::time_point{};
         std::optional<Id> event;
         bool receiptUnavailable = false;
         try {
@@ -72,13 +75,15 @@ void DeliveryQueue::run(std::stop_token stop)
         } catch (...) {
             // An archive failure is scoped to this item; the following item can proceed.
         }
+        const auto finish = measureTiming_ ? Clock::now() : Clock::time_point{};
         if (event && *event <= 0) event.reset();
         const auto state = event ? Outcome::committed : receiptUnavailable ? Outcome::awaitingVerification
             : stop.stop_requested() ? Outcome::cancelled : Outcome::failed;
         {
             const std::scoped_lock guard(lock_);
             if (receiptUnavailable) unverified_.insert(project);
-            results_.push_back({project, state, event});
+            results_.push_back({project, state, event, measureTiming_
+                ? std::optional{Timing{pending.enqueued, begin, finish, Clock::now()}} : std::nullopt});
             outstanding_.erase(project);
         }
     }

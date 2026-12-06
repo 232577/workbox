@@ -12,7 +12,7 @@ namespace workbox::prototype {
 std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source);
 
 // Only the isolated acceptance harness supplies a storage backend and observer.
-enum class DeliveryProbeStage { preflight, admitted, receipt };
+enum class DeliveryProbeStage { preflight, admitted, queueWait, worker, resultPoll, readback, refresh, receipt };
 enum class DeliveryProbeOutcome { measured, verified, failed, review };
 struct DeliveryProbeSample {
     int attempt; // A window-local counter, not the project/receipt ID.

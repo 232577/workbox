@@ -145,8 +145,17 @@ int exerciseLoggedBoard(const QStringList& values, std::atomic_bool& start, cons
     log->set_pattern("%v");
     QJsonArray clicks;
     const auto code = exerciseBoard(values, start, archive, [&](DeliveryProbeSample metric) {
-        const auto event = metric.stage == DeliveryProbeStage::preflight ? Event::deliveryPreflight
-            : metric.stage == DeliveryProbeStage::admitted ? Event::deliveryAdmitted : Event::deliveryReceipt;
+        auto event = Event::deliveryReceipt;
+        switch (metric.stage) {
+        case DeliveryProbeStage::preflight: event = Event::deliveryPreflight; break;
+        case DeliveryProbeStage::admitted: event = Event::deliveryAdmitted; break;
+        case DeliveryProbeStage::queueWait: event = Event::deliveryQueueWait; break;
+        case DeliveryProbeStage::worker: event = Event::deliveryWorker; break;
+        case DeliveryProbeStage::resultPoll: event = Event::deliveryResultPoll; break;
+        case DeliveryProbeStage::readback: event = Event::deliveryReadback; break;
+        case DeliveryProbeStage::refresh: event = Event::deliveryRefresh; break;
+        case DeliveryProbeStage::receipt: break;
+        }
         const auto outcome = metric.outcome == DeliveryProbeOutcome::verified ? Outcome::verified
             : metric.outcome == DeliveryProbeOutcome::failed ? Outcome::failed
             : metric.outcome == DeliveryProbeOutcome::review ? Outcome::review : Outcome::ok;

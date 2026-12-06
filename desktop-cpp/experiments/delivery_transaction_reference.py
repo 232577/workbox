@@ -114,16 +114,29 @@ def check_diagnostic_delivery(stdout: str, expected_platform: str) -> None:
     assert envelope["platform"] == expected_platform and envelope["dropped"] == 0
     clicks = envelope["click_us"]
     rows = envelope["metrics"]
-    assert len(clicks) == 4 and len(rows) == 12, envelope
+    assert len(clicks) == 4 and len(rows) == 30, envelope
     for index, expected in enumerate(("verified", "failed", "verified", "verified"), 1):
         trio = [row for row in rows if row.get("operation") == index]
         assert all(row.keys() == {"v", "event", "operation", "elapsed_us", "outcome"} and row["v"] == 1 for row in trio)
-        assert [row["event"] for row in trio] == ["delivery.preflight", "delivery.admitted", "delivery.receipt"], trio
-        assert [row["outcome"] for row in trio] == ["ok", "ok", expected], trio
-        preflight, admitted, receipt = (row["elapsed_us"] for row in trio)
+        phases = ["preflight", "admitted", "queue_wait", "worker", "result_poll"]
+        outcomes = ["ok"] * len(phases)
+        if expected == "verified":
+            phases.append("readback")
+            outcomes.append(expected)
+        phases.append("receipt")
+        outcomes.append(expected)
+        if expected == "verified":
+            phases.append("refresh")
+            outcomes.append("ok")
+        assert [row["event"] for row in trio] == ["delivery." + phase for phase in phases], trio
+        assert [row["outcome"] for row in trio] == outcomes, trio
+        elapsed = dict(zip(phases, (row["elapsed_us"] for row in trio), strict=True))
+        assert all(type(us) is int and us >= 0 for us in elapsed.values()), trio
+        preflight, admitted, receipt = (elapsed[phase] for phase in ("preflight", "admitted", "receipt"))
         assert 0 <= preflight <= admitted <= receipt and admitted <= clicks[index - 1], envelope
-        print(json.dumps({"attempt": index, "preflight_us": preflight, "admitted_us": admitted,
-                          "click_handler_us": clicks[index - 1], "receipt_us": receipt,
+        assert sum(elapsed.get(phase, 0) for phase in ("queue_wait", "worker", "result_poll", "readback")) <= receipt
+        print(json.dumps({"attempt": index, **{phase + "_us": us for phase, us in elapsed.items()},
+                          "click_handler_us": clicks[index - 1],
                           "outcome": expected, "qt_platform": expected_platform}))
 
 
