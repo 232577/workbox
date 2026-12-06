@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <type_traits>
@@ -28,13 +29,83 @@
 #include "diagnostic_log_event.hpp"
 #include <spdlog/async.h>
 #include <spdlog/sinks/rotating_file_sink.h>
-#include <future>
 #endif
 
 using workbox::prototype::DeliveryQueue;
 using namespace std::chrono_literals;
 
 namespace {
+std::filesystem::path fixturePath(const QStringList& args)
+{
+    const auto path = args[3] + QStringLiteral("/fixture.sqlite3");
+#ifdef _WIN32
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::path(path.toStdString());
+#endif
+}
+
+int exerciseQuit(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
+                 bool afterCommit)
+{
+    using namespace workbox::prototype;
+    const auto source = fixturePath(args);
+    const ProjectStore initial(source);
+    const auto zip = initial.previewZipDelivery(3, source.parent_path()).zipId;
+    if (!zip) return 30;
+    const auto preceding = initial.latestDeliveryEventId(3);
+    std::promise<void> atBoundary;
+    auto reached = atBoundary.get_future();
+    int receipts = 0;
+    auto window = createDeliveryTrialWindow(source,
+        [&](auto id, std::stop_token stop) -> std::optional<DeliveryQueue::Id> {
+            if (!afterCommit) atBoundary.set_value();
+            try {
+                return archive(id, stop);
+            } catch (const DeliveryQueue::ReceiptUnavailable&) {
+                if (afterCommit) atBoundary.set_value();
+                throw;
+            }
+        }, [&](DeliveryProbeSample metric) { if (metric.stage == DeliveryProbeStage::receipt) ++receipts; },
+        DeliveryTrialWake::queued);
+    window->show();
+    if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 31;
+    auto* view = window->findChild<QPushButton*>("trialDeliveryAction");
+    if (!view) return 32;
+    QListView* lane = nullptr;
+    for (const auto combo : window->findChildren<QComboBox*>())
+        if (combo->accessibleName() == QStringLiteral("项目视图")) combo->setCurrentIndex(1);
+    for (const auto list : window->findChildren<QListView*>())
+        if (list->accessibleName() == QStringLiteral("待交付列")) lane = list;
+    if (!lane) return 33;
+    QTest::qWait(30);
+    QModelIndex index;
+    for (int row = 0; row < lane->model()->rowCount(); ++row) {
+        const auto candidate = lane->model()->index(row, 0);
+        if (candidate.data(Qt::DisplayRole).toString().startsWith(QStringLiteral("Anonymous reference ZIP 3")))
+            index = candidate;
+    }
+    if (!index.isValid()) return 34;
+    QTest::mouseClick(lane->viewport(), Qt::LeftButton, Qt::NoModifier, lane->visualRect(index).center());
+    if (!view->isEnabled()) return 35;
+    QTest::mouseClick(view, Qt::LeftButton);
+    if (view->isEnabled()) return 36;
+    if (afterCommit) start.store(true);
+    // Wait without pumping Qt: a committed DB result cannot be consumed by the window.
+    if (reached.wait_for(12s) != std::future_status::ready || receipts != 0) return 37;
+    const auto stopping = DeliveryQueue::Clock::now();
+    window.reset();
+    const auto quitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        DeliveryQueue::Clock::now() - stopping).count();
+    QCoreApplication::processEvents();
+    if (receipts != 0) return 38;
+    const ProjectStore reopened(source);
+    const auto result = reopened.currentZipDeliveryEvent(3, *zip, preceding);
+    if (result.has_value() != afterCommit) return 39;
+    std::cout << "quit_us=" << quitUs << " platform=" << QGuiApplication::platformName().toStdString() << '\n';
+    return 0;
+}
+
 int exerciseBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
                   workbox::prototype::DeliveryTrialObserver observer = {}, QJsonArray* clicks = nullptr)
 {
@@ -42,12 +113,7 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     const auto mode = qgetenv("WORKBOX_CPP_DELIVERY_WAKE_TRIAL");
     const auto wake = mode == "queued" ? DeliveryTrialWake::queued
         : mode == "fallback" ? DeliveryTrialWake::fallbackOnly : DeliveryTrialWake::poll;
-    const auto path = args[3] + QStringLiteral("/fixture.sqlite3");
-#ifdef _WIN32
-    const std::filesystem::path source(path.toStdWString());
-#else
-    const std::filesystem::path source(path.toStdString());
-#endif
+    const auto source = fixturePath(args);
     const workbox::prototype::ProjectStore before(source);
     const auto pendingZip = before.previewZipDelivery(3, source.parent_path()).zipId;
     const auto precedingEvent = before.latestDeliveryEventId(3);
@@ -96,12 +162,17 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
         if (action->isEnabled()) return 15;
     }
     if (card(done, 1).isValid() || card(done, 3).isValid()) return 16;
+    // The gate still holds the worker: closing must hide, not stop pending deliveries.
+    if (window->close() || window->isVisible()) return 27;
     start.store(true);
     const auto deadline = std::chrono::steady_clock::now() + 25s;
     // A store refresh can reveal another committed item before its own result is drained.
     const auto pendingCleared = [&] { return notice->text().contains(QStringLiteral("处理中 0，")); };
     while ((!card(done, 1).isValid() || !card(done, 3).isValid() || !pendingCleared()) &&
             std::chrono::steady_clock::now() < deadline) QTest::qWait(20);
+    if (window->isVisible()) return 28;
+    window->show();
+    if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 29;
     const auto failed = card(ready, 2);
     if (!card(done, 1).isValid() || !card(done, 3).isValid() || !failed.isValid() || card(done, 2).isValid())
         return 17;
@@ -237,6 +308,9 @@ int main(int argc, char** argv)
         return 2;
 #endif
     }
+    const auto exitTrial = qgetenv("WORKBOX_CPP_DELIVERY_EXIT_TRIAL");
+    if (ui && (exitTrial == "before" || exitTrial == "after"))
+        return exerciseQuit(values, start, archive, exitTrial == "after");
     if (ui)
         return exerciseBoard(values, start, archive);
     DeliveryQueue queue(archive);

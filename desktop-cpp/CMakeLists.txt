@@ -217,6 +217,13 @@ if(BUILD_TESTING)
             set_tests_properties(cpp_delivery_board_${wake_mode} PROPERTIES TIMEOUT 60
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WORKBOX_CPP_DELIVERY_WAKE_TRIAL=${wake_mode}")
         endforeach()
+        foreach(exit_trial IN ITEMS before after)
+            add_test(NAME cpp_delivery_board_quit_${exit_trial}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/delivery_transaction_reference.py"
+                        --exercise-ui "$<TARGET_FILE:delivery_transaction_bridge_test>")
+            set_tests_properties(cpp_delivery_board_quit_${exit_trial} PROPERTIES TIMEOUT 60
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WORKBOX_CPP_DELIVERY_EXIT_TRIAL=${exit_trial}")
+        endforeach()
         add_executable(original_site_snapshot_test tests/original_site_snapshot_test.cpp)
         target_link_libraries(original_site_snapshot_test PRIVATE workbox_original_site_snapshot)
         add_test(NAME cpp_original_site_snapshot_contract COMMAND original_site_snapshot_test)

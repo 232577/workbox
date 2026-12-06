@@ -4,6 +4,7 @@
 
 #include <QAbstractListModel>
 #include <QAbstractTableModel>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QFontMetrics>
 #include <QHeaderView>
@@ -545,6 +546,18 @@ public:
     {
         deliveryTimer_.stop();
         delivery_.reset();
+    }
+
+protected:
+    void closeEvent(QCloseEvent* event) override
+    {
+        if (!delivery_) {
+            QWidget::closeEvent(event);
+            return;
+        }
+        // Match the stable panel's close-to-background distinction in this trial.
+        hide();
+        event->ignore();
     }
 
 private:

@@ -159,6 +159,20 @@ def exercise(executable: Path, *, ui: bool = False, diagnostic: bool = False) ->
         completed=subprocess.run(arguments,
                                  capture_output=True,text=True,timeout=40,env=env)
         assert completed.returncode==0, (completed.returncode, completed.stdout, completed.stderr)
+        exit_trial = env.get("WORKBOX_CPP_DELIVERY_EXIT_TRIAL") if ui and not diagnostic else None
+        if exit_trial in ("before", "after"):
+            assert re.fullmatch(r"quit_us=\d+ platform=\w+\s*", completed.stdout), completed.stdout
+            after = exit_trial == "after"
+            with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
+                assert conn.execute("SELECT delivered_zip_id FROM projects ORDER BY id").fetchall() == [
+                    (None,), (None,), (ids[3] if after else None,)]
+                assert conn.execute("SELECT project_id,kind,zip_id FROM delivery_events").fetchall() == (
+                    [(3, "manual-zip", ids[3])] if after else [])
+                assert conn.execute("SELECT project_id,status FROM original_site_deliveries").fetchall() == (
+                    [(3, "pending")] if after else [])
+            assert before=={p:sha256(p.read_bytes()).digest() for p in root.glob("*.zip")}
+            print(f"{exit_trial}: {completed.stdout.strip()} (archive and pending linkage verified)")
+            return
         if diagnostic:
             check_diagnostic_delivery(completed.stdout, env["QT_QPA_PLATFORM"])
         with closing(sqlite3.connect(root/"fixture.sqlite3")) as conn:
