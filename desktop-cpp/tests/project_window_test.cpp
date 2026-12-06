@@ -24,6 +24,7 @@
 #include <QTest>
 #include <QTemporaryDir>
 #include <QToolButton>
+#include <QTreeWidget>
 
 #include <algorithm>
 #include <array>
@@ -157,6 +158,53 @@ void testBoardFirst(const std::filesystem::path& source)
         "A single click must switch details after the panel is open.");
     view.setCurrentIndex(0);
     check(table.isVisible() && !left.isVisible(), "The project list must still be available.");
+}
+
+void testRegisteredMaterials(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    const ProjectStore store(source);
+    check(store.listRegisteredMaterials(6).unavailable && store.listRegisteredMaterials(7).unavailable,
+          "Deleted and merged-away IDs must not expose their materials.");
+    check(store.listRegisteredMaterials(3).incomplete, "Malformed metadata should be signaled.");
+    check(store.listRegisteredMaterials(1).files.empty() && !store.listRegisteredMaterials(1).incomplete,
+          "Known empty and incomplete registries must be distinct.");
+    const auto window = createPrototypeWindow(source, PrototypeLayout::boardFirst);
+    window->show();
+    if (QGuiApplication::platformName() == QStringLiteral("windows"))
+        check(QTest::qWaitForWindowExposed(window.get()), "Expected a real Windows materials pane.");
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& done = control<QListView>(*window, QStringLiteral("已完成列"));
+    auto* documents = window->findChild<QTreeWidget*>(QStringLiteral("registeredMaterials"));
+    check(documents && !documents->isVisible(), "The materials pane should start collapsed.");
+    const auto firstSelectable = [](QListView& lane) {
+        for (int row = 0; row < lane.model()->rowCount(); ++row) {
+            const auto index = lane.model()->index(row, 0);
+            if (index.flags().testFlag(Qt::ItemIsSelectable)) return index;
+        }
+        return QModelIndex{};
+    };
+    for (const auto width : {1200, 660}) {
+        window->resize(width, 540);
+        QTest::qWait(130);
+        const auto readyIndex = firstSelectable(ready);
+        const auto doneIndex = firstSelectable(done);
+        check(readyIndex.isValid() && doneIndex.isValid(), "Expected both selected project cards.");
+        QTest::mouseDClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(readyIndex).center());
+        check(documents->isVisible() && documents->topLevelItemCount() == 2 &&
+            documents->topLevelItem(0)->text(0) == QStringLiteral("anonymous-evidence.txt") &&
+            documents->topLevelItem(1)->text(1) == QStringLiteral("ZIP归档"),
+            "Expected only the selected project's ordinary and ZIP material.");
+        const auto proof = qEnvironmentVariable("WORKBOX_CPP_MATERIAL_SCREENSHOT_PREFIX");
+        if (!proof.isEmpty())
+            check(window->grab().save(proof + QStringLiteral("-%1.png").arg(width)),
+                  "Could not capture the actual materials pane.");
+        QTest::mouseClick(done.viewport(), Qt::LeftButton, Qt::NoModifier, done.visualRect(doneIndex).center());
+        check(documents->topLevelItemCount() == 1 &&
+              documents->topLevelItem(0)->text(0) == QStringLiteral("anonymous-other.docx"),
+              "One click to the same-title project must replace the previous file rows.");
+    }
+    std::cout << "Same-title project file switching passed with " << QGuiApplication::platformName().toStdString() << '\n';
 }
 
 void testUrgency(const std::filesystem::path& source, bool legacy)
@@ -789,6 +837,10 @@ int main(int argc, char* argv[])
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--board-layout-contract")) {
             testBoardFirst(nativePath(app.arguments().at(2)));
+            return 0;
+        }
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--registered-materials-contract")) {
+            testRegisteredMaterials(nativePath(app.arguments().at(2)));
             return 0;
         }
         if (app.arguments().size() == 3 && (app.arguments().at(1) == QStringLiteral("--urgency-contract") ||

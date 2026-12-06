@@ -65,6 +65,18 @@ struct ProjectListing {
     std::vector<IntakeReceiptBatch> receiptOptions;
 };
 
+struct RegisteredMaterial {
+    std::string filename;
+    std::int64_t bytes{};
+    bool zipArchive{};
+};
+
+struct RegisteredMaterials {
+    std::vector<RegisteredMaterial> files;
+    bool incomplete{};
+    bool unavailable{};
+};
+
 enum class ZipDeliverySourceState { notReady, workspaceNeedsReview, noFiles, ambiguous, unsafe, singleZip };
 
 struct ZipDeliverySource {
@@ -85,6 +97,8 @@ public:
                                 std::optional<Status> status = std::nullopt,
                                 bool archivedOnly = false,
                                 std::optional<std::int64_t> receiptId = std::nullopt) const;
+    // Registered metadata only; no directory discovery, file open or extraction.
+    RegisteredMaterials listRegisteredMaterials(std::int64_t projectId) const;
     // Read-only preflight inside an explicitly allowed folder; never extracts nor confirms a delivery.
     ZipDeliverySource previewZipDelivery(std::int64_t projectId,
                                          const std::filesystem::path& allowedRoot) const;

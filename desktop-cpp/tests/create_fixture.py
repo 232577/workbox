@@ -175,6 +175,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             exercise_original_batch_contract(executable, source.parent)
         if verify_original_groups:
             exercise_urgency_contract(executable, source.parent)
+            exercise_registered_materials(executable, source.parent)
             exercise_receipt_lane_contract(executable, source.parent)
             exercise_scrolled_lane_contract(executable, source.parent)
             exercise_collaboration_status_contract(executable, source.parent)
@@ -183,6 +184,32 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             stress_before = sha256(stress.read_bytes()).digest()
             subprocess.run([str(executable), "--render-timing-contract", str(stress)], check=True)
             assert sha256(stress.read_bytes()).digest() == stress_before
+
+
+def exercise_registered_materials(executable: Path, folder: Path) -> None:
+    source = folder / "registered-materials.db"
+    create_fixture(source)
+    from workbox.storage.workspace_manager import SCHEMA
+    evidence = folder / "anonymous-evidence.txt"
+    evidence.write_bytes(b"isolated approved record")
+    file_hash = sha256(evidence.read_bytes()).hexdigest()
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript(SCHEMA)
+        db.execute("UPDATE projects SET name='Anonymous title' WHERE id IN (1,3,4)")
+        db.executemany(
+            "INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns) VALUES(?,?,?,?,?,?,0)",
+            [(3, str(evidence), str(evidence), "anonymous-evidence.txt", evidence.stat().st_size, file_hash),
+             (4, str(evidence), str(folder / "item.docx"), "anonymous-other.docx", 42, "f" * 64),
+             (3, str(evidence), str(folder / "broken.docx"), "../broken.docx", 42, "f" * 64)],
+        )
+        db.execute("INSERT INTO zips(id,project_id,path,filename,size,sha256,mtime_ns) VALUES(9,3,?,'anonymous.zip',9,?,0)",
+                   (str(folder / "anonymous.zip"), "d" * 64))
+        assert db.execute("SELECT project_id FROM zip_project_links WHERE zip_id=9").fetchone() == (3,)
+        db.execute("UPDATE zips SET project_id=NULL WHERE project_id=4")
+    original = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--registered-materials-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == original
+    assert sha256(evidence.read_bytes()).hexdigest() == file_hash
 
 
 def exercise_zip_preflight_contract(executable: Path, folder: Path) -> None:

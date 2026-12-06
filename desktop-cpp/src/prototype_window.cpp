@@ -45,6 +45,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <QToolButton>
+#include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
@@ -774,7 +775,25 @@ public:
         details_->setWordWrap(true);
         details_->setTextFormat(Qt::PlainText);
         sideLayout->addWidget(details_);
-        sideLayout->addStretch();
+        materialState_ = new QLabel(side);
+        materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
+        materialState_->setTextFormat(Qt::PlainText);
+        materialState_->setWordWrap(true);
+        sideLayout->addWidget(materialState_);
+        materialFiles_ = new QTreeWidget(side);
+        materialFiles_->setObjectName(QStringLiteral("registeredMaterials"));
+        materialFiles_->setAccessibleName(QStringLiteral("已登记材料"));
+        materialFiles_->setHeaderLabels({QStringLiteral("文件名"), QStringLiteral("类别"), QStringLiteral("大小")});
+        materialFiles_->setRootIsDecorated(false);
+        materialFiles_->setUniformRowHeights(true);
+        materialFiles_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        materialFiles_->setMinimumHeight(74);
+        materialFiles_->hide();
+        materialFiles_->header()->setStretchLastSection(false);
+        materialFiles_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+        materialFiles_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        materialFiles_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        sideLayout->addWidget(materialFiles_, 1);
         auto* targetLabel = new QLabel(QStringLiteral("设置选中项目的状态"));
         target_ = new QComboBox;
         target_->setAccessibleName(targetLabel->text());
@@ -1182,6 +1201,30 @@ private:
     void updateDetailsPaneVisibility()
     {
         if (boardFirst_) detailsPane_->setVisible(view_->currentIndex() == 0 || detailOpen_);
+        updateMaterials();
+    }
+
+    void updateMaterials()
+    {
+        if (detailsPane_->isHidden() || loadedMaterialsProject_ == detailsProject_) return;
+        loadedMaterialsProject_ = detailsProject_;
+        materialFiles_->clear();
+        if (!detailsProject_) {
+            materialFiles_->hide();
+            materialState_->clear();
+            return;
+        }
+        const auto docs = store_.listRegisteredMaterials(*detailsProject_);
+        materialState_->setText(docs.unavailable ? QStringLiteral("暂时无法读取登记材料") :
+            docs.incomplete ? QStringLiteral("部分材料登记无法核对") :
+            docs.files.empty() ? QStringLiteral("暂无已登记材料") : QStringLiteral("已登记材料"));
+        for (const auto& doc : docs.files) {
+            const auto name = decode(doc.filename);
+            new QTreeWidgetItem(materialFiles_, {name,
+                doc.zipArchive ? QStringLiteral("ZIP归档") : QStringLiteral("工作文件"),
+                locale().formattedDataSize(doc.bytes, 1)});
+        }
+        materialFiles_->setVisible(!docs.files.empty());
     }
 
     void ensureBoard()
@@ -1437,6 +1480,8 @@ private:
         if (deliveryAction_) deliveryAction_->setEnabled(selectedDeliveryProject() != nullptr);
         if (deliveryRecheck_) deliveryRecheck_->setEnabled(selectedRecheckProject() != 0);
         if (rows.isEmpty()) {
+            detailsProject_.reset();
+            updateMaterials();
             details_->setText(QStringLiteral("选择项目查看摘要。按 Ctrl 或 Shift 可选择多项。"));
             return;
         }
@@ -1444,6 +1489,8 @@ private:
         const auto focusedRow = selectionModel->currentIndex().row();
         const bool currentSelected = focusedRow >= 0 && selectionModel->isRowSelected(focusedRow, {});
         const auto& project = *model_->projectAt(currentSelected ? focusedRow : rows.first().row());
+        detailsProject_ = project.id;
+        updateMaterials();
         QStringList details{decode(project.name), statusName(project.status)};
         if (pendingDelivery_.contains(project.id)) details.append(QStringLiteral("后台交付中"));
         else if (unverifiedDelivery_.contains(project.id)) details.append(QStringLiteral("交付结果待核对，暂不重试"));
@@ -1613,6 +1660,10 @@ private:
     ProjectModel* model_{};
     QLabel* selected_{};
     QLabel* details_{};
+    QLabel* materialState_{};
+    QTreeWidget* materialFiles_{};
+    std::optional<std::int64_t> detailsProject_;
+    std::optional<std::int64_t> loadedMaterialsProject_;
     QComboBox* target_{};
     QPushButton* apply_{};
     QPushButton* archiveAction_{};

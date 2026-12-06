@@ -548,6 +548,59 @@ std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& n
     return final;
 }
 
+RegisteredMaterials ProjectStore::listRegisteredMaterials(std::int64_t projectId) const
+{
+    if (projectId <= 0) return {{}, false, true};
+    RegisteredMaterials result;
+    try {
+        auto* db = connection_.get();
+        Statement owner(db, "SELECT 1 FROM projects p WHERE id=? "
+                            "AND NOT EXISTS(SELECT 1 FROM project_merges WHERE source_id=p.id) "
+                            "AND NOT EXISTS(SELECT 1 FROM project_deletions WHERE project_id=p.id AND deleted_at IS NOT NULL)");
+        owner.bind(1, projectId);
+        if (!owner.next()) return {{}, false, true};
+        const auto hasTable = [db](std::string_view name) {
+            Statement row(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+            row.bind(1, name);
+            return row.next();
+        };
+        const auto collect = [&](const std::string& sql, bool zip) {
+            Statement query(db, sql);
+            query.bind(1, projectId);
+            unsigned seen = 0;
+            while (query.next()) {
+                if (++seen > 128) { result.incomplete = true; break; }
+                std::string filename = query.text(0);
+                const auto bytes = query.integer(1);
+                const auto hash = query.text(2);
+                const auto invalidName = filename.empty() || filename == "." || filename == ".." ||
+                    filename.size() > 1024 || std::any_of(filename.begin(), filename.end(), [](unsigned char c) {
+                        return c < 32 || c == 127 || c == '/' || c == '\\' || c == ':';
+                    });
+                const bool hashKnown = hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](char c) {
+                    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                });
+                if (invalidName || !hashKnown || bytes < 0 || (zip && bytes == 0)) { result.incomplete = true; continue; }
+                result.files.push_back({std::move(filename), bytes, zip});
+            }
+        };
+        if (hasTable("work_files")) {
+            const std::string ordinary = "SELECT f.filename, f.size, f.sha256 FROM work_files f "
+                "WHERE f.id IN (SELECT MAX(id) FROM work_files WHERE project_id=? GROUP BY path COLLATE NOCASE) "
+                "AND typeof(f.size)='integer' AND length(f.filename)<=1024 AND length(f.sha256)=64 ";
+            collect(ordinary + (hasTable("work_file_supersessions") ?
+                "AND NOT EXISTS(SELECT 1 FROM work_file_supersessions s WHERE s.old_file_id=f.id) " : "") +
+                "ORDER BY f.id DESC LIMIT 129", false);
+        } else result.incomplete = true;
+        collect("SELECT z.filename,z.size,z.sha256 FROM zips z JOIN zip_project_links l ON l.zip_id=z.id "
+                "WHERE l.project_id=? AND typeof(z.size)='integer' AND length(z.filename)<=1024 "
+                "AND length(z.sha256)=64 ORDER BY z.id DESC LIMIT 129", true);
+    } catch (const std::runtime_error&) {
+        return {{}, false, true};
+    }
+    return result;
+}
+
 ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
                                          bool archivedOnly, std::optional<std::int64_t> receiptId) const {
     search = trimSearch(search);
