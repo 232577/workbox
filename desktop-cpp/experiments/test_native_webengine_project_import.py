@@ -17,7 +17,7 @@ from create_fixture import create_fixture
 from workbox.storage.workspace_manager import SCHEMA as WORKSPACE_SCHEMA
 
 
-def exercise(browser, importer, window):
+def exercise(browser, importer, window, *, same_window=False):
     new_task = {**TASKS[0], "id": "991001", "name": "Anonymous import retry"}
     switching = False
     account_reads = 0
@@ -30,7 +30,8 @@ def exercise(browser, importer, window):
             return 200, "text/html; charset=utf-8", html.encode()
         if method == "GET" and path == "/api/me":
             account_reads += 1
-            account = ({**ORIGINAL, "account": "fixture-b"} if switching and account_reads == 2 else ORIGINAL)
+            switched = (same_window and account_reads == 6) or (switching and account_reads == 2)
+            account = {**ORIGINAL, "account": "fixture-b"} if switched else ORIGINAL
             return 200, "application/json", {"user": account}
         if method == "GET" and path == "/api/state":
             return 200, "application/json", {"projects": [new_task, *TASKS[1:]]}
@@ -78,22 +79,37 @@ def exercise(browser, importer, window):
             assert row["workspace"] == "ready", row
             return int(row["project"])
 
-        first = import_packet(read_browser())
-        assert import_packet(read_browser()) == first
-        stable = sha256(working.read_bytes()).digest()
-        account_reads = 0
-        switching = True
-        assert read_browser(expect_rejected=True) is None
-        assert sha256(working.read_bytes()).digest() == stable
+        if same_window:
+            visible = subprocess.run([window, "--same-window-import-contract", working, config, str(port)],
+                                     env=env, cwd=root, capture_output=True, timeout=65)
+            assert visible.returncode == 0, visible
+            assert visible.stdout.startswith(b"Single-window asynchronous import"), visible
+            assert requests == [("GET", path) for path in
+                ("/material-fixture", "/api/me", "/api/state", "/api/me")] * 3, requests
+            with closing(sqlite3.connect(working)) as db:
+                rows = db.execute("SELECT project_id FROM original_site_bindings "
+                                  "WHERE account_username='fixture-a' AND task_id='991001'").fetchall()
+                assert len(rows) == 1
+                first = rows[0][0]
+            stable = sha256(working.read_bytes()).digest()
+        else:
+            first = import_packet(read_browser())
+            assert import_packet(read_browser()) == first
+            stable = sha256(working.read_bytes()).digest()
+            account_reads = 0
+            switching = True
+            assert read_browser(expect_rejected=True) is None
+            assert sha256(working.read_bytes()).digest() == stable
         with closing(sqlite3.connect(working)) as db:
             assert db.execute("SELECT id,status FROM projects WHERE id!=? ORDER BY id", (first,)).fetchall() == existing
             assert db.execute("SELECT * FROM delivery_events").fetchall() == history
             assert db.execute("SELECT task_id, project_id FROM original_site_bindings WHERE account_username='fixture-a'").fetchall() == [("991001", first)]
             assert db.execute("SELECT path FROM project_workspaces WHERE project_id=?", (first,)).fetchone() == (
                 str(root / f"fixture-project-{first}").replace("\\", "/"),)
-        visible = subprocess.run([window, "--imported-workspace-contract", working, "registered"],
-                                 env=env, capture_output=True, timeout=20)
-        assert visible.returncode == 0, visible
+        if not same_window:
+            visible = subprocess.run([window, "--imported-workspace-contract", working, "registered"],
+                                     env=env, cwd=root, capture_output=True, timeout=20)
+            assert visible.returncode == 0, visible
         assert stable == sha256(working.read_bytes()).digest()
         assert before == sha256(source.read_bytes()).digest()
         assert all(method == "GET" for method, _ in requests)
@@ -101,4 +117,4 @@ def exercise(browser, importer, window):
 
 
 if __name__ == "__main__":
-    exercise(*map(Path, sys.argv[1:]))
+    exercise(*map(Path, sys.argv[1:4]), same_window=sys.argv[4:] == ["--same-window"])

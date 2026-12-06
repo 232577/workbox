@@ -12,6 +12,9 @@ namespace workbox::prototype {
 enum class PrototypeLayout { projectList, boardFirst };
 std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source,
                                               PrototypeLayout layout = PrototypeLayout::projectList);
+// Fixture windows follow committed snapshots without permitting local edits.
+std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source);
+bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject);
 class StartupStore;
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
                                                  std::unique_ptr<StartupStore> store);

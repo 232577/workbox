@@ -256,6 +256,12 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE:project_window_test>")
             set_tests_properties(cpp_optional_native_browser_project_import PROPERTIES TIMEOUT 85
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
+            add_test(NAME cpp_optional_same_window_project_import
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_project_import.py"
+                    "$<TARGET_FILE:native_webengine_loopback>" "$<TARGET_FILE:original_site_identity_trial>"
+                    "$<TARGET_FILE:project_window_test>" --same-window)
+            set_tests_properties(cpp_optional_same_window_project_import PROPERTIES TIMEOUT 85
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
         endif()
         add_executable(tray_session_test tests/tray_session_test.cpp)
         target_include_directories(tray_session_test PRIVATE src)

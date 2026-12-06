@@ -600,9 +600,10 @@ public:
     explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {},
                              DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll,
                              std::unique_ptr<StartupStore> startupStore = {},
-                             PrototypeLayout layoutMode = PrototypeLayout::projectList)
+                             PrototypeLayout layoutMode = PrototypeLayout::projectList,
+                             bool importTrial = false)
         : store_(source), source_(source), observeDelivery_(std::move(observer)),
-          boardFirst_(layoutMode == PrototypeLayout::boardFirst)
+          boardFirst_(layoutMode == PrototypeLayout::boardFirst), importTrial_(importTrial)
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
         resize(boardFirst_ ? 1200 : 1010, boardFirst_ ? 780 : 620);
@@ -841,7 +842,7 @@ public:
         layout->addWidget(splitter, 1);
         if (boardFirst_ && deliveryNotice_) layout->addWidget(deliveryNotice_);
 
-        message_ = new QLabel(store_.canEdit()
+        message_ = new QLabel(store_.canEdit() && !importTrial_
             ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
             : QStringLiteral("此数据库未标记版本，暂仅浏览；不会修改原文件。"));
         message_->setWordWrap(true);
@@ -901,6 +902,25 @@ public:
         applyFontScale(initial, false);
         render(store_.listProjects());
         if (boardFirst_) view_->setCurrentIndex(1);
+    }
+
+    bool refreshImportTrial(std::int64_t expectedProject)
+    {
+        if (!importTrial_ || expectedProject < 1 || delivery_) return false;
+        try {
+            ProjectStore snapshot(source_);
+            const auto listing = snapshot.listProjects();
+            const auto expected = std::find_if(listing.projects.begin(), listing.projects.end(), [&](const Project& row) {
+                const auto& binding = row.originalSiteBinding;
+                return row.id == expectedProject && binding && binding->accountUsername == "fixture-a" &&
+                    binding->taskId == "991001" && binding->workspaceRegistered == true;
+            });
+            if (expected == listing.projects.end()) return false;
+            store_ = std::move(snapshot);
+            loadedMaterialsProject_.reset();
+            reload();
+            return true;
+        } catch (const std::exception&) { return false; }
     }
 
     ~PrototypeWindow() override
@@ -1541,9 +1561,9 @@ private:
         } else if (rows.size() > 500) {
             details.append(QStringLiteral("一次最多更新 500 项。"));
         } else if (!searchTimer_.isActive() && !delivery_) {
-            target_->setEnabled(store_.canEdit() && !archivedView() && !unresolvedDelivery);
-            apply_->setEnabled(store_.canEdit() && !archivedView() && !unresolvedDelivery);
-            archiveAction_->setEnabled(store_.canEdit());
+            target_->setEnabled(!importTrial_ && store_.canEdit() && !archivedView() && !unresolvedDelivery);
+            apply_->setEnabled(!importTrial_ && store_.canEdit() && !archivedView() && !unresolvedDelivery);
+            archiveAction_->setEnabled(!importTrial_ && store_.canEdit());
         }
         details_->setText(details.join(u'\n'));
     }
@@ -1551,7 +1571,7 @@ private:
     void applyStatus()
     {
         const auto rows = table_->selectionModel()->selectedRows();
-        if (delivery_ || !store_.canEdit() || archivedView() || searchTimer_.isActive() ||
+        if (importTrial_ || delivery_ || !store_.canEdit() || archivedView() || searchTimer_.isActive() ||
                 rows.isEmpty() || rows.size() > 500) {
             return;
         }
@@ -1594,7 +1614,7 @@ private:
 
     void applyArchive()
     {
-        if (!archiveAction_->isEnabled() || !store_.canEdit() || searchTimer_.isActive()) {
+        if (importTrial_ || !archiveAction_->isEnabled() || !store_.canEdit() || searchTimer_.isActive()) {
             return;
         }
         const auto rows = table_->selectionModel()->selectedRows();
@@ -1651,6 +1671,7 @@ private:
     QStackedWidget* projectViews_{};
     QWidget* detailsPane_{};
     bool boardFirst_{};
+    bool importTrial_{};
     bool detailOpen_{};
     std::array<QLabel*, 3> laneHeaders_{};
     std::array<QListView*, 3> laneViews_{};
@@ -1680,6 +1701,18 @@ std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& sour
 {
     return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
                                              DeliveryTrialWake::poll, nullptr, layout);
+}
+
+std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+                                             DeliveryTrialWake::poll, nullptr, PrototypeLayout::boardFirst, true);
+}
+
+bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->refreshImportTrial(expectedProject);
 }
 
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,

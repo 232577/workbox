@@ -71,7 +71,7 @@
 | WS02 | 网页控件定位配置 | 兼容现有配置；缺失和无效区分；配置错误只停网页自动化 | tests/team_delivery/test_configuration.py、desktop-cpp/docs/zheshijia.md | 隔离：浏览器与配置 |
 | WS03 | 登录、会话恢复、保存账号及切换 | 手动输入优先；会话失效、误登录、切账号时不带旧结果 | tests/team_delivery/test_qt_site_saved_login.py、tests/team_delivery/test_qt_site_session_restore.py | 隔离：本机站匿名账号 |
 | WS04 | 网页读取本人项目 | 取待制作、进行中、预审退回，无漏页或串账号；失败不清空已有结果 | tests/team_delivery/test_personal_project_sync.py、tests/test_site_task_project_import.py | 隔离：本人项目读取 |
-| WS05 | 导入看板、任务绑定及重放 | 账号＋任务号防同名串单；已建项目不重复；恢复登记失败 | tests/test_original_site_projects.py、tests/test_site_task_project_import.py | 隔离：网页到数据库到项目窗，非同窗口 |
+| WS05 | 导入看板、任务绑定及重放 | 账号＋任务号防同名串单；已建项目不重复；恢复登记失败 | tests/test_original_site_projects.py、tests/test_site_task_project_import.py | 隔离：同一 Windows 看板刷新、重复导入和账号变化，不含正式网页 |
 | WS06 | 改派、同名冲突、解绑及任务改版 | 区分更名和新轮次；必须重新核对身份，不能自动绑错 | tests/test_original_site_projects.py、tests/team_delivery/test_account_pair.py | 待验收 |
 | WS07 | 首交后提交原站状态并回读 | 先成功归档再写同任务；超时先核对且不误报已完成 | tests/team_delivery/test_site_submission.py、tests/team_delivery/test_site_attempt_history.py | 待验收 |
 | WS08 | 已归档项目补同步原站 | 确认默认否并显示任务号；保留原件、首次交付时间和事件；旧材料不得补到新一轮 | tests/team_delivery/test_personal_desktop_flow.py、tests/test_original_site_projects.py | 待验收 |

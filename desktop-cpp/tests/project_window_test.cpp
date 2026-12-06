@@ -5,17 +5,24 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QItemSelectionModel>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
 #include <QMenu>
 #include <QPair>
 #include <QPersistentModelIndex>
+#include <QProcess>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QSaveFile>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QSlider>
@@ -25,6 +32,7 @@
 #include <QTemporaryDir>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QVBoxLayout>
 
 #include <algorithm>
 #include <array>
@@ -778,6 +786,100 @@ void testCollaborationState(const std::filesystem::path& source, const QString& 
     check(window->grab().save(screenshot), "Unable to capture actual collaboration detail.");
 }
 
+void testImportInSameWindow(const QString& source, const QString& config, const QString& port)
+{
+    using namespace workbox::prototype;
+    const QFileInfo fixture(source);
+    const auto root = fixture.dir();
+    check(fixture.fileName() == QStringLiteral("anonymous-copy.db") &&
+        root.dirName().startsWith(QStringLiteral("wb-identity-")) &&
+        QFileInfo(config).absolutePath() == root.absolutePath(), "Expected isolated import fixtures.");
+    const auto path = root.absoluteFilePath(QStringLiteral("snapshot.json"));
+    const QDir bin(QCoreApplication::applicationDirPath());
+#ifdef _WIN32
+    const auto suffix = QStringLiteral(".exe");
+#else
+    const auto suffix = QString();
+#endif
+    auto window = createImportTrialWindow(nativePath(source));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& pending = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto* action = new QPushButton(QStringLiteral("读取隔离测试站"));
+    auto* layout = qobject_cast<QVBoxLayout*>(window->layout());
+    check(layout != nullptr, "Expected an actual prototype window.");
+    layout->insertWidget(0, action);
+    QProcess browser, importer;
+    browser.setWorkingDirectory(root.absolutePath());
+    importer.setWorkingDirectory(root.absolutePath());
+    browser.setProgram(bin.absoluteFilePath(QStringLiteral("native_webengine_loopback") + suffix));
+    browser.setArguments({config, port});
+    importer.setProgram(bin.absoluteFilePath(QStringLiteral("original_site_identity_trial") + suffix));
+    importer.setArguments({source, path, QStringLiteral("--create-fixture")});
+    qint64 acceptedProject = 0;
+    int outcome = 0;
+    auto finish = [&](int code) { outcome = code; action->setEnabled(true); };
+    QObject::connect(action, &QPushButton::clicked, window.get(), [&] {
+        if (browser.state() != QProcess::NotRunning || importer.state() != QProcess::NotRunning) return;
+        outcome = 0;
+        action->setEnabled(false);
+        browser.start();
+    });
+    QObject::connect(&browser, &QProcess::finished, window.get(), [&](int code, QProcess::ExitStatus state) {
+        const auto reply = browser.readAllStandardOutput();
+        browser.readAllStandardError();
+        if (code == 5 && state == QProcess::NormalExit && reply.isEmpty()) { finish(2); return; }
+        const auto packet = QJsonDocument::fromJson(reply).object();
+        if (code != 0 || state != QProcess::NormalExit || reply.size() > 65536 ||
+            packet.value("listed") != true || packet.value("account") != QStringLiteral("fixture-a") ||
+            packet.value("tasks").toArray() != QJsonArray{QStringLiteral("991001")}) { finish(-1); return; }
+        const auto record = QJsonDocument(packet.value("snapshot").toObject()).toJson(QJsonDocument::Compact);
+        QSaveFile snapshot(path);
+        if (!snapshot.open(QIODevice::WriteOnly) || snapshot.write(record) != record.size() || !snapshot.commit()) {
+            finish(-1); return;
+        }
+        importer.start();
+    });
+    QObject::connect(&importer, &QProcess::finished, window.get(), [&](int code, QProcess::ExitStatus state) {
+        const auto reply = QJsonDocument::fromJson(importer.readAllStandardOutput()).array();
+        importer.readAllStandardError();
+        const auto row = reply.size() == 1 ? reply.first().toObject() : QJsonObject{};
+        bool validId = false;
+        const auto project = row.value("project").toString().toLongLong(&validId);
+        if (code != 0 || state != QProcess::NormalExit || !validId || row.value("workspace") != QStringLiteral("ready") ||
+            (acceptedProject > 0 && acceptedProject != project) || !refreshImportTrialWindow(*window, project)) {
+            finish(-1); return;
+        }
+        acceptedProject = project;
+        finish(1);
+    });
+    window->show();
+    if (QGuiApplication::platformName() == QStringLiteral("windows"))
+        check(QTest::qWaitForWindowExposed(window.get()), "Expected a real native window.");
+    const auto baseline = table.model()->rowCount();
+    table.selectRow(0);
+    const auto oldSelection = table.currentIndex().data();
+    const auto run = [&](int expected) {
+        QTest::mouseClick(action, Qt::LeftButton);
+        check(!action->isEnabled(), "The import should enter an asynchronous wait.");
+        check(QTest::qWaitFor([&] {return action->isEnabled();}, 19000), "The import did not complete.");
+        check(outcome == expected, "The fixture importer did not produce the expected outcome.");
+        check(table.currentIndex().data() == oldSelection && table.selectionModel()->selectedRows().size() == 1,
+            "Refreshing the same window must preserve the previous project selection.");
+        int matches = 0;
+        for (int row=0; row<table.model()->rowCount(); ++row)
+            matches += table.model()->index(row,0).data().toString() == QStringLiteral("Anonymous import retry");
+        check(table.model()->rowCount() == baseline + 1 && matches == 1, "Expected one new project in the same window.");
+        int visibleCards = 0;
+        for (int row=0; row<pending.model()->rowCount(); ++row)
+            visibleCards += pending.model()->index(row,0).data().toString() == QStringLiteral("Anonymous import retry");
+        check(pending.isVisible() && visibleCards == 1, "The visible board did not show exactly one imported card.");
+    };
+    run(1);
+    run(1);
+    run(2);
+    std::cout << "Single-window asynchronous import preserved selection; repeat added no duplicate; account switch made no changes\n";
+}
+
 void testImportedWorkspace(const std::filesystem::path& source, bool registered)
 {
     const auto window = workbox::prototype::createPrototypeWindow(source);
@@ -846,6 +948,10 @@ int main(int argc, char* argv[])
         if (app.arguments().size() == 3 && (app.arguments().at(1) == QStringLiteral("--urgency-contract") ||
                                            app.arguments().at(1) == QStringLiteral("--legacy-urgency-contract"))) {
             testUrgency(nativePath(app.arguments().at(2)), app.arguments().at(1) == QStringLiteral("--legacy-urgency-contract"));
+            return 0;
+        }
+        if (app.arguments().size() == 5 && app.arguments().at(1) == QStringLiteral("--same-window-import-contract")) {
+            testImportInSameWindow(app.arguments().at(2), app.arguments().at(3), app.arguments().at(4));
             return 0;
         }
         if (app.arguments().size() == 4 && app.arguments().at(1) == QStringLiteral("--imported-workspace-contract")) {
