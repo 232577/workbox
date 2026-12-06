@@ -266,6 +266,11 @@ if(BUILD_TESTING)
                     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_archive_status_trial.py"
                             "$<TARGET_FILE:native_webengine_status_trial>")
                 set_tests_properties(cpp_optional_real_archive_browser_status PROPERTIES TIMEOUT 65)
+                add_dependencies(delivery_transaction_bridge_test native_webengine_status_trial)
+                add_test(NAME cpp_optional_native_board_archive_and_site_status
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_archive_status_trial.py"
+                            "$<TARGET_FILE:native_webengine_status_trial>" "$<TARGET_FILE:delivery_transaction_bridge_test>")
+                set_tests_properties(cpp_optional_native_board_archive_and_site_status PROPERTIES TIMEOUT 50)
             endif()
         endif()
         add_executable(original_site_identity_trial experiments/original_site_identity_trial.cpp)

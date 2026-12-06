@@ -15,7 +15,7 @@ from uuid import uuid4
 from delivery_transaction_reference import marker_name, readback, test_snapshot as make_snapshot, worker
 
 
-def scenario(tool, case, expected, sent):
+def scenario(tool, case, expected, sent, board=None):
     with TemporaryDirectory(prefix="wb-native-delivery-oracle-") as folder:
         root=Path(folder).resolve(strict=True)
         token=uuid4().hex
@@ -25,8 +25,8 @@ def scenario(tool, case, expected, sent):
         if case=="returned":
             with closing(sqlite3.connect(database)) as db,db:
                 db.execute("UPDATE original_site_bindings SET round=2,return_revision=revision,stage='预审退回' WHERE project_id=3")
-        event=1 if case=="no-archive" else worker(root,token,3)["event"]
-        if case!="no-archive":
+        event=2 if board else 1 if case=="no-archive" else worker(root,token,3)["event"]
+        if case!="no-archive" and not board:
             assert readback(root,token,3)["site_pending"]
         identity={"id":"301","account":"fixture-account","owner":"fixture-account",
                   "title":"Anonymous reference ZIP 3","revision":"fixture-revision"}
@@ -102,11 +102,21 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
             t.start()
             env={**os.environ,**dict.fromkeys(("TMPDIR","TMP","TEMP"),str(root.parent))}
             try:
-                for run in range(2):
-                    output=subprocess.run([str(tool),str(root),str(server.server_port),"--actual-zip",
-                                           str(ids[3]),str(event)],cwd=root,env=env,capture_output=True,text=True,
-                                          timeout=8,check=True)
-                    assert output.stdout.strip()==(expected[run] if isinstance(expected,tuple) else expected), output
+                if board:
+                    reference=Path(__file__).with_name("delivery_transaction_reference.py").resolve(strict=True)
+                    assert board.parent==tool.parent and board.name=="delivery_transaction_bridge_test.exe"
+                    result=subprocess.run([str(board),sys.executable,str(reference),str(root),token,"--ui-site",str(server.server_port)],
+                                          cwd=root,env={**env,"QT_QPA_PLATFORM":"windows"},capture_output=True,text=True,timeout=35)
+                    assert result.returncode==0 and result.stdout.strip()=="proof=inline-site platform=windows", result
+                    assert readback(root,token,3)=={"project":3,"event":event,"site_pending":True}
+                    with closing(sqlite3.connect(database)) as db:
+                        assert db.execute("SELECT project_id FROM delivery_events ORDER BY id").fetchall()==[(1,),(3,)]
+                else:
+                    for run in range(2):
+                        output=subprocess.run([str(tool),str(root),str(server.server_port),"--actual-zip",
+                                               str(ids[3]),str(event)],cwd=root,env=env,capture_output=True,text=True,
+                                              timeout=8,check=True)
+                        assert output.stdout.strip()==(expected[run] if isinstance(expected,tuple) else expected), output
                 assert len(posts)==sent, posts
                 assert (root/"archive-status-attempt.json").exists()==(sent==1 or case=="wrong-page")
                 assert (bool(reads))==(case!="no-archive")
@@ -119,6 +129,10 @@ click(document.getElementById('confirm'),'301');click(document.getElementById('a
 
 
 if __name__=="__main__":
+    if len(sys.argv)==3:
+        scenario(Path(sys.argv[1]).resolve(strict=True),"success","verified",1,Path(sys.argv[2]).resolve(strict=True))
+        print("A native board click drove background site confirmation while the other details stayed selected.")
+        raise SystemExit(0)
     for name,expected,posts in (("success","verified",1),("lost-applied","verified",1),
                                  ("lost-unchanged","pending",1),("no-archive","refused",0),
                                  ("wrong-page","pending",0),("revoked-after-read","refused",0),

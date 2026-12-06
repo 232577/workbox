@@ -601,8 +601,9 @@ public:
                              DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll,
                              std::unique_ptr<StartupStore> startupStore = {},
                              PrototypeLayout layoutMode = PrototypeLayout::projectList,
-                             bool importTrial = false)
+                             bool importTrial = false, DeliveryTrialContinuation afterVerified = {})
         : store_(source), source_(source), observeDelivery_(std::move(observer)),
+          afterVerified_(std::move(afterVerified)),
           boardFirst_(layoutMode == PrototypeLayout::boardFirst), importTrial_(importTrial)
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
@@ -1097,7 +1098,8 @@ private:
                 info.proof.expectedEvent = row.event;
                 try {
                     if (!fresh) fresh.emplace(source_);
-                    if (info.proof.matches(*fresh, row.project)) {
+                    const auto event = fresh->currentZipDeliveryEvent(row.project, info.proof.zip, info.proof.afterEvent);
+                    if (event && (!info.proof.expectedEvent || event == info.proof.expectedEvent)) {
                         delivery_->acceptVerifiedCommit(row.project);
                         observeDelivery(info.probeAttempt, DeliveryProbeStage::readback, DeliveryProbeOutcome::verified,
                                         reading, DeliveryClock::now());
@@ -1105,6 +1107,14 @@ private:
                         if (observeDelivery_ && probeCount < verifiedProbes.size())
                             verifiedProbes[probeCount++] = info.probeAttempt;
                         sample(DeliveryProbeOutcome::verified);
+                        if (afterVerified_) {
+                            const VerifiedTrialDelivery verifiedReceipt{row.project,info.proof.zip,*event};
+                            QTimer::singleShot(0, this, [this,verifiedReceipt]{
+                                try {afterVerified_(verifiedReceipt);} catch (const std::exception&) {
+                                    // A fixture-side continuation cannot invalidate the verified local delivery.
+                                }
+                            });
+                        }
                         continue;
                     }
                 } catch (const std::exception&) {
@@ -1662,6 +1672,7 @@ private:
     std::filesystem::path source_;
     std::optional<DeliveryQueue> delivery_;
     DeliveryTrialObserver observeDelivery_;
+    DeliveryTrialContinuation afterVerified_;
     int nextProbeAttempt_ = 0;
     std::unordered_map<std::int64_t, PendingDelivery> pendingDelivery_;
     std::unordered_set<std::int64_t> failedDelivery_;
@@ -1742,9 +1753,10 @@ std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& s
 
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
                                                   DeliveryTrialObserver observer, DeliveryTrialWake wake,
-                                                  PrototypeLayout layout)
+                                                  PrototypeLayout layout, DeliveryTrialContinuation afterVerified)
 {
-    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer), wake, nullptr, layout);
+    return std::make_unique<PrototypeWindow>(source, std::move(archive), std::move(observer), wake, nullptr, layout,
+                                             false, std::move(afterVerified));
 }
 
 }  // namespace workbox::prototype

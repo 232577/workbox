@@ -29,10 +29,18 @@ struct DeliveryProbeSample {
     std::int64_t elapsedUs;
 };
 using DeliveryTrialObserver = std::function<void(DeliveryProbeSample)>;
+struct VerifiedTrialDelivery {
+    std::int64_t project;
+    std::int64_t zip;
+    std::int64_t event;
+};
+// Optional continuation for isolated fixture windows only. It must not block the UI.
+using DeliveryTrialContinuation = std::function<void(VerifiedTrialDelivery)>;
 enum class DeliveryTrialWake { poll, queued, fallbackOnly };
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,
                                                    DeliveryTrialObserver observer = {},
                                                    DeliveryTrialWake wake = DeliveryTrialWake::poll,
-                                                   PrototypeLayout layout = PrototypeLayout::projectList);
+                                                   PrototypeLayout layout = PrototypeLayout::projectList,
+                                                   DeliveryTrialContinuation afterVerified = {});
 
 }  // namespace workbox::prototype

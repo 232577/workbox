@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QListView>
 #include <QProcess>
+#include <QTimer>
 #include <QPushButton>
 #include <QSettings>
 #include <QSlider>
@@ -222,11 +223,28 @@ int exercisePerItemProof(const QStringList& args, std::atomic_bool& start, const
     return 0;
 }
 
-int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive)
+int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
+                        int fixturePort = 0)
 {
     using namespace workbox::prototype;
     const auto source = fixturePath(args);
-    auto window = createDeliveryTrialWindow(source, archive, {}, DeliveryTrialWake::queued, PrototypeLayout::boardFirst);
+    QProcess browser;
+    std::vector<VerifiedTrialDelivery> dispatches;
+    DeliveryTrialContinuation continuation;
+    if (fixturePort > 0) {
+        continuation = [&](VerifiedTrialDelivery proof){
+            if (proof.project != 3) return;
+            dispatches.push_back(proof);
+            if (dispatches.size()!=1 || proof.zip<=0 || proof.event<=0) return;
+            browser.setProgram(QCoreApplication::applicationDirPath()+"/native_webengine_status_trial.exe");
+            browser.setWorkingDirectory(args[3]);
+            browser.setArguments({args[3],QString::number(fixturePort),QStringLiteral("--actual-zip"),
+                                  QString::number(proof.zip),QString::number(proof.event)});
+            browser.start();
+        };
+    }
+    auto window = createDeliveryTrialWindow(source, archive, {}, DeliveryTrialWake::queued, PrototypeLayout::boardFirst,
+                                             continuation);
     window->resize(660, 480);
     window->show();
     if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 60;
@@ -289,7 +307,20 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
     if (!until([&] { return card(done, 3).isValid() && !card(waiting, 3).isValid() &&
                            notice->text().contains(QStringLiteral("处理中 0")); }, 15s)) return 71;
     if (!card(waiting, 2).isValid() || card(done, 2).isValid() || !selectedA()) return 72;
-    std::cout << "proof=inline-id platform=" << QGuiApplication::platformName().toStdString() << '\n';
+    if (fixturePort > 0) {
+        int pulses=0;
+        QTimer pulse;
+        pulse.setInterval(20);
+        QObject::connect(&pulse,&QTimer::timeout,&pulse,[&]{++pulses;});
+        pulse.start();
+        if (!until([&]{return dispatches.size()==1 && browser.state()==QProcess::NotRunning &&
+                           browser.bytesAvailable()>0;},10s)) return 73;
+        if (browser.exitStatus()!=QProcess::NormalExit || browser.exitCode()!=0 ||
+            browser.readAllStandardOutput().trimmed()!="verified" || dispatches.size()!=1 ||
+            !selectedA() || pulses<2) return 74;
+    }
+    std::cout << (fixturePort>0 ? "proof=inline-site platform=" : "proof=inline-id platform=")
+              << QGuiApplication::platformName().toStdString() << '\n';
     return 0;
 }
 
@@ -450,7 +481,8 @@ int main(int argc, char** argv)
     QApplication app(argc, argv);
     const auto values = app.arguments();
     const bool logged = values.size() == 6 && values[5] == "--ui-logged";
-    const bool ui = (values.size() == 6 && values[5] == "--ui") || logged;
+    const bool site = values.size() == 7 && values[5] == "--ui-site";
+    const bool ui = (values.size() == 6 && values[5] == "--ui") || logged || site;
     if (values.size() != 5 && !ui) return 2;
     const QTemporaryDir preferences;
     if (!preferences.isValid()) return 25;
@@ -494,6 +526,12 @@ int main(int argc, char** argv)
 #else
         return 2;
 #endif
+    }
+    if (site) {
+        bool valid=false;
+        const auto port=values[6].toInt(&valid);
+        if (!valid || port<1024 || port>65535) return 2;
+        return exerciseInlineBoard(values,start,archive,port);
     }
     const auto exitTrial = qgetenv("WORKBOX_CPP_DELIVERY_EXIT_TRIAL");
     if (ui && (exitTrial == "before" || exitTrial == "after"))
