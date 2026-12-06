@@ -55,6 +55,7 @@ struct Project {
     std::int64_t intakeBatchId{};
     std::vector<IntakeReceiptBatch> receiptBatches;
     SyncState collaboration{SyncState::absent};
+    std::string originalUrgency{};
 };
 
 struct ProjectListing {
@@ -105,6 +106,7 @@ private:
     bool editable_ = false;
     bool originalSiteBatchColumns_ = false;
     std::unordered_map<std::int64_t, OriginalSiteBinding> originalSiteBindings_;
+    std::unordered_map<std::int64_t, std::string> originalUrgencyByProject_;
     std::unordered_map<std::int64_t, SyncState> collaborationByProject_;
 };
 

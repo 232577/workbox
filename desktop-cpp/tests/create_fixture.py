@@ -174,6 +174,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
         if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
         if verify_original_groups:
+            exercise_urgency_contract(executable, source.parent)
             exercise_receipt_lane_contract(executable, source.parent)
             exercise_scrolled_lane_contract(executable, source.parent)
             exercise_collaboration_status_contract(executable, source.parent)
@@ -308,6 +309,30 @@ def exercise_collaboration_status_contract(executable: Path, folder: Path) -> No
         subprocess.run([str(executable),'--collaboration-state-contract',str(path),expected,str(figure)], check=True)
         assert sha256(path.read_bytes()).digest() == snapshot
         assert figure.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+
+
+def exercise_urgency_contract(executable: Path, folder: Path) -> None:
+    source = folder / "urgency.db"
+    legacy = folder / "urgency-legacy.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE original_site_bindings SET source_urgency='　非常紧急　' WHERE task_id='207'")
+        db.execute("UPDATE original_site_bindings SET source_urgency='比较紧急' WHERE task_id='202'")
+        db.execute("UPDATE original_site_bindings SET source_urgency='非常紧急' WHERE task_id='204'")
+        db.execute("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage,source_urgency)
+            VALUES ('fixture-normal','208',8,'anonymous','fixture-r4','进行中',' 正常 ')""")
+        db.execute("UPDATE projects SET urgent=1 WHERE id=8")
+    with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(legacy)) as old:
+        db.backup(old)
+        old.execute("DROP VIEW original_site_active_projects")
+        old.execute("""CREATE VIEW original_site_active_projects AS
+            SELECT project_id AS active_project_id, task_id, account_username,
+            source_batch_id, source_batch_name FROM original_site_bindings""")
+    before = [sha256(path.read_bytes()).digest() for path in (source, legacy)]
+    subprocess.run([str(executable), "--urgency-contract", str(source)], check=True)
+    subprocess.run([str(executable), "--legacy-urgency-contract", str(legacy)], check=True)
+    assert [sha256(path.read_bytes()).digest() for path in (source, legacy)] == before
 
 
 def exercise_receipt_lane_contract(executable: Path, folder: Path) -> None:

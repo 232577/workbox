@@ -27,6 +27,7 @@
 #include <QMouseEvent>
 #include <QPair>
 #include <QPaintEvent>
+#include <QPainter>
 #include <QPersistentModelIndex>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -68,6 +69,7 @@ constexpr int minFontScale = 85;
 constexpr int maxFontScale = 110;
 constexpr int defaultFontScale = 100;
 constexpr auto fontScaleKey = "appearance/fontScale";
+constexpr int urgencyCaptionRole = Qt::UserRole + 1;
 
 QFont scaledFont(QFont font, int percent)
 {
@@ -111,6 +113,15 @@ QString withSyncStatus(QString title, SyncState state)
 QString decode(const std::string& value)
 {
     return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+}
+
+QString boardUrgency(const Project& project)
+{
+    const auto source = decode(project.originalUrgency).trimmed();
+    if (source.isEmpty()) return project.urgent ? QStringLiteral("加急") : QString();
+    if (source == QStringLiteral("普通") || source == QStringLiteral("正常") ||
+        source == QStringLiteral("一般") || source == QStringLiteral("默认")) return {};
+    return source;
 }
 
 void showError(QWidget* owner, const QString& title, const std::exception& error)
@@ -222,8 +233,13 @@ public:
             if (role == Qt::ToolTipRole) return QStringLiteral("批次总数不随当前筛选变化。");
             return {};
         }
-        if (role == Qt::DisplayRole || role == Qt::AccessibleTextRole) return entry.title;
-        if (role == Qt::ToolTipRole) return QStringLiteral("<qt>%1</qt>").arg(entry.title.toHtmlEscaped());
+        if (role == Qt::DisplayRole) return entry.title;
+        if (role == urgencyCaptionRole) return entry.urgency;
+        if (role == Qt::ToolTipRole || role == Qt::AccessibleTextRole) {
+            auto caption = entry.title;
+            if (!entry.urgency.isEmpty()) caption += QStringLiteral(" · ") + entry.urgency;
+            return role == Qt::ToolTipRole ? QStringLiteral("<qt>%1</qt>").arg(caption.toHtmlEscaped()) : caption;
+        }
         return {};
     }
 
@@ -255,6 +271,7 @@ private:
         QString title;
         std::int64_t projectId{};
         std::string groupId;
+        QString urgency{};
 
         bool sameIdentity(const Entry& other) const
         {
@@ -283,12 +300,14 @@ private:
         }
         std::vector<int> changed;
         for (std::size_t i = 0; i < front; ++i) {
-            if (entries_[i].title != next[i].title) changed.push_back(static_cast<int>(i));
+            if (entries_[i].title != next[i].title || entries_[i].urgency != next[i].urgency)
+                changed.push_back(static_cast<int>(i));
         }
         for (std::size_t i = 0; i < back; ++i) {
             const auto oldRow = oldSize - back + i;
             const auto newRow = newSize - back + i;
-            if (entries_[oldRow].title != next[newRow].title) changed.push_back(static_cast<int>(newRow));
+            if (entries_[oldRow].title != next[newRow].title || entries_[oldRow].urgency != next[newRow].urgency)
+                changed.push_back(static_cast<int>(newRow));
         }
         if (removed) beginRemoveRows({}, static_cast<int>(front), static_cast<int>(front + removed - 1));
         if (inserted) beginInsertRows({}, static_cast<int>(front), static_cast<int>(front + inserted - 1));
@@ -297,7 +316,7 @@ private:
         if (removed) endRemoveRows();
         if (inserted) endInsertRows();
         for (const auto row : changed) emit dataChanged(index(row, 0), index(row, 0),
-            {Qt::DisplayRole, Qt::AccessibleTextRole, Qt::ToolTipRole});
+            {Qt::DisplayRole, Qt::AccessibleTextRole, Qt::ToolTipRole, urgencyCaptionRole});
     }
 
     void rebuild()
@@ -311,7 +330,8 @@ private:
         const auto appendProject = [this, &mapping, &next](int sourceRow) {
             const auto& project = *source_.projectAt(sourceRow);
             mapping[sourceRow] = static_cast<int>(next.size());
-            next.push_back({sourceRow, withSyncStatus(decode(project.name), project.collaboration), project.id, {}});
+            next.push_back({sourceRow, withSyncStatus(decode(project.name), project.collaboration), project.id, {},
+                            boardUrgency(project)});
         };
         for (int i = 0; i < source_.rowCount(); ++i) {
             const auto& p = *source_.projectAt(i);
@@ -496,7 +516,39 @@ public:
     {
         auto content = option;
         if (deliverySpace) content.rect.setRight(content.rect.right() - deliverySpace(index));
-        QStyledItemDelegate::paint(painter, content, index);
+        const auto urgency = index.data(urgencyCaptionRole).toString();
+        if (urgency.isEmpty() || content.rect.width() < 32) {
+            QStyledItemDelegate::paint(painter, content, index);
+            return;
+        }
+        initStyleOption(&content, index);
+        const auto* style = content.widget ? content.widget->style() : QApplication::style();
+        const auto textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &content, content.widget);
+        QFont badgeFont = content.font;
+        if (badgeFont.pointSizeF() > 0) badgeFont.setPointSizeF(badgeFont.pointSizeF() * 0.9);
+        const QFontMetrics metrics(badgeFont, painter->device());
+        const int height = std::min(content.rect.height() - 2, metrics.height() + 2);
+        const int width = std::min(content.rect.width() * 2 / 3, metrics.horizontalAdvance(urgency) + 8);
+        const QRect badge(content.rect.right() - width - 6, content.rect.center().y() - height / 2, width, height);
+        content.text = content.fontMetrics.elidedText(content.text, content.textElideMode,
+            std::max(0, badge.left() - textRect.left() - 8));
+        style->drawControl(QStyle::CE_ItemViewItem, &content, painter, content.widget);
+        const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+        const bool critical = urgency == QStringLiteral("非常紧急");
+        const bool high = urgency == QStringLiteral("比较紧急");
+        const QColor background(critical ? (dark ? "#492E3B" : "#FCECF0") :
+                                high ? (dark ? "#443525" : "#FFF2DE") : (dark ? "#2B334A" : "#EBF0FB"));
+        const QColor foreground(critical ? (dark ? "#FFB0C0" : "#AB3045") :
+                                high ? (dark ? "#F1C27C" : "#87500D") : (dark ? "#A9C2FF" : "#3C55A7"));
+        painter->save();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(background);
+        painter->drawRoundedRect(badge, 3, 3);
+        painter->setFont(badgeFont);
+        painter->setPen(foreground);
+        painter->drawText(badge, Qt::AlignCenter | Qt::TextSingleLine,
+                          metrics.elidedText(urgency, Qt::ElideRight, width - 6));
+        painter->restore();
     }
 protected:
     void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override

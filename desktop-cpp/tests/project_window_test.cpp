@@ -159,6 +159,39 @@ void testBoardFirst(const std::filesystem::path& source)
     check(table.isVisible() && !left.isVisible(), "The project list must still be available.");
 }
 
+void testUrgency(const std::filesystem::path& source, bool legacy)
+{
+    using namespace workbox::prototype;
+    const auto window = createPrototypeWindow(source, PrototypeLayout::boardFirst);
+    window->show();
+    if (QGuiApplication::platformName() == QStringLiteral("windows"))
+        check(QTest::qWaitForWindowExposed(window.get()), "Urgency proof needs a real Windows window.");
+    auto& left = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& done = control<QListView>(*window, QStringLiteral("已完成列"));
+    const auto verify = [](QListView& lane, const QString& name, const QString& urgency) {
+        for (int row = 0; row < lane.model()->rowCount(); ++row) {
+            const auto index = lane.model()->index(row, 0);
+            if (index.data().toString() != name) continue;
+            const auto expected = urgency.isEmpty() ? name : name + QStringLiteral(" · ") + urgency;
+            check(index.data(Qt::AccessibleTextRole).toString() == expected,
+                  "Expected the effective urgency in the accessible project card.");
+            return;
+        }
+        check(false, "Expected anonymous urgency fixture project.");
+    };
+    verify(left, QStringLiteral("匿名测试_Alpha"), legacy ? QString() : QStringLiteral("非常紧急"));
+    verify(left, QStringLiteral("匿名测试百分比%"), QStringLiteral("加急"));
+    verify(left, QStringLiteral("匿名等待恢复"), legacy ? QStringLiteral("加急") : QString());
+    verify(ready, QStringLiteral("匿名测试待交件"), legacy ? QString() : QStringLiteral("比较紧急"));
+    verify(done, QStringLiteral("匿名测试已交件"), {});
+    const auto proof = qEnvironmentVariable("WORKBOX_CPP_URGENCY_SCREENSHOT");
+    if (!legacy && !proof.isEmpty()) {
+        QTest::qWait(150);
+        check(window->grab().save(proof), "Cannot capture urgency badges.");
+    }
+}
+
 void testWindow(const std::filesystem::path& source)
 {
     QElapsedTimer elapsed;
@@ -756,6 +789,11 @@ int main(int argc, char* argv[])
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--board-layout-contract")) {
             testBoardFirst(nativePath(app.arguments().at(2)));
+            return 0;
+        }
+        if (app.arguments().size() == 3 && (app.arguments().at(1) == QStringLiteral("--urgency-contract") ||
+                                           app.arguments().at(1) == QStringLiteral("--legacy-urgency-contract"))) {
+            testUrgency(nativePath(app.arguments().at(2)), app.arguments().at(1) == QStringLiteral("--legacy-urgency-contract"));
             return 0;
         }
         if (app.arguments().size() == 4 && app.arguments().at(1) == QStringLiteral("--imported-workspace-contract")) {

@@ -455,12 +455,24 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
         }
         // Older snapshots can expose task bindings without any site-batch metadata.
         Statement columns(snapshot, "PRAGMA table_info(original_site_active_projects)");
-        bool haveId = false, haveName = false;
+        bool haveId = false, haveName = false, haveUrgency = false;
         while (columns.next()) {
             haveId = haveId || columns.text(1) == "source_batch_id";
             haveName = haveName || columns.text(1) == "source_batch_name";
+            haveUrgency = haveUrgency || columns.text(1) == "source_urgency";
         }
         originalSiteBatchColumns_ = haveId && haveName;
+        if (haveUrgency) {
+            // The released board uses only the active, uniquely owned binding
+            // for the canonical project, never a stale mirror or title match.
+            Statement urgency(snapshot, R"sql(
+                SELECT o.active_project_id, COALESCE(o.source_urgency, '')
+                FROM original_site_active_projects o
+                WHERE COALESCE(o.source_urgency, '') <> ''
+            )sql");
+            while (urgency.next())
+                originalUrgencyByProject_.emplace(urgency.integer(0), urgency.text(1));
+        }
     }
     Statement collaborationTables(snapshot, R"sql(
         SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
@@ -591,6 +603,7 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
             const auto binding = originalSiteBindings_.find(id);
             const auto siteBatch = siteBatchByProject.find(id);
             const auto collaboration = collaborationByProject_.find(id);
+            const auto urgency = originalUrgencyByProject_.find(id);
             result.projects.push_back({id, statement.text(1), state,
                                        statement.integer(3) != 0, statement.text(4),
                                        statement.text(5), statement.integer(6) != 0,
@@ -603,7 +616,8 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                                        receipt == receipts.byProject.end()
                                            ? std::vector<IntakeReceiptBatch>{} : std::move(receipt->second),
                                        state == Status::delivered && collaboration != collaborationByProject_.end()
-                                           ? collaboration->second : SyncState::absent});
+                                           ? collaboration->second : SyncState::absent,
+                                     urgency == originalUrgencyByProject_.end() ? std::string{} : urgency->second});
         }
     }
     return result;
