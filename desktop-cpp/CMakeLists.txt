@@ -235,6 +235,12 @@ if(BUILD_TESTING)
         add_executable(original_site_snapshot_test tests/original_site_snapshot_test.cpp)
         target_link_libraries(original_site_snapshot_test PRIVATE workbox_original_site_snapshot)
         add_test(NAME cpp_original_site_snapshot_contract COMMAND original_site_snapshot_test)
+        add_executable(original_site_status_trial experiments/original_site_status_trial.cpp)
+        target_link_libraries(original_site_status_trial PRIVATE Qt6::Core Qt6::Network)
+        add_test(NAME cpp_original_site_status_trial
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_original_site_status_trial.py"
+                    "$<TARGET_FILE:original_site_status_trial>")
+        set_tests_properties(cpp_original_site_status_trial PROPERTIES TIMEOUT 60)
         add_executable(original_site_identity_trial experiments/original_site_identity_trial.cpp)
         target_link_libraries(original_site_identity_trial PRIVATE workbox_original_site_snapshot)
         if(WIN32)
