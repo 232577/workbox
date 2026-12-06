@@ -92,6 +92,12 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    add_executable(saved_login_trial_test experiments/saved_login_trial_test.cpp)
+    target_compile_features(saved_login_trial_test PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(saved_login_trial_test PRIVATE /W4 /WX)
+    endif()
+    add_test(NAME cpp_saved_login_decision_contract COMMAND saved_login_trial_test)
     if(TARGET native_webengine_loopback)
         add_test(NAME cpp_optional_native_webengine_session_recovery
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_session.py"
