@@ -92,6 +92,13 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    if(TARGET native_webengine_loopback)
+        add_test(NAME cpp_optional_native_webengine_session_recovery
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_session.py"
+                    "$<TARGET_FILE:native_webengine_loopback>")
+        set_tests_properties(cpp_optional_native_webengine_session_recovery PROPERTIES TIMEOUT 110
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
+    endif()
     if(TARGET native_webengine_board_trial)
         add_test(NAME cpp_optional_native_webengine_board_recovery
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_board_trial.py"

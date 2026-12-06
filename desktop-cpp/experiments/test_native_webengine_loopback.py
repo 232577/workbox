@@ -23,7 +23,7 @@ TASKS = [
 
 
 @contextmanager
-def serve(respond):
+def serve(respond, observe=None):
     history = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -32,8 +32,12 @@ def serve(respond):
 
         def reply(self):
             history.append((self.command, self.path))
-            code, media, body = respond(self.command, self.path)
+            if observe is not None:
+                observe(self.path, self.headers)
+            code, media, body, *headers = respond(self.command, self.path)
             self.send_response(code)
+            for key, value in headers:
+                self.send_header(key, value)
             if code == 302:
                 self.send_header("Location", body)
                 body = b""

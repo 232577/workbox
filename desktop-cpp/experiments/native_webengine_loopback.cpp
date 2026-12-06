@@ -3,8 +3,11 @@
 #include "original_site_snapshot.hpp"
 
 #include <QApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QTimer>
 #include <QWebEngineDownloadRequest>
 #include <QWebEnginePage>
@@ -13,6 +16,7 @@
 #include <QWebEngineUrlRequestInfo>
 #include <QWebEngineUrlRequestInterceptor>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -100,9 +104,23 @@ int main(int argc, char** argv) {
     app.setQuitOnLastWindowClosed(false);
     const auto args = app.arguments();
     bool portOk = false;
-    const auto port = args.size() == 3 ? args[2].toInt(&portOk) : 0;
+    const auto port = (args.size() == 3 || args.size() == 4) ? args[2].toInt(&portOk) : 0;
     if (!portOk || port < 1024 || port > 65535)
         return 2;
+    QString isolatedStorage;
+    if (args.size() == 4) {
+        // Persistent sessions are allowed only in a disposable fixture folder, isolated per server port.
+        const QFileInfo root(args[3]);
+        const QRegularExpression temporaryName(QStringLiteral("^wb-native-session-[a-z0-9_]{8}$"));
+        if (!root.isDir() || root.isSymLink() || root.isJunction() ||
+            !temporaryName.match(root.fileName()).hasMatch() ||
+            root.dir().canonicalPath() != QDir(QDir::tempPath()).canonicalPath())
+            return 2;
+        isolatedStorage = root.canonicalFilePath() + QStringLiteral("/site-%1").arg(port);
+        const QFileInfo data(isolatedStorage);
+        if (data.isSymLink() || data.isJunction() || (data.exists() && !data.isDir()))
+            return 2;
+    }
 #ifdef _WIN32
     const auto path = std::filesystem::path(args[1].toStdWString());
 #else
@@ -115,10 +133,18 @@ int main(int argc, char** argv) {
     const auto encoded = QString::fromUtf8(QJsonDocument(QJsonArray{control}).toJson(QJsonDocument::Compact));
     const QUrl entry(QStringLiteral("http://127.0.0.1:%1%2").arg(port).arg(QLatin1StringView(pagePath)));
     LocalRequests requests(port);
-    QWebEngineProfile profile;
+    auto ownedProfile = isolatedStorage.isEmpty()
+        ? std::make_unique<QWebEngineProfile>()
+        : std::make_unique<QWebEngineProfile>(QStringLiteral("WorkBoxAnonymousSessionTrial"));
+    auto& profile = *ownedProfile;
+    if (!isolatedStorage.isEmpty()) {
+        profile.setPersistentStoragePath(isolatedStorage);
+        profile.setCachePath(isolatedStorage + QStringLiteral("/cache"));
+    }
     profile.setUrlRequestInterceptor(&requests);
     profile.setHttpCacheType(QWebEngineProfile::NoCache);
-    profile.setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
+    profile.setPersistentCookiesPolicy(isolatedStorage.isEmpty()
+        ? QWebEngineProfile::NoPersistentCookies : QWebEngineProfile::AllowPersistentCookies);
     QObject::connect(&profile, &QWebEngineProfile::downloadRequested, &app,
                      [](QWebEngineDownloadRequest* request) { request->cancel(); });
     FixturePage page(&profile, entry);
