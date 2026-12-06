@@ -1,7 +1,9 @@
 #include "prototype_window.hpp"
 #include "project_store.hpp"
+#include "startup_preference.hpp"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QFontDatabase>
@@ -71,6 +73,26 @@ std::filesystem::path nativePath(const QString& path)
 #else
     return std::filesystem::path(path.toStdString());
 #endif
+}
+
+class ReadOnlyStartupFixture final : public workbox::prototype::StartupStore {
+public:
+    workbox::prototype::StartupRead read() override { return {true, std::nullopt}; }
+    Write replace(const std::optional<workbox::prototype::StartupEntry>&,
+                  const std::optional<workbox::prototype::StartupEntry>&) override { return Write::Failed; }
+};
+
+void testStartupIntegration(const std::filesystem::path& source)
+{
+    const auto ordinary = workbox::prototype::createPrototypeWindow(source);
+    check(!ordinary->findChild<QCheckBox*>(QStringLiteral("startupSettingsToggle")),
+          "Do not show startup setup when no OS integration has been supplied.");
+    const auto isolated = workbox::prototype::createStartupTrialWindow(source, std::make_unique<ReadOnlyStartupFixture>());
+    const auto* toggle = isolated->findChild<QCheckBox*>(QStringLiteral("startupSettingsToggle"));
+    check(toggle && toggle->isEnabled() && toggle->checkState() == Qt::Unchecked,
+          "The isolated board did not expose the registered off state.");
+    const auto* table = isolated->findChild<QTableView*>();
+    check(table && table->model()->rowCount() > 0, "Startup settings displaced the projects board.");
 }
 
 void testWindow(const std::filesystem::path& source)
@@ -699,6 +721,7 @@ int main(int argc, char* argv[])
             QApplication::setFont(QFont(QFontDatabase::applicationFontFamilies(font).first(), 9));
         }
         const auto source = nativePath(app.arguments().at(1));
+        testStartupIntegration(source);
         testWindow(source);
         testFontScale(source);
         testBoardLanes(source);

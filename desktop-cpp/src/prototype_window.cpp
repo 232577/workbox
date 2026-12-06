@@ -1,11 +1,14 @@
 #include "prototype_window.hpp"
 
 #include "project_store.hpp"
+#include "startup_settings_row.hpp"
+#include "startup_preference.hpp"
 
 #include <QAbstractListModel>
 #include <QAbstractTableModel>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QFontMetrics>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -348,7 +351,8 @@ private:
 class PrototypeWindow final : public QWidget {
 public:
     explicit PrototypeWindow(const std::filesystem::path& source, DeliveryQueue::Archive trial = {},
-                             DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll)
+                             DeliveryTrialObserver observer = {}, DeliveryTrialWake wake = DeliveryTrialWake::poll,
+                             std::unique_ptr<StartupStore> startupStore = {})
         : store_(source), source_(source), observeDelivery_(std::move(observer))
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
@@ -405,6 +409,13 @@ public:
         appearance->addWidget(scalePreview_);
         appearance->addStretch();
         layout->addLayout(appearance);
+        if (startupStore) {
+            const auto utf8 = source.u8string();
+            const auto database = QString::fromUtf8(reinterpret_cast<const char*>(utf8.data()),
+                                                     static_cast<qsizetype>(utf8.size()));
+            layout->addWidget(createStartupSettingsRow(this, std::move(startupStore),
+                QCoreApplication::applicationFilePath(), database), 0, Qt::AlignLeft);
+        }
 
         counts_ = new QLabel;
         layout->addWidget(counts_);
@@ -1226,6 +1237,13 @@ namespace workbox::prototype {
 std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source)
 {
     return std::make_unique<PrototypeWindow>(source);
+}
+
+std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
+                                                 std::unique_ptr<StartupStore> store)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+                                              DeliveryTrialWake::poll, std::move(store));
 }
 
 std::unique_ptr<QWidget> createDeliveryTrialWindow(const std::filesystem::path& source, DeliveryQueue::Archive archive,

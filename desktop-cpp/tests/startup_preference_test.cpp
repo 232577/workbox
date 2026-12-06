@@ -1,6 +1,10 @@
 #include "startup_preference.hpp"
+#include "startup_settings_row.hpp"
 
+#include <QCheckBox>
 #include <QFile>
+#include <QLabel>
+#include <QPushButton>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -38,6 +42,7 @@ private slots:
     void writeVerification();
     void rejectsInvalidTarget();
     void refusesMovedDatabase();
+    void checksSettingsReadback();
 };
 
 struct Fixture {
@@ -137,5 +142,43 @@ void StartupPreferenceTest::refusesMovedDatabase()
     QCOMPARE(f.store.writes, 1);
 }
 
-QTEST_APPLESS_MAIN(StartupPreferenceTest)
+void StartupPreferenceTest::checksSettingsReadback()
+{
+    Fixture f;
+    f.files();
+    auto testStore = std::make_unique<Store>();
+    auto* store = testStore.get();
+    std::unique_ptr<QWidget> row(createStartupSettingsRow(nullptr, std::move(testStore), f.executable, f.database));
+    row->show();
+    if (QGuiApplication::platformName() == QStringLiteral("windows"))
+        QVERIFY(QTest::qWaitForWindowExposed(row.get()));
+    auto* toggle = row->findChild<QCheckBox*>(QStringLiteral("startupSettingsToggle"));
+    auto* status = row->findChild<QLabel*>(QStringLiteral("startupSettingsStatus"));
+    auto* refresh = row->findChild<QPushButton*>(QStringLiteral("startupSettingsRefresh"));
+    QVERIFY(toggle && status && refresh);
+    QVERIFY(toggle->isEnabled());
+    QCOMPARE(toggle->checkState(), Qt::Unchecked);
+    QCOMPARE(status->text(), QStringLiteral("未开启"));
+
+    store->persist = false;
+    QTest::mouseClick(toggle, Qt::LeftButton, Qt::NoModifier, QPoint(6, toggle->height() / 2));
+    QCOMPARE(toggle->checkState(), Qt::Unchecked);
+    QCOMPARE(status->text(), QStringLiteral("未能确认修改，请重新核对"));
+    QVERIFY(!store->entry);
+
+    store->persist = true;
+    QTest::mouseClick(toggle, Qt::LeftButton, Qt::NoModifier, QPoint(6, toggle->height() / 2));
+    QCOMPARE(toggle->checkState(), Qt::Checked);
+    QCOMPARE(status->text(), QStringLiteral("已开启"));
+
+    store->entry = Store::other();
+    QTest::mouseClick(refresh, Qt::LeftButton);
+    QCOMPARE(toggle->checkState(), Qt::PartiallyChecked);
+    QVERIFY(!toggle->isEnabled());
+    QCOMPARE(status->text(), QStringLiteral("存在其他启动项，未修改"));
+    QCOMPARE(*store->entry, Store::other());
+    QCOMPARE(store->writes, 2);
+}
+
+QTEST_MAIN(StartupPreferenceTest)
 #include "startup_preference_test.moc"

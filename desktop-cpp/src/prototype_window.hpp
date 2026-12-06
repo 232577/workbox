@@ -10,6 +10,9 @@ class QWidget;
 namespace workbox::prototype {
 
 std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source);
+class StartupStore;
+std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
+                                                 std::unique_ptr<StartupStore> store);
 
 // Only the isolated acceptance harness supplies a storage backend and observer.
 enum class DeliveryProbeStage { preflight, admitted, queueWait, worker, resultPoll, readback, refresh, receipt };
