@@ -286,6 +286,20 @@ if(BUILD_TESTING)
         set_tests_properties(cpp_original_site_status_trial PROPERTIES TIMEOUT 60)
         if(WORKBOX_CPP_WEBENGINE_PROBE)
             find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS WebEngineWidgets)
+            add_executable(native_webengine_copy_start experiments/native_copy_start_loopback.cpp)
+            target_compile_definitions(native_webengine_copy_start PRIVATE WORKBOX_COPY_START_WEBENGINE_FIXTURE)
+            target_link_libraries(native_webengine_copy_start PRIVATE workbox_original_site_snapshot
+                workbox_project_store Qt6::WebEngineWidgets Qt6::Network)
+            if(WIN32)
+                target_link_libraries(native_webengine_copy_start PRIVATE winsqlite3)
+            else()
+                target_link_libraries(native_webengine_copy_start PRIVATE SQLite::SQLite3)
+            endif()
+            add_test(NAME cpp_optional_native_browser_copy_start
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_copy_start_loopback.py"
+                    "$<TARGET_FILE:native_webengine_copy_start>" "--browser")
+            set_tests_properties(cpp_optional_native_browser_copy_start PROPERTIES TIMEOUT 85
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
             add_executable(native_webengine_status_trial
                 experiments/native_webengine_status_trial.cpp experiments/original_site_status_trial.cpp)
             target_compile_definitions(native_webengine_status_trial PRIVATE WORKBOX_STATUS_FIXTURE_LIBRARY)

@@ -14,6 +14,10 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <iostream>
+#ifdef WORKBOX_COPY_START_WEBENGINE_FIXTURE
+#include <QApplication>
+#include "native_copy_start_fixture_page.hpp"
+#endif
 
 using namespace workbox::original_site;
 
@@ -71,7 +75,11 @@ bool trustedFixture(const Snapshot& snapshot)
 
 int main(int argc,char** argv)
 {
+#ifdef WORKBOX_COPY_START_WEBENGINE_FIXTURE
+    QApplication app(argc,argv);
+#else
     QCoreApplication app(argc,argv);
+#endif
     const auto args=app.arguments();
     bool valid=false;
     int port=args.size()==3 ? args[2].toInt(&valid):0;
@@ -91,8 +99,12 @@ int main(int argc,char** argv)
         QNetworkAccessManager manager;
         manager.setProxy(QNetworkProxy::NoProxy);
         const auto before = decodeSnapshot(exchange(manager,port,false));
-        if(!trustedFixture(before)) { std::cout<<"refused\n"; return 0; }
-        if(before.tasks.front().stage==Stage::working) { std::cout<<"already-working\n"; return 0; }
+        if(!trustedFixture(before)) { std::cout<<"refused"<<std::endl; return 0; }
+        if(before.tasks.front().stage==Stage::working) { std::cout<<"already-working"<<std::endl; return 0; }
+#ifdef WORKBOX_COPY_START_WEBENGINE_FIXTURE
+        CopyStartFixtureBrowser browser(port);
+        if(!browser.prepare(before.tasks.front().revision)) { std::cout<<"refused"<<std::endl; return 0; }
+#endif
         CopiedStartTrial trial;
         const auto verify = [&](const Account& account,const Task& task){
             return local.verifiesCopiedSiteStart(2,{canonicalUsername(account.username).toStdString(),
@@ -107,15 +119,19 @@ int main(int argc,char** argv)
             } catch(const std::runtime_error&) {return false;}
         };
         if(!trial.begin(before, QString::fromLatin1(fixtureTask), verify, reserve)){
-            std::cout<<(QFileInfo(marker.absoluteFilePath()).exists()?"pending":"refused")<<'\n';
+            std::cout<<(QFileInfo(marker.absoluteFilePath()).exists()?"pending":"refused")<<std::endl;
             return 0;
         }
+#ifdef WORKBOX_COPY_START_WEBENGINE_FIXTURE
+        browser.dispatch();
+#else
         (void)exchange(manager,port,true); // Its status cannot establish the outcome.
+#endif
         const auto after = decodeSnapshot(exchange(manager,port,false));
-        std::cout<<(trustedFixture(after)&&trial.observe(after)?"verified":"pending")<<'\n';
+        std::cout<<(trustedFixture(after)&&trial.observe(after)?"verified":"pending")<<std::endl;
         return 0;
     } catch(const std::exception&) {
-        std::cout<<(QFileInfo(marker.absoluteFilePath()).exists()?"pending":"refused")<<'\n';
+        std::cout<<(QFileInfo(marker.absoluteFilePath()).exists()?"pending":"refused")<<std::endl;
         return 0;
     }
 }

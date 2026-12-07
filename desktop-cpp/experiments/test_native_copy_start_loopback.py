@@ -34,6 +34,30 @@ def exercise(executable, case, expected, writes):
             self.wfile.write(data)
 
         def do_GET(self):
+            if self.path=='/fixture/copy-board':
+                revision = 'stale-visible-row' if case=='wrong-visible-revision' else 'observed-'+digest
+                html = ('''<!doctype html><meta charset="utf-8">
+                  <main data-copy-task="201" data-account="fixture-a" data-owner="fixture-a"
+                        data-stage="ready" data-revision="%s">
+                    <span class="title">Anonymous facade survey</span>
+                    <button data-copy-start>Start the mock task</button>
+                  </main>
+                  <script>
+                    document.querySelector('button').addEventListener('click', async () => {
+                      try {
+                        await fetch('/fixture/start-material', {method:'POST', redirect:'error',
+                          headers:{'Content-Type':'application/json','X-WorkBox-Test-Scope':'anonymous-copy-start-v1'},
+                          body:JSON.stringify({task:'201',account:'fixture-a'})});
+                      } catch (_) {}
+                      finally { document.body.dataset.settled='1'; }
+                    }, {once:true});
+                  </script>''' % revision).encode('utf8')
+                self.send_response(200)
+                self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Content-Length',str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
             assert self.path=='/fixture/copy-snapshot'
             assert self.headers['X-WorkBox-Test-Scope']=='anonymous-copy-start-v1'
             if self.headers.get('Cache-Control')!='no-cache, no-store':
@@ -90,13 +114,16 @@ def exercise(executable, case, expected, writes):
 
 if __name__=='__main__':
     tool=Path(sys.argv[1]).resolve(strict=True)
-    for name,answers,writes in (
+    cases=(
         ('lost-applied',('verified','already-working'),1),
         ('lost-unchanged',('pending','pending'),1),
         ('account-switched',('pending','refused'),1),
         ('readback-unavailable',('pending','pending'),1),
         ('stale-binding',('refused','refused'),0),
         ('wrong-account',('refused','refused'),0),
-    ):
+    )
+    if sys.argv[2:]==['--browser']:
+        cases+= (('wrong-visible-revision',('refused','refused'),0),)
+    for name,answers,writes in cases:
         exercise(tool,name,answers,writes)
     print('Actual ProjectStore and independent loopback readback passed; one start, no completion.')
