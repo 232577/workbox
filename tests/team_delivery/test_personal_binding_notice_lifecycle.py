@@ -122,6 +122,7 @@ def test_supplemental_site_sync_uses_selected_existing_delivery(binding_desktop,
     account = Account('material-session', '匿名材料账号', 'material', 'material-browser', 'material')
     task = Task('624', title, account.id, Stage.READY, 'revision-624')
     other = Task('641', '匿名其他任务', account.id, Stage.READY, 'revision-641')
+    service.capture_message(other.title, '匿名既有其他项目批次')
     publish(Snapshot(account, (task, other)))
     workspace = desktop.personal_site
     assert not workspace.projects.pending(account)
