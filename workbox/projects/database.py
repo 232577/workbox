@@ -1686,6 +1686,25 @@ class Database:
             connection.execute('INSERT INTO project_details(project_id,notes,due_date) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET notes=excluded.notes,due_date=excluded.due_date', (project_id, notes, due_date))
             connection.execute("UPDATE projects SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", (project_id,))
 
+    def start_copied_projects(self, project_ids: tuple[int, ...]) -> tuple[int, ...]:
+        """Advance only the copied, still-pending projects; never reset delivery or archive state."""
+        ids = tuple(dict.fromkeys(project_ids))
+        if not ids or any(type(pid) is not int or pid <= 0 for pid in ids):
+            return ()
+        with getattr(self, '_operation_lock', nullcontext()), self.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            changed = []
+            for pid in ids:
+                result = connection.execute("""UPDATE projects
+                    SET status='开发中', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE id=? AND status='待开发' AND delivered_at IS NULL AND delivered_zip_id IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM project_details WHERE project_id=? AND archived_at IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM project_deletions WHERE project_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM project_change_blocks WHERE project_id=?)""", (pid, pid, pid, pid))
+                if result.rowcount:
+                    changed.append(pid)
+            return tuple(changed)
+
     def bulk_update_projects(self, project_ids, *, status=None, urgent=None, archived=None,
                              confirmed_delivered_ids=None) -> None:
         if not isinstance(project_ids, (list, tuple)) or not 1 <= len(project_ids) <= 500 or any(type(pid) is not int or pid <= 0 for pid in project_ids) or len(set(project_ids)) != len(project_ids):

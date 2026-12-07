@@ -342,6 +342,7 @@ class CompactPanel(DropSurface, QWidget):
     project_change_preview_requested = Signal(object, object)
     project_change_requested = Signal(object)
     bulk_requested = Signal(object, object)
+    copied_pending_projects = Signal(object)
     bulk_delivery_requested = Signal(object)
     delete_requested = Signal(int)
     bulk_delete_requested = Signal(object)
@@ -1416,9 +1417,14 @@ class CompactPanel(DropSurface, QWidget):
             self.project_list.clearSelection()
 
     def copy_board_project_names(self):
-        names = [self._project_rows[pid]['name'] for pid in self.project_board.selected_ids]
+        rows = [self._project_rows[pid] for pid in self.project_board.selected_ids
+                if pid in self._project_rows]
+        names = [row['name'] for row in rows]
         if names:
             QApplication.clipboard().setText('\n'.join(names))
+            pending = tuple(row['id'] for row in rows if row['status'] == '待开发')
+            if pending:
+                self.copied_pending_projects.emit(pending)
 
     def project_export_ids(self, *, checked=False):
         if checked:
@@ -2765,15 +2771,15 @@ class CompactPanel(DropSurface, QWidget):
         density_changed = self.property('dense') != compact
         self.setProperty('dense', compact)
         self.document_pane.set_compact(compact)
-        self.header_surface.layout().setContentsMargins(10 if compact else 18, 8 if compact else 10,
-                                                       10 if compact else 18, 8 if compact else 10)
+        self.header_surface.layout().setContentsMargins(10 if compact else 14, 4 if compact else 6,
+                                                       10 if compact else 14, 4 if compact else 6)
         self.search.setMinimumHeight(28 if compact else 32)
         self.urgent_filter.setText('加急' if narrow else '只看加急')
-        self.project_page_layout.setContentsMargins(8 if compact else 14, 8 if compact else 12,
-                                                   8 if compact else 14, 6 if compact else 10)
-        self.project_page_layout.setSpacing(4 if compact else 8)
-        self.project_card_layout.setContentsMargins(0, 0, 6 if compact else 12, 0)
-        self.project_card_layout.setSpacing(2 if compact else 8)
+        self.project_page_layout.setContentsMargins(8 if compact else 12, 4 if compact else 6,
+                                                   8 if compact else 12, 4 if compact else 6)
+        self.project_page_layout.setSpacing(3 if compact else 5)
+        self.project_card_layout.setContentsMargins(0, 0, 6 if compact else 8, 0)
+        self.project_card_layout.setSpacing(2 if compact else 5)
         self.project_scope_tools.layout().setSpacing(0 if compact else 4)
         self.document_card_layout.setContentsMargins(8 if compact else 14, 4 if compact else 8,
                                                      8 if compact else 14, 4 if compact else 8)

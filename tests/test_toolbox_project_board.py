@@ -77,6 +77,41 @@ def test_single_click_selects_and_double_click_opens_inline_details(board_panel)
     assert lanes[1].rows[ids['匿名待交付项目']].hasFocus()
 
 
+def test_copy_only_requests_start_for_pending_selected_cards(board_panel):
+    panel, ids = board_panel
+    panel.project_board.select_all()
+    requested = QSignalSpy(panel.copied_pending_projects)
+    panel.copy_board_project_names()
+    assert requested.count() == 1
+    assert requested.at(0)[0] == (ids['匿名批次待开发项目'],)
+    assert set(QApplication.clipboard().text().splitlines()) == set(ids)
+
+
+def test_copy_start_is_idempotent_and_checks_live_local_status(board_panel):
+    panel, ids = board_panel
+    db = panel.service.db
+    target = ids['匿名批次待开发项目']
+    assert db.start_copied_projects(tuple(ids.values())) == (target,)
+    assert db.start_copied_projects(tuple(ids.values())) == ()
+    rows = {row['id']: row['status'] for row in panel.service.list_projects()}
+    assert rows[target] == '开发中'
+    assert rows[ids['匿名待交付项目']] == '待交付'
+    assert rows[ids['匿名已交付项目']] == '已交付'
+
+
+def test_compacted_board_chrome_keeps_status_and_controls_visible(board_panel):
+    panel, _ = board_panel
+    panel.resize(910, 650)
+    panel.show_notice('状态已更新')
+    QApplication.processEvents()
+    assert panel.project_page_layout.contentsMargins().top() <= 6
+    assert panel.project_page_layout.spacing() <= 5
+    assert panel.notice.isVisible()
+    assert panel.search.isVisible() and panel.search.height() >= 32
+    assert panel.select_all_button.isVisible() and panel.project_export_button.isVisible()
+    assert all(lane.isVisible() for lane in panel.project_board.lanes.values())
+
+
 def test_return_opens_the_focused_card_and_space_selects_it(board_panel):
     panel, ids = board_panel
     project_id = ids['匿名待交付项目']

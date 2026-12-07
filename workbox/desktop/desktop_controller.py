@@ -261,6 +261,7 @@ class FloatingController(QObject):
         self.panel.project_change_preview_requested.connect(self.preview_project_change)
         self.panel.project_change_requested.connect(self.apply_project_change)
         self.panel.bulk_requested.connect(self.update_projects)
+        self.panel.copied_pending_projects.connect(self.start_copied_projects)
         self.panel.bulk_delivery_requested.connect(self.deliver_projects)
         self.panel.delete_requested.connect(lambda pid: self.set_project_deleted(pid, True))
         self.panel.bulk_delete_requested.connect(self.delete_projects)
@@ -377,6 +378,21 @@ class FloatingController(QObject):
             self.notify('批量状态未更新。' + worker.error)
         else:
             self.notify(f'已将 {count} 个项目设为「{status}」。', kind='page-success')
+
+    def start_copied_projects(self, project_ids):
+        ids = tuple(project_ids)
+
+        def complete(worker):
+            if self.closed or self.quitting or worker.cancelled:
+                return
+            if worker.error:
+                self.notify('已复制名称，但未能更新本机状态。' + worker.error)
+            elif worker.result:
+                self.refresh(project_only=True)
+                self.notify(f'已复制名称，{len(worker.result)} 项在本机标为开发中。', kind='page-success')
+
+        self.enqueue('更新所复制项目的状态', lambda **_: self.service.db.start_copied_projects(ids),
+                     silent=True, on_complete=complete)
 
     def _connect_personal_site(self, site):
         from workbox.desktop.personal_site_workspace import PersonalSiteWorkspace
