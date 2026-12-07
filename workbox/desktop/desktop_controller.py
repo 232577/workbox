@@ -1115,7 +1115,13 @@ class FloatingController(QObject):
             self.orb.set_progress(not self.silent_current)
         self._sync_panel_busy()
         if not self.silent_current:
-            self.notify(self.caption + '…', busy=True)
+            # An empty project tuple is a linkage-copy job, not a visible queue row.
+            if not self._delivery_jobs.get(operation):
+                self.notify(self.caption + '…', busy=True)
+            elif not self.panel.isVisible() and not self.background_mode:
+                # The open workbench already has fixed-position queue feedback.
+                self.bubble.navigation_target = None
+                self.bubble.show_message(self.caption + '…', self.orb, True)
         self.worker.start()
 
     def _completed(self):
