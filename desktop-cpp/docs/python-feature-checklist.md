@@ -27,7 +27,7 @@
 | PJ04 | 搜索及筛选 | 名称、批次、备注、材料；状态／类型／日期筛选可见且可清除 | tests/test_project_date_filter.py、tests/test_project_management_ui.py | 隔离：部分搜索与筛选 |
 | PJ05 | 项目新增日期、截止日期和备注 | 日期边界、取消编辑、旧库缺字段可正确显示 | tests/test_project_added_dates.py、workbox/desktop/project_date_filter.py | 待验收 |
 | PJ06 | 单项及批量改状态 | 只改选中项目；阻塞状态和有效历史不能被绕过 | tests/test_bulk_project_status_refresh.py | 隔离：内存副本状态修改 |
-| PJ06a | 复制项目名后开工 | 只处理复制所选的待开发项目；本机成功不等于网页已确认，网页结果不明不重发 | tests/test_toolbox_project_board.py、tests/team_delivery/test_personal_desktop_flow.py（主线草稿 #180） | 隔离：看板同列多选复制，只启动匹配项目；普通清单和搜索框复制不改状态。网页启动和回读未接 |
+| PJ06a | 复制项目名后开工 | 只处理复制所选的待开发项目；本机成功不等于网页已确认，网页结果不明不重发 | tests/test_toolbox_project_board.py、tests/team_delivery/test_personal_desktop_flow.py（主线草稿 #180） | 隔离：看板同列多选复制、待开发项目启动、普通复制不改状态；网页提交前的本地绑定只读核对已验，实际提交和独立回读未接 |
 | PJ07 | 紧急程度及批量加急 | 原站紧急级别与本地加急分别展现；批量操作不漏项 | tests/test_bulk_urgency.py | 隔离：颜色与可访问性 |
 | PJ08 | 批次色标、合并回溯和未分批 | 同项目可有多次收件关联；批次总数不等于筛选后数量 | tests/test_project_batch_markers_ui.py、tests/test_project_batch_merge_history.py | 隔离：部分标签与分组 |
 | PJ09 | 项目归档、删除和恢复 | 隐藏或恢复记录不删除实体材料；选择批量目标需可核对 | tests/test_project_deletion.py、tests/test_bulk_project_delete.py | 隔离：归档、恢复副本 |

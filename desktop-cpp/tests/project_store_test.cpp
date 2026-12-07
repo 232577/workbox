@@ -49,7 +49,8 @@ void expectUnreadable(const std::filesystem::path& source) {
 
 int run(const std::filesystem::path& source, const std::filesystem::path& incompatible,
         const std::filesystem::path& legacy, const std::filesystem::path& broken,
-        const std::filesystem::path& unversioned, const std::filesystem::path& future) {
+        const std::filesystem::path& unversioned, const std::filesystem::path& future,
+        const std::filesystem::path& readySite) {
     ProjectStore store(source);
     const auto projects = store.listProjects();
     check(projectIds(projects) == std::vector<Id>{2, 3, 1, 8, 4},
@@ -118,6 +119,33 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
           "Copy-start must not change a project archived after selection.");
     check(ProjectStore(unversioned).startCopiedProjects(std::array<Id, 1>{1}).empty(),
           "An unversioned source cannot be made writable by copying.");
+
+    const workbox::prototype::CopiedSiteTaskIdentity exact{"fixture-material", "202",
+        projects.projects[1].name, "fixture-r2"};
+    ProjectStore alreadyWorking(source);
+    alreadyWorking.setProjectStatus(std::array<Id,1>{3}, Status::active);
+    check(!alreadyWorking.verifiesCopiedSiteStart(3, exact),
+          "An original task already working must not authorize another start request.");
+    ProjectStore websitePreflight(readySite);
+    check(!websitePreflight.verifiesCopiedSiteStart(3, exact),
+          "A project that has not started locally is not eligible.");
+    websitePreflight.setProjectStatus(std::array<Id,1>{3}, Status::active);
+    check(websitePreflight.verifiesCopiedSiteStart(3, exact), "An exact active project and ready binding must match.");
+    for (const auto id : std::array<Id,5>{0, 1, 4, 7, 99}) {
+        check(!websitePreflight.verifiesCopiedSiteStart(id, exact), "A different project cannot borrow this binding.");
+    }
+    auto mismatch = exact;
+    mismatch.account = "different-account";
+    check(!websitePreflight.verifiesCopiedSiteStart(3, mismatch), "Wrong account must not match.");
+    mismatch = exact; mismatch.task = "207";
+    check(!websitePreflight.verifiesCopiedSiteStart(3, mismatch), "Wrong original task ID must not match.");
+    mismatch = exact; mismatch.title = "Same title not proved";
+    check(!websitePreflight.verifiesCopiedSiteStart(3, mismatch), "The displayed name alone never authorizes binding.");
+    mismatch = exact; mismatch.revision = "fixture-r3";
+    check(!websitePreflight.verifiesCopiedSiteStart(3, mismatch), "Stale revision must not match.");
+    websitePreflight.setProjectArchived(std::array<Id,1>{3}, true);
+    check(!websitePreflight.verifiesCopiedSiteStart(3, exact),
+          "Archived local projects must fail preflight even with the same ready binding.");
 
     for (const Id invalid : {4, 5, 6, 7, 8, 404}) {
         expectRejected(store, std::array<Id, 2>{1, invalid}, Status::ready);
@@ -385,10 +413,10 @@ int main(int argc, char* argv[]) {
             historical.saveTrialCopy(source.parent_path() / "historical-output");
             return 0;
         }
-        if (argc != 7) {
+        if (argc != 8) {
             throw std::runtime_error("Pass the current, invalid, legacy-view, broken-link, unversioned, and future fixtures.");
         }
-        return run(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+        return run(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

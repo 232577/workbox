@@ -158,9 +158,14 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
                 with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(db_path)) as copy:
                     original.backup(copy)
                     copy.execute(f"PRAGMA user_version={version}")
-            arguments.extend(map(str, (broken, v0, future)))
+            ready_site = source.with_name("ready-site-binding.db")
+            with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(ready_site)) as copy:
+                original.backup(copy)
+                with copy:
+                    copy.execute("UPDATE original_site_bindings SET stage='待制作' WHERE task_id='202'")
+            arguments.extend(map(str, (broken, v0, future, ready_site)))
         before = sha256(source.read_bytes()).digest()
-        guarded = {path: sha256(path.read_bytes()).digest() for path in (v0, future)} if verify_native_save else {}
+        guarded = {path: sha256(path.read_bytes()).digest() for path in (v0, future, ready_site)} if verify_native_save else {}
         subprocess.run(arguments, check=True)
         if any(sha256(path.read_bytes()).digest() != digest for path, digest in guarded.items()):
             raise AssertionError("The prototype modified a read-only compatibility fixture.")

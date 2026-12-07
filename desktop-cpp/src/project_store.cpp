@@ -825,6 +825,40 @@ void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status ta
     transaction.commit();
 }
 
+bool ProjectStore::verifiesCopiedSiteStart(std::int64_t projectId, const CopiedSiteTaskIdentity& observed) const {
+    const auto bounded = [](std::string_view value, std::size_t limit) {
+        return !value.empty() && value.size() <= limit && value.find('\0') == std::string_view::npos;
+    };
+    if (!canEdit() || projectId <= 0 || !bounded(observed.account, 255) || !bounded(observed.task, 32) ||
+        !bounded(observed.title, 512) || !bounded(observed.revision, 2048)) return false;
+    const auto state = collaborationByProject_.find(projectId);
+    if (state != collaborationByProject_.end() &&
+        (state->second == SyncState::pending || state->second == SyncState::review)) return false;
+    try {
+        Statement row(connection_.get(), R"sql(
+            SELECT p.id FROM projects p
+            JOIN original_site_active_projects b ON b.active_project_id=p.id AND b.project_id=p.id
+            WHERE p.id=? AND p.status='开发中' AND p.delivered_at IS NULL AND p.delivered_zip_id IS NULL
+              AND b.available=1 AND b.round=1 AND b.return_revision='' AND b.stage='待制作'
+              AND b.account_username=? AND b.task_id=? AND b.title=? AND b.revision=?
+              AND NOT EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM project_change_blocks x WHERE x.project_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM original_site_deliveries r
+                              WHERE r.project_id=p.id AND r.status IN ('pending','needs_check','completed'))
+        )sql");
+        row.bind(1, projectId);
+        row.bind(2, observed.account);
+        row.bind(3, observed.task);
+        row.bind(4, observed.title);
+        row.bind(5, observed.revision);
+        return row.next() && row.integer(0) == projectId && !row.next();
+    } catch (const std::exception&) {
+        return false; // Unrecognized or unavailable local state never proves a site write.
+    }
+}
+
 std::int64_t ProjectStore::latestDeliveryEventId(std::int64_t projectId) const {
     Statement latest(connection_.get(), "SELECT coalesce(max(id),0) FROM delivery_events WHERE project_id=?");
     latest.bind(1, projectId);

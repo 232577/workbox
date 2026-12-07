@@ -36,6 +36,14 @@ struct VerifiedSiteDelivery {
     std::string returnRevision;
 };
 
+// Untrusted observed identity; a positive proof is not permission to dispatch.
+struct CopiedSiteTaskIdentity {
+    std::string_view account;
+    std::string_view task;
+    std::string_view title;
+    std::string_view revision;
+};
+
 struct OriginalSiteBatch {
     std::string id;
     std::string label;
@@ -131,6 +139,7 @@ public:
     void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
     // Start only eligible copied rows, in the trial snapshot; never perform site writes.
     std::vector<std::int64_t> startCopiedProjects(std::span<const std::int64_t> ids);
+    bool verifiesCopiedSiteStart(std::int64_t projectId, const CopiedSiteTaskIdentity& observed) const;
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});
 
