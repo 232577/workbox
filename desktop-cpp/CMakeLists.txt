@@ -304,6 +304,9 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_original_site_identity_trial.py"
                     "$<TARGET_FILE:original_site_identity_trial>" "$<TARGET_FILE:project_window_test>")
         set_tests_properties(cpp_original_site_existing_identity PROPERTIES TIMEOUT 85)
+        add_executable(material_pair_preview_test experiments/material_pair_preview_test.cpp)
+        target_compile_features(material_pair_preview_test PRIVATE cxx_std_20)
+        add_test(NAME cpp_material_pair_preview_contract COMMAND material_pair_preview_test)
 
         add_executable(project_window_test tests/project_window_test.cpp)
         target_link_libraries(project_window_test PRIVATE workbox_prototype_window Qt6::Test)
