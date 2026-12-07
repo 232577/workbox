@@ -36,7 +36,15 @@ def exercise(executable, case, expected, writes):
         def do_GET(self):
             assert self.path=='/fixture/copy-snapshot'
             assert self.headers['X-WorkBox-Test-Scope']=='anonymous-copy-start-v1'
+            if self.headers.get('Cache-Control')!='no-cache, no-store':
+                self.emit(412,{})
+                return
             actor = {**ACTOR,'username':'fixture-b'} if case=='wrong-account' else ACTOR
+            if case=='account-switched' and seen:
+                actor = {**ACTOR,'username':'fixture-b'}
+            if case=='readback-unavailable' and seen:
+                self.emit(503,{})
+                return
             self.emit(200,{'account':actor,'rows':[{**TASK,'status':stage}]})
 
         def do_POST(self):
@@ -46,7 +54,7 @@ def exercise(executable, case, expected, writes):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             assert body=={'task':'201','account':'fixture-a'}
             seen.append(body)
-            if case=='lost-applied':
+            if case in ('lost-applied','account-switched','readback-unavailable'):
                 stage='进行中'
             self.emit(503,{})
 
@@ -65,7 +73,12 @@ def exercise(executable, case, expected, writes):
         env={**os.environ,**dict.fromkeys(('TEMP','TMP','TMPDIR'),str(root.parent))}
         try:
             for answer in expected:
-                run=subprocess.run([executable,str(root),str(server.server_port)],env=env,capture_output=True,timeout=5,check=True)
+                # Allow cold Windows process launch separately from Qt's per-request 1.6 s limit.
+                try:
+                    run=subprocess.run([executable,str(root),str(server.server_port)],env=env,
+                                       capture_output=True,timeout=10,check=True)
+                except subprocess.TimeoutExpired as exc:
+                    raise AssertionError(f'{case}: fixture process exceeded the 10 s limit') from exc
                 assert run.stdout.decode().strip()==answer, (case,run,seen)
             assert len(seen)==writes, (case,seen)
             assert sha256(source.read_bytes()).hexdigest()==baseline
@@ -80,6 +93,8 @@ if __name__=='__main__':
     for name,answers,writes in (
         ('lost-applied',('verified','already-working'),1),
         ('lost-unchanged',('pending','pending'),1),
+        ('account-switched',('pending','refused'),1),
+        ('readback-unavailable',('pending','pending'),1),
         ('stale-binding',('refused','refused'),0),
         ('wrong-account',('refused','refused'),0),
     ):

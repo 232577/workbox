@@ -37,6 +37,11 @@ QJsonObject exchange(QNetworkAccessManager& manager, int port, bool sendsStart)
     QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:%1").arg(port) + endpoint));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
     request.setRawHeader("X-WorkBox-Test-Scope","anonymous-copy-start-v1");
+    if (!sendsStart) {
+        request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,QNetworkRequest::AlwaysNetwork);
+        request.setAttribute(QNetworkRequest::CacheSaveControlAttribute,false);
+        request.setRawHeader("Cache-Control","no-cache, no-store");
+    }
     request.setHeader(QNetworkRequest::ContentTypeHeader,"application/json");
     const auto payload = QJsonDocument(QJsonObject{{"task", fixtureTask}, {"account", fixtureAccount}})
             .toJson(QJsonDocument::Compact);
