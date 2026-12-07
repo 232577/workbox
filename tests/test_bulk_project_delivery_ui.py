@@ -1,6 +1,7 @@
 import time
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
@@ -132,6 +133,29 @@ def test_cancelling_queued_delivery_keeps_the_background_scan_running(prepared_c
         assert all(not controller.service.db.delivery_events_for_project(pid) for pid in project_ids)
     finally:
         release_scan.set()
+
+
+def test_linkage_copy_without_project_queue_carries_its_own_progress(prepared_controller, monkeypatch):
+    controller, _, _ = prepared_controller
+    entered, release = Event(), Event()
+
+    def copy_linkage(*args, **kwargs):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError('fixture did not release the copy')
+        return {'target': 'server', 'status': 'completed'}
+
+    monkeypatch.setattr(controller.service.delivery_linkage, 'retry', copy_linkage)
+    controller.panel.show_notice('')
+    result = {'linkage_jobs': [{'event_id': 1, 'target': 'server'}]}
+    try:
+        controller._start_delivery_linkage(SimpleNamespace(result=result, cancel_event=Event()))
+        assert entered.wait(3)
+        QApplication.processEvents()
+        assert '正在复制交付文件' in controller.panel.notice.toolTip()
+        assert not controller.panel.delivery_queue_status.isVisible()
+    finally:
+        release.set()
 
 
 def test_delivery_can_queue_other_projects_and_continues_after_failure(prepared_controller, monkeypatch):
