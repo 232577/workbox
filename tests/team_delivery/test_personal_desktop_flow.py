@@ -5,6 +5,7 @@ from time import monotonic, sleep
 import pytest
 from PySide6.QtCore import QMimeData, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDropEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 
 from anonymous_document import make_document
@@ -24,6 +25,56 @@ def until(predicate, seconds=15):
             return
         sleep(.01)
     assert predicate()
+
+
+@pytest.mark.parametrize('entry', ['copy', 'retry'])
+def test_start_copied_project_through_desktop_only_starts_its_mock_task(site, entry, tmp_path, monkeypatch):
+    browser, _, _, _, rows, history, _ = site
+    title = '匿名开工系统'
+    rows[0].update(id=55, name=title)
+    monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
+    service = DesktopService(tmp_path / 'data' / 'workbox.db')
+    desktop = FloatingController(service, tray_enabled=False)
+    try:
+        assert desktop.start()
+        desktop.monitor_timer.stop()
+        desktop.panel.nav_team.click()
+        client = desktop.panel.team_controller
+        desktop.panel.team_page._login.click()
+        until(lambda: client.current_personal_snapshot() is not None, seconds=22)
+        install_completion_view(client._site_session.page)
+        until(lambda: len(service.list_projects()) == 2 and not desktop.busy)
+        project = next(p for p in service.list_projects() if p['original_task_id'] == '55')
+        pid = project['id']
+        assert project['status'] == '待开发'
+        assert not writes(history)
+        if entry == 'retry':
+            # This is the local state when the name was copied while disconnected.
+            assert service.db.start_copied_projects((pid,)) == (pid,)
+            desktop.refresh(project_only=True)
+        desktop.panel.nav_projects.click()
+        desktop.panel.show_project_board()
+        card = desktop.panel.project_board.lanes['待开发'].rows[pid]
+        if entry == 'copy':
+            QTest.mouseClick(card, Qt.LeftButton)
+            QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
+            assert QApplication.clipboard().text() == title
+        else:
+            menu = desktop.panel.project_context_menu(pid)
+            next(action for action in menu.actions() if action.text() == '补同步开工到这是家').trigger()
+        until(lambda: service.get_project(pid)['status'] == '开发中')
+        until(lambda: rows[0]['matStatus'] == '进行中')
+        until(lambda: '这是家已确认进行中' in desktop.panel.notice.toolTip())
+        assert rows[1]['matStatus'] == '待制作'
+        assert service.db.delivery_history()['event_count'] == 0
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+        card = desktop.panel.project_board.lanes['待开发'].rows[pid]
+        QTest.mouseClick(card, Qt.LeftButton)
+        QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
+        until(lambda: not desktop.busy)
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+    finally:
+        desktop.shutdown()
 
 
 @pytest.mark.parametrize('target', ['workspace', 'team'])

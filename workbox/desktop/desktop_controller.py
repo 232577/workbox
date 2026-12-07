@@ -276,6 +276,7 @@ class FloatingController(QObject):
         self.panel.delivery_linkage_save_requested.connect(self.save_delivery_linkage)
         self.panel.delivery_linkage_retry_requested.connect(self.retry_delivery_linkage)
         self.panel.site_delivery_sync_requested.connect(self.request_site_delivery_sync)
+        self.panel.site_start_sync_requested.connect(self.request_site_start_sync)
         self.panel.history_archive_requested.connect(lambda pid, fid: self.enqueue(
             '移入历史文稿',
             lambda **kw: self.service.archive_work_file(pid, fid, confirmed=True, **kw)))
@@ -411,6 +412,16 @@ class FloatingController(QObject):
             return
         self.panel.open_team_delivery()
         self.notify('请在团队交件登录「这是家」材料账号并刷新任务，再对该项目补同步。')
+
+    def request_site_start_sync(self, project_id):
+        if self.closed or self.quitting:
+            return
+        self.panel.activate_personal_site_workspace()
+        if self.personal_site is not None and self.personal_site.site.current_personal_snapshot() is not None:
+            self.personal_site.queue_copied_starts((project_id,))
+            return
+        self.panel.open_team_delivery()
+        self.notify('请登录这是家材料账号并刷新，再使用「补同步开工到这是家」。')
 
     def _can_queue_delivery(self):
         if (self.closed or self.quitting or self.storage_blocked or self.choosing_intake

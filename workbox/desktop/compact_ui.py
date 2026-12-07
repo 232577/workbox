@@ -337,6 +337,7 @@ class CompactPanel(DropSurface, QWidget):
     delivery_linkage_retry_requested = Signal(int, str)
     board_file_drag_requested = Signal(int, object)
     site_delivery_sync_requested = Signal(int, str)
+    site_start_sync_requested = Signal(int)
     history_archive_requested = Signal(int, int)
     rename_requested = Signal(int, str)
     project_change_preview_requested = Signal(object, object)
@@ -2129,6 +2130,10 @@ class CompactPanel(DropSurface, QWidget):
                        and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason')))
         delivery.setToolTip('选择归档项目工作文件，或明确指定一个 ZIP 版本；首次交付计入当天统计，补交只保留记录。')
         original_task_id = project.get('original_task_id')
+        if not batch_ids and editable and project['status'] == '开发中' and original_task_id:
+            action = add(menu, '补同步开工到这是家',
+                         lambda: self.site_start_sync_requested.emit(project_id))
+            action.setToolTip('只核对该项目是否进行中；不会提交交付或重发结果不明的开工请求。')
         if not batch_ids and editable and project['status'] == '已交付' and original_task_id:
             add(menu, '补同步到这是家…',
                 lambda: self.site_delivery_sync_requested.emit(project_id, original_task_id))

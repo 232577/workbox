@@ -143,15 +143,19 @@ class PersonalSiteWorkspace(QObject):
 
         def prepare(**_):
             tasks = {(task.id, task.title, task.revision): task for task in snapshot.tasks
-                     if task.stage is Stage.READY and task.owner_id == snapshot.account.id}
-            matched = {}
+                     if task.stage in (Stage.READY, Stage.WORKING) and task.owner_id == snapshot.account.id}
+            matched, working = {}, []
             for project_id in ids:
                 binding = self.projects.binding_for(project_id, snapshot.account)
                 if binding is not None and binding.available:
                     task = tasks.get((binding.task_id, binding.title, binding.revision))
-                    if task is not None:
+                    if task is None or self.desktop.service.get_project(project_id)['status'] != '开发中':
+                        continue
+                    if task.stage is Stage.WORKING:
+                        working.append(task)
+                    else:
                         matched[project_id] = (snapshot.account, task)
-            return matched
+            return matched, tuple(working)
 
         def done(worker):
             if self.desktop.closed or self.desktop.quitting or worker.cancelled:
@@ -163,8 +167,11 @@ class PersonalSiteWorkspace(QObject):
             if current is None or current.account != snapshot.account:
                 self._message('本机已开工，网页未同步', '原站登录账号发生变化。')
                 return
-            self._start_queue.update(worker.result)
-            if len(worker.result) < len(ids):
+            matched, working = worker.result
+            self._start_queue.update(matched)
+            if working:
+                self._message('原站待办显示已进行中', '、'.join(f'#{task.id}' for task in working), intake_success=True)
+            if len(matched) + len(working) < len(ids):
                 self._message('部分项目仅在本机标为开发中', '网页只处理已核对绑定、且仍为待制作的项目。')
             self.wake()
 
