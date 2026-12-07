@@ -396,8 +396,10 @@ class FloatingController(QObject):
                 else:
                     self.notify('本机已开工，网页未同步。请先连接这是家的材料账号。')
 
-        self.enqueue('更新所复制项目的状态', lambda **_: self.service.db.start_copied_projects(ids),
-                     silent=True, on_complete=complete)
+        queued = self.enqueue('更新所复制项目的状态', lambda **_: self.service.db.start_copied_projects(ids),
+                              silent=True, on_complete=complete)
+        if not queued and not self.closed and not self.quitting:
+            self.notify('已复制名称，但未更新本机状态。请解除当前阻塞后重新复制。')
 
     def _connect_personal_site(self, site):
         from workbox.desktop.personal_site_workspace import PersonalSiteWorkspace

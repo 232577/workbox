@@ -38,6 +38,16 @@ def finish(controller):
     QApplication.processEvents()
 
 
+def test_copy_start_refusal_keeps_project_pending_and_shows_persistent_notice(controller, monkeypatch):
+    controller.service.receive_text('1. 匿名开工系统')
+    pending, = controller.service.list_projects()
+    monkeypatch.setattr(controller, 'enqueue', lambda *args, **kwargs: False)
+    controller.start_copied_projects((pending['id'],))
+    assert controller.service.get_project(pending['id'])['status'] == '待开发'
+    assert controller.observed_notice_kinds[-1] == 'persistent'
+    assert '未更新本机状态' in controller.panel.notice.toolTip()
+
+
 def test_successful_text_and_file_use_scoped_short_notice(controller, tmp_path):
     controller.receive({'kind':'text', 'text':'1. 文件归集系统'})
     finish(controller)
