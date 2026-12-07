@@ -1,4 +1,5 @@
 #include "original_site_snapshot.hpp"
+#include "../experiments/delivery_attempt_journal.hpp"
 
 #include <QJsonArray>
 
@@ -149,7 +150,7 @@ void validateCopiedStartTrial()
                 && row.id == pinned.id && row.title == pinned.title && row.revision == pinned.revision;
     };
     const auto send = [&](CopiedStartTrial& trial, const Snapshot& seen) {
-        if (trial.begin(seen, pinned.id, localProof)) { ++requests; }
+        if (trial.begin(seen, pinned.id, localProof, [](const Account&, const Task&) {return true;})) { ++requests; }
     };
     CopiedStartTrial trial;
     send(trial, read(account(QStringLiteral("other")), {ready}));
@@ -173,11 +174,59 @@ void validateCopiedStartTrial()
     require(requests == 1, "A confirmed request stays terminal.");
 }
 
+void validateCopiedStartRestart(const std::filesystem::path& database, std::string_view phase)
+{
+    using workbox::experiment::Attempt;
+    using workbox::experiment::Journal;
+    require(database.filename() == "anonymous-copy-start.db", "Only a disposable test journal can be opened.");
+    Journal journal(database);
+    const auto ready = task(QStringLiteral("201"), QStringLiteral("待制作"));
+    auto revised = ready;
+    revised.insert(QStringLiteral("updated"), QStringLiteral("2026-11-26T12:05:00+08:00"));
+    const auto read = [&](const QJsonObject& row) { return decodeSnapshot(reply(account(), {row})); };
+    const auto reserve = [&](std::string_view request, const Account& actor, const Task& row) {
+        const auto user = canonicalUsername(actor.username).toStdString();
+        const auto scope = std::string("copy-start-test-only:") + user;
+        const auto siteTask = row.id.toStdString();
+        const auto revision = row.revision.toStdString();
+        try {
+            journal.remember(Attempt{request, scope, siteTask, revision, 1});
+            return true;
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    };
+    const auto proof = [](const Account& actor, const Task& row) {
+        return canonicalUsername(actor.username) == QStringLiteral("fixture") && row.id == QStringLiteral("201");
+    };
+    CopiedStartTrial trial;
+    if (phase == "before-restart") {
+        require(!trial.begin(read(ready), QStringLiteral("201"), proof, [](const Account&, const Task&) {return false;}),
+                "A reservation refusal must prevent dispatch.");
+        require(trial.begin(read(ready), QStringLiteral("201"), proof,
+                [&](const Account& actor, const Task& row) {return reserve("mock-before", actor, row);}),
+                "An eligible task with a durable reservation must permit the first mock dispatch.");
+    } else if (phase == "after-restart") {
+        for (const auto& candidate : {ready, revised}) {
+            require(!trial.begin(read(candidate), QStringLiteral("201"), proof,
+                    [&](const Account& actor, const Task& row) {return reserve("mock-after", actor, row);}),
+                    "A restarted mock task must not resend an unconfirmed start, even with a changed revision.");
+        }
+    } else {
+        throw std::invalid_argument("Unknown fixture phase.");
+    }
+}
+
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if (argc == 3) {
+            validateCopiedStartRestart(std::filesystem::u8path(argv[1]), argv[2]);
+            return 0;
+        }
+        if (argc != 1) return 2;
         validateSnapshot();
         validateEmptyAndMalformedSnapshots();
         validateCopiedStartTrial();

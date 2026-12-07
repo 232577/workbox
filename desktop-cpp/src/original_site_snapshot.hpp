@@ -40,14 +40,17 @@ QString canonicalUsername(const QString& username);
 Snapshot decodeSnapshot(const QJsonObject& reply);
 QList<Task> activeTasks(const Snapshot& snapshot);
 
-// Single-operation fixture guard; it has no transport or persistent journal.
+// Opt-in trial: reserve through the fixture journal before the caller may
+// attempt a mock send. No transport or production storage is owned here.
 class CopiedStartTrial {
 public:
     using VerifyLocal = std::function<bool(const Account&, const Task&)>;
+    using Reserve = std::function<bool(const Account&, const Task&)>;
     CopiedStartTrial() = default;
     CopiedStartTrial(const CopiedStartTrial&) = delete;
     CopiedStartTrial& operator=(const CopiedStartTrial&) = delete;
-    bool begin(const Snapshot& readyRead, const QString& taskId, const VerifyLocal& verifyLocal);
+    bool begin(const Snapshot& readyRead, const QString& taskId, const VerifyLocal& verifyLocal,
+               const Reserve& reserve);
     bool observe(const Snapshot& independentRead);
 
 private:

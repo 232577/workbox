@@ -195,9 +195,9 @@ const Task* uniqueTask(const Snapshot& snapshot, const QString& id)
 }  // namespace
 
 bool CopiedStartTrial::begin(const Snapshot& readyRead, const QString& taskId,
-                            const VerifyLocal& verifyLocal)
+                            const VerifyLocal& verifyLocal, const Reserve& reserve)
 {
-    if (intent_ || !readyRead.account || !verifyLocal) {
+    if (intent_ || !readyRead.account || !verifyLocal || !reserve) {
         return false;
     }
     const auto& actor = *readyRead.account;
@@ -206,7 +206,8 @@ bool CopiedStartTrial::begin(const Snapshot& readyRead, const QString& taskId,
     if (actor.role != Role::material || username.isEmpty() || actor.version < 0 ||
             !item || item->stage != Stage::ready || item->rawStatus != QStringLiteral("待制作") ||
             item->title.trimmed().isEmpty() || item->owner.trimmed().isEmpty() ||
-            item->revision != observedRevision(*item, username) || !verifyLocal(actor, *item)) {
+            item->revision != observedRevision(*item, username) || !verifyLocal(actor, *item) ||
+            !reserve(actor, *item)) {
         return false;
     }
     // Consume the one mock dispatch before the caller can attempt it. A lost
