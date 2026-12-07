@@ -614,11 +614,13 @@ public:
         auto* layout = new QVBoxLayout(this);
         QHBoxLayout* navigation = nullptr;
         if (boardFirst_) {
+            layout->setContentsMargins(10, 6, 10, 6);
+            layout->setSpacing(4);
             applyWorkspacePalette(*this);
             auto* header = new QFrame(this);
             header->setObjectName(QStringLiteral("workspaceNavigation"));
             navigation = new QHBoxLayout(header);
-            navigation->setContentsMargins(6, 4, 6, 4);
+            navigation->setContentsMargins(6, 3, 6, 3);
             navigation->setSpacing(12);
             auto* brand = new QLabel(QStringLiteral("WorkBox"), header);
             auto titleFont = brand->font();
@@ -761,6 +763,10 @@ public:
         detailsPane_->setObjectName(QStringLiteral("projectDetailsPane"));
         side->setMinimumWidth(224);
         auto* sideLayout = new QVBoxLayout(side);
+        if (boardFirst_) {
+            sideLayout->setContentsMargins(8, 6, 8, 6);
+            sideLayout->setSpacing(4);
+        }
         selected_ = new QLabel;
         if (!boardFirst_) sideLayout->addWidget(selected_);
         if (boardFirst_) {
@@ -1355,13 +1361,15 @@ private:
         auto* board = new QWidget;
         auto* layout = new QHBoxLayout(board);
         layout->setContentsMargins(0, 0, 0, 0);
+        if (boardFirst_) layout->setSpacing(6);
         constexpr std::array keys{Status::pending, Status::ready, Status::delivered};
         for (std::size_t i = 0; i < keys.size(); ++i) {
             auto* pane = new QFrame(board);
             pane->setObjectName(QStringLiteral("workspaceBoardLane"));
             auto* column = new QVBoxLayout(pane);
-            column->setContentsMargins(boardFirst_ ? 8 : 0, boardFirst_ ? 8 : 0,
-                                       boardFirst_ ? 8 : 0, boardFirst_ ? 8 : 0);
+            column->setContentsMargins(boardFirst_ ? 7 : 0, boardFirst_ ? 5 : 0,
+                                       boardFirst_ ? 7 : 0, boardFirst_ ? 5 : 0);
+            if (boardFirst_) column->setSpacing(4);
             laneHeaders_[i] = new QLabel(pane);
             if (boardFirst_) {
                 auto font = laneHeaders_[i]->font();

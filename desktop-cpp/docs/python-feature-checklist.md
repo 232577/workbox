@@ -88,7 +88,7 @@
 | SY03 | 系统托盘、后台及彻底退出 | 隐藏不杀队列，唤醒不多开，退出释放资源 | tests/test_window_lifecycle.py | 隔离：原生 Qt 托盘 |
 | SY04 | 全局快捷键与冲突恢复 | 已占用提示；关闭和重开能正确登记／解绑 | tests/test_global_shortcut.py、tests/test_shutdown_shortcut_recovery.py | 待验收 |
 | SY05 | 字体滑块、主题与对比度 | 连续 85–110% 并保留设置；字号变更可容纳更多信息，不乱布局 | tests/test_project_row_typography.py、tests/test_theme_accessibility.py | 隔离：原生字号；主题待验证 |
-| SY06 | 滚动条、紧凑态、窗口尺寸与多屏 | 拖动稳定；滚动条统一；多屏切换与窗口恢复保持可用 | tests/test_compact_audit_regressions.py、tests/test_window_environment.py | 隔离：部分滚动和紧凑行为 |
+| SY06 | 滚动条、紧凑态、窗口尺寸与多屏 | 拖动稳定；滚动条统一；多屏切换与窗口恢复保持可用 | tests/test_compact_audit_regressions.py、tests/test_window_environment.py | 隔离 Windows 实窗：910×650 三栏等高、项目区增高 28 像素，保留字号与点击；多屏恢复未验 |
 | SY07 | 安装选项和设置的开机自启 | 安装器和设置相应；改动后重启验证，不覆盖他人启动项 | tests/test_onboarding_startup.py、desktop-cpp/tests/startup_preference_test.cpp | 隔离：设置与托盘，未改实际开机项 |
 | SY08 | 通知、反馈和失败提示 | 区分短暂成功与要处理的错误，具体原因可定位 | workbox/desktop/desktop_controller.py、tests/test_intake_log_ui.py | 待验收 |
 | SY09 | 检查更新、下载安装及重开 | 读取正式渠道、失败以前版可用，完整包和支持的增量各自验收 | tests/test_online_update_ui.py、tests/test_incremental_update.py | 待验收 |

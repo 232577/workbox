@@ -144,6 +144,21 @@ void testBoardFirst(const std::filesystem::path& source)
     check(left.width() >= 300 && ready.width() >= 300 && done.width() >= 300, "Three columns must fill the wide board.");
     const auto proof = qEnvironmentVariable("WORKBOX_CPP_BOARD_SCREENSHOT_PREFIX");
     if (!proof.isEmpty()) check(window->grab().save(proof + QStringLiteral("-1200.png")), "Cannot capture the wide board.");
+    window->resize(910, 650);
+    waitForCards();
+    QCoreApplication::processEvents();
+    if (!proof.isEmpty()) check(window->grab().save(proof + QStringLiteral("-910.png")), "Cannot capture the 910 px board.");
+    const auto height = left.viewport()->height();
+    const auto y = left.viewport()->mapTo(window.get(), QPoint()).y();
+    std::cout << "910x650 board viewport: top=" << y << " height=" << height << std::endl;
+    check(window->width() == 910 && window->height() == 650 &&
+          window->layout()->spacing() <= 4 &&
+          window->layout()->contentsMargins().top() <= 6,
+          "The board must use the compact vertical layout at the desktop comparison size.");
+    check(height == ready.viewport()->height() && height == done.viewport()->height() &&
+          control<QLineEdit>(*window, QStringLiteral("搜索项目")).height() >= 32 &&
+          appearance.isVisible() && navigation->isVisible(),
+          "Leave equal scrolling space and preserve the search target, navigation and appearance control.");
     window->resize(660, 480);
     waitForCards();
     check(window->width() == 660 && left.width() >= 146 && ready.width() >= 146 && done.width() >= 146,
