@@ -4,6 +4,7 @@
 #include <QList>
 #include <QString>
 
+#include <functional>
 #include <optional>
 
 namespace workbox::original_site {
@@ -38,5 +39,27 @@ QString canonicalUsername(const QString& username);
 // The browser filters by material owner before returning this wire reply.
 Snapshot decodeSnapshot(const QJsonObject& reply);
 QList<Task> activeTasks(const Snapshot& snapshot);
+
+// Single-operation fixture guard; it has no transport or persistent journal.
+class CopiedStartTrial {
+public:
+    using VerifyLocal = std::function<bool(const Account&, const Task&)>;
+    CopiedStartTrial() = default;
+    CopiedStartTrial(const CopiedStartTrial&) = delete;
+    CopiedStartTrial& operator=(const CopiedStartTrial&) = delete;
+    bool begin(const Snapshot& readyRead, const QString& taskId, const VerifyLocal& verifyLocal);
+    bool observe(const Snapshot& independentRead);
+
+private:
+    struct Intent {
+        QString username;
+        qint64 sessionVersion;
+        QString taskId;
+        QString title;
+        QString owner;
+    };
+    std::optional<Intent> intent_;
+    bool confirmed_{};
+};
 
 }  // namespace workbox::original_site

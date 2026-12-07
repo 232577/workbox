@@ -173,4 +173,64 @@ QList<Task> activeTasks(const Snapshot& snapshot)
     return active;
 }
 
+namespace {
+
+const Task* uniqueTask(const Snapshot& snapshot, const QString& id)
+{
+    if (!isSiteId(id)) {
+        return nullptr;
+    }
+    const Task* match = nullptr;
+    for (const auto& task : snapshot.tasks) {
+        if (task.id == id) {
+            if (match) {
+                return nullptr;
+            }
+            match = &task;
+        }
+    }
+    return match;
+}
+
+}  // namespace
+
+bool CopiedStartTrial::begin(const Snapshot& readyRead, const QString& taskId,
+                            const VerifyLocal& verifyLocal)
+{
+    if (intent_ || !readyRead.account || !verifyLocal) {
+        return false;
+    }
+    const auto& actor = *readyRead.account;
+    const auto username = canonicalUsername(actor.username);
+    const auto* item = uniqueTask(readyRead, taskId);
+    if (actor.role != Role::material || username.isEmpty() || actor.version < 0 ||
+            !item || item->stage != Stage::ready || item->rawStatus != QStringLiteral("待制作") ||
+            item->title.trimmed().isEmpty() || item->owner.trimmed().isEmpty() ||
+            item->revision != observedRevision(*item, username) || !verifyLocal(actor, *item)) {
+        return false;
+    }
+    // Consume the one mock dispatch before the caller can attempt it. A lost
+    // response may be reconciled by reads but cannot mint a new dispatch.
+    intent_ = Intent{username, actor.version, item->id, item->title, item->owner};
+    return true;
+}
+
+bool CopiedStartTrial::observe(const Snapshot& independentRead)
+{
+    if (!intent_ || confirmed_ || !independentRead.account) {
+        return false;
+    }
+    const auto& actor = *independentRead.account;
+    if (actor.role != Role::material || actor.version != intent_->sessionVersion ||
+            canonicalUsername(actor.username) != intent_->username) {
+        return false;
+    }
+    const auto* item = uniqueTask(independentRead, intent_->taskId);
+    confirmed_ = item && item->stage == Stage::working &&
+            item->rawStatus == QStringLiteral("进行中") &&
+            item->title == intent_->title && item->owner == intent_->owner &&
+            item->revision == observedRevision(*item, intent_->username);
+    return confirmed_;
+}
+
 }  // namespace workbox::original_site

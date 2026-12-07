@@ -129,6 +129,50 @@ void validateEmptyAndMalformedSnapshots()
     rejects(reply(account(), {badTitle}), "A malformed task title was accepted.");
 }
 
+void validateCopiedStartTrial()
+{
+    const auto ready = task(QStringLiteral("201"), QStringLiteral("待制作"));
+    const auto working = task(QStringLiteral("201"), QStringLiteral("进行中"));
+    const auto complete = task(QStringLiteral("201"), QStringLiteral("已完成"));
+    const auto read = [&](const QJsonObject& actor, const QJsonArray& rows) {
+        return decodeSnapshot(reply(actor, rows));
+    };
+    const auto before = read(account(), {ready});
+    const auto pinned = before.tasks.first();
+    auto revised = ready;
+    revised.insert(QStringLiteral("updated"), QStringLiteral("2026-11-26T12:05:00+08:00"));
+    auto newSession = account();
+    newSession.insert(QStringLiteral("version"), 4);
+    int requests = 0;
+    const auto localProof = [&pinned](const Account& actor, const Task& row) {
+        return canonicalUsername(actor.username) == QStringLiteral("fixture")
+                && row.id == pinned.id && row.title == pinned.title && row.revision == pinned.revision;
+    };
+    const auto send = [&](CopiedStartTrial& trial, const Snapshot& seen) {
+        if (trial.begin(seen, pinned.id, localProof)) { ++requests; }
+    };
+    CopiedStartTrial trial;
+    send(trial, read(account(QStringLiteral("other")), {ready}));
+    send(trial, read(account(), {revised}));
+    send(trial, read(account(), {working}));
+    send(trial, read(account(), {task(QStringLiteral("202"), QStringLiteral("待制作"))}));
+    require(requests == 0, "Unbound, stale, non-ready or same-title other task may not start.");
+    send(trial, before);
+    send(trial, before);
+    require(requests == 1, "An exact ready task must grant one send, never a duplicate.");
+    require(!trial.observe(read(account(), {ready})), "Unchanged status is not a readback receipt.");
+    send(trial, before);
+    require(requests == 1, "An uncertain result must not permit a resend.");
+    require(!trial.observe(read(newSession, {working})), "A switched session cannot confirm a pending send.");
+    require(!trial.observe(read(account(), {complete})), "A completed task is not a start receipt.");
+    auto renamed = working;
+    renamed.insert(QStringLiteral("title"), QStringLiteral("另一匿名项目"));
+    require(!trial.observe(read(account(), {renamed})), "The changed title is not an exact readback.");
+    require(trial.observe(read(account(), {working})), "An independently read matching working task confirms.");
+    send(trial, before);
+    require(requests == 1, "A confirmed request stays terminal.");
+}
+
 }  // namespace
 
 int main()
@@ -136,6 +180,7 @@ int main()
     try {
         validateSnapshot();
         validateEmptyAndMalformedSnapshots();
+        validateCopiedStartTrial();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
