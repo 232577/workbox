@@ -1,0 +1,87 @@
+"""Join actual ProjectStore preflight to an isolated HTTP mock; never load production data."""
+from contextlib import closing
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests'))
+from create_fixture import create_fixture
+
+TASK = {'id':'201','title':'Anonymous facade survey','owner':'fixture-a','updated':'fixture-2','status':'待制作'}
+ACTOR = {'username':'fixture-a','name':'匿名材料账号','role':'材料','version':1}
+
+
+def exercise(executable, case, expected, writes):
+    stage = TASK['status']
+    seen = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*_):
+            pass
+
+        def emit(self,status,body):
+            data=json.dumps(body,ensure_ascii=False).encode('utf8')
+            self.send_response(status)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            assert self.path=='/fixture/copy-snapshot'
+            assert self.headers['X-WorkBox-Test-Scope']=='anonymous-copy-start-v1'
+            actor = {**ACTOR,'username':'fixture-b'} if case=='wrong-account' else ACTOR
+            self.emit(200,{'account':actor,'rows':[{**TASK,'status':stage}]})
+
+        def do_POST(self):
+            nonlocal stage
+            assert self.path=='/fixture/start-material'
+            assert self.headers['X-WorkBox-Test-Scope']=='anonymous-copy-start-v1'
+            body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            assert body=={'task':'201','account':'fixture-a'}
+            seen.append(body)
+            if case=='lost-applied':
+                stage='进行中'
+            self.emit(503,{})
+
+    with TemporaryDirectory(prefix='wb-copystart-') as folder, ThreadingHTTPServer(('127.0.0.1',0),Handler) as server:
+        root=Path(folder).resolve(strict=True)
+        source=root/'fixture.sqlite3'
+        create_fixture(source)
+        digest = sha256(json.dumps(['201',TASK['title'],'fixture-a','fixture-a',TASK['updated'],TASK['status']],
+                                  ensure_ascii=False).encode('utf8')).hexdigest()
+        with closing(sqlite3.connect(source)) as db,db:
+            db.execute('INSERT INTO original_site_bindings (account_username,task_id,project_id,title,revision,stage) VALUES (?,?,?,?,?,?)',
+                       ('fixture-a','201',2,TASK['title'],'observed-'+('0'*64 if case=='stale-binding' else digest),'待制作'))
+        baseline=sha256(source.read_bytes()).hexdigest()
+        thread=Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        env={**os.environ,**dict.fromkeys(('TEMP','TMP','TMPDIR'),str(root.parent))}
+        try:
+            for answer in expected:
+                run=subprocess.run([executable,str(root),str(server.server_port)],env=env,capture_output=True,timeout=5,check=True)
+                assert run.stdout.decode().strip()==answer, (case,run,seen)
+            assert len(seen)==writes, (case,seen)
+            assert sha256(source.read_bytes()).hexdigest()==baseline
+            assert (root/'anonymous-copy-start.db').exists()==bool(writes)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__=='__main__':
+    tool=Path(sys.argv[1]).resolve(strict=True)
+    for name,answers,writes in (
+        ('lost-applied',('verified','already-working'),1),
+        ('lost-unchanged',('pending','pending'),1),
+        ('stale-binding',('refused','refused'),0),
+        ('wrong-account',('refused','refused'),0),
+    ):
+        exercise(tool,name,answers,writes)
+    print('Actual ProjectStore and independent loopback readback passed; one start, no completion.')

@@ -267,6 +267,17 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_copied_site_start_restart.py"
                     "$<TARGET_FILE:original_site_snapshot_test>")
         set_tests_properties(cpp_copied_site_start_restart_mock PROPERTIES TIMEOUT 20)
+        add_executable(native_copy_start_loopback experiments/native_copy_start_loopback.cpp)
+        target_link_libraries(native_copy_start_loopback PRIVATE workbox_original_site_snapshot workbox_project_store Qt6::Network)
+        if(WIN32)
+            target_link_libraries(native_copy_start_loopback PRIVATE winsqlite3)
+        else()
+            target_link_libraries(native_copy_start_loopback PRIVATE SQLite::SQLite3)
+        endif()
+        add_test(NAME cpp_copied_site_start_loopback
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_copy_start_loopback.py"
+                "$<TARGET_FILE:native_copy_start_loopback>")
+        set_tests_properties(cpp_copied_site_start_loopback PROPERTIES TIMEOUT 35)
         add_executable(original_site_status_trial experiments/original_site_status_trial.cpp)
         target_link_libraries(original_site_status_trial PRIVATE Qt6::Core Qt6::Network)
         add_test(NAME cpp_original_site_status_trial
