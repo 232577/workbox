@@ -77,6 +77,46 @@ def test_single_click_selects_and_double_click_opens_inline_details(board_panel)
     assert lanes[1].rows[ids['匿名待交付项目']].hasFocus()
 
 
+@pytest.mark.parametrize('width', [660, 904])
+@pytest.mark.parametrize('existing_notice', ['', '这是家已确认提交。匿名项目'])
+def test_delivery_queue_indicator_does_not_move_board(board_panel, monkeypatch, width, existing_notice):
+    panel, ids = board_panel
+    panel.resize(width, 637)
+    panel.show_notice(existing_notice)
+    app = QApplication.instance()
+    app.processEvents()
+    board = panel.project_board
+    pid = ids['匿名待交付项目']
+    card = board.lanes['待交付'].rows[pid]
+    QTest.mouseClick(card, Qt.LeftButton)
+    app.processEvents()
+    app.processEvents()
+    def positions():
+        return (board.mapTo(panel, QPoint()).y(), board.height(),
+                card.mapTo(panel, QPoint()).y(), panel.select_all_button.mapTo(panel, QPoint()).y())
+    expected = positions()
+    details = []
+    monkeypatch.setattr('workbox.desktop.compact_ui.QMessageBox.exec',
+                        lambda self: details.append(self.detailedText()))
+    for pending, failures in ((frozenset({pid}), ()),
+                              (frozenset({pid}), ('匿名项目：工作文件暂不可读',)),
+                              (frozenset(), ('匿名项目：工作文件暂不可读',)),
+                              (frozenset(), ())):
+        panel.set_delivery_queue_state(True, pending, failures)
+        app.processEvents()
+        assert positions() == expected
+        assert card.isChecked()
+        status = panel.delivery_queue_status
+        assert status.isVisible() == bool(pending or failures)
+        assert status.isEnabled() == bool(failures)
+        if failures:
+            assert '工作文件暂不可读' in status.toolTip()
+            QTest.mouseClick(status, Qt.LeftButton)
+            assert details[-1] == failures[0]
+        if pending or failures:
+            assert status.parentWidget() is panel.footer_surface
+
+
 def test_copy_only_requests_start_for_pending_selected_cards(board_panel):
     panel, ids = board_panel
     panel.project_board.select_all()

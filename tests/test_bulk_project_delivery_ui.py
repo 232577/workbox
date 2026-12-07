@@ -3,7 +3,7 @@ from pathlib import Path
 from threading import Event
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from workbox.desktop.desktop_controller import FloatingController
@@ -157,16 +157,28 @@ def test_delivery_can_queue_other_projects_and_continues_after_failure(prepared_
 
     monkeypatch.setattr(service, 'confirm_delivery', confirm)
     controller.panel.show_project_board()
+    controller.panel.resize(904, 637)
+    QApplication.processEvents()
+    QApplication.processEvents()
     monkeypatch.setattr(controller.panel, '_refresh_other_views', record_other_views)
-    actions = controller.panel.project_board.lanes['待交付'].actions
+    board = controller.panel.project_board
+    def board_geometry():
+        return board.mapTo(controller.panel, QPoint()), board.size()
+    before = board_geometry()
+    actions = board.lanes['待交付'].actions
     try:
         actions[first].click()
         assert entered.wait(3)
+        QApplication.processEvents()
+        assert board_geometry() == before
+        assert controller.panel.delivery_queue_status.isVisible()
         assert not actions[first].isEnabled() and actions[first].text() == '排队中'
         assert actions[second].isEnabled()
         actions[first].click()
         actions[second].click()
         assert len(controller.queue) == 1
+        QApplication.processEvents()
+        assert board_geometry() == before
         assert controller.panel.open_board_project(third)
         actions[third].click()
         assert len(controller.queue) == 2
