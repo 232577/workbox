@@ -19,6 +19,7 @@ namespace workbox::prototype {
 
 enum class Status { pending, active, ready, delivered };
 enum class SyncState { absent, pending, applied, review };
+enum class SiteBoardVisibility { local, currentTask, otherAccount, noVerifiedList, missingTask, unresolvedBinding };
 
 struct OriginalSiteBinding {
     std::string taskId;
@@ -116,6 +117,10 @@ public:
                                 std::optional<Status> status = std::nullopt,
                                 bool archivedOnly = false,
                                 std::optional<std::int64_t> receiptId = std::nullopt) const;
+    // Diagnostic classification only. The caller must have independently verified the account
+    // and whether its snapshot covers the entire relevant work list.
+    SiteBoardVisibility siteBoardVisibility(std::int64_t projectId, std::string_view account,
+                                            bool complete, std::span<const std::string_view> taskIds) const;
     // Registered metadata only; no directory discovery, file open or extraction.
     RegisteredMaterials listRegisteredMaterials(std::int64_t projectId) const;
     // Read-only preflight inside an explicitly allowed folder; never extracts nor confirms a delivery.

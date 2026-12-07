@@ -677,6 +677,46 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
     return result;
 }
 
+SiteBoardVisibility ProjectStore::siteBoardVisibility(std::int64_t projectId, std::string_view account,
+                                                       bool complete, std::span<const std::string_view> taskIds) const {
+    using Decision = SiteBoardVisibility;
+    try {
+        const auto binding = originalSiteBindings_.find(projectId);
+        if (binding != originalSiteBindings_.end()) {
+            if (account.empty()) return Decision::noVerifiedList;
+            if (binding->second.accountUsername != account) return Decision::otherAccount;
+            if (!complete) return Decision::noVerifiedList;
+            if (std::find(taskIds.begin(), taskIds.end(), binding->second.taskId) == taskIds.end()) {
+                return Decision::missingTask;
+            }
+            Statement active(connection_.get(),
+                "SELECT available FROM original_site_active_projects WHERE active_project_id=?");
+            active.bind(1, projectId);
+            return active.next() && active.integer(0) == 1 ? Decision::currentTask : Decision::unresolvedBinding;
+        }
+        Statement project(connection_.get(), "SELECT 1 FROM projects WHERE id=?");
+        project.bind(1, projectId);
+        if (!project.next()) return Decision::unresolvedBinding;
+        Statement canonical(connection_.get(),
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='project_canonical'");
+        const bool hasCanonical = canonical.next();
+        for (const char* table : {"original_site_bindings", "site_task_project_links"}) {
+            Statement exists(connection_.get(), "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+            exists.bind(1, table);
+            if (!exists.next()) continue;
+            const std::string sql = std::string("SELECT 1 FROM ") + table + " site " + (hasCanonical
+                ? "LEFT JOIN project_canonical c ON c.project_id=site.project_id WHERE COALESCE(c.canonical_id,site.project_id)=?"
+                : "WHERE site.project_id=?");
+            Statement link(connection_.get(), sql);
+            link.bind(1, projectId);
+            if (link.next()) return Decision::unresolvedBinding;
+        }
+        return Decision::local;
+    } catch (const std::runtime_error&) {
+        return Decision::unresolvedBinding;
+    }
+}
+
 ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,
                                                     const std::filesystem::path& allowedRoot) const {
     using State = ZipDeliverySourceState;

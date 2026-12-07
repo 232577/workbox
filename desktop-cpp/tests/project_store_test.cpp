@@ -73,11 +73,27 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
           "The canonical project must inherit its one unambiguous source binding.");
     check(!projects.projects[0].originalSiteBinding && !projects.projects[4].originalSiteBinding,
           "An unbound project or a project with a conflicting legacy link must show no binding.");
+    using SiteBoardVisibility = workbox::prototype::SiteBoardVisibility;
+    const std::array<std::string_view, 1> currentTasks{"202"};
+    check(store.siteBoardVisibility(2,"fixture-material",true,currentTasks)==SiteBoardVisibility::local,
+          "A local-only project must remain outside remote-account filtering.");
+    check(store.siteBoardVisibility(3,"fixture-material",true,currentTasks)==SiteBoardVisibility::currentTask,
+          "The current verified account and exact task should reveal its own row.");
+    check(store.siteBoardVisibility(3,"fixture-merged",true,currentTasks)==SiteBoardVisibility::otherAccount,
+          "IDs shared or supplied by another account may never reveal the old account's row.");
+    check(store.siteBoardVisibility(3,"fixture-material",false,{})==SiteBoardVisibility::noVerifiedList &&
+          store.siteBoardVisibility(3,"fixture-material",true,{})==SiteBoardVisibility::missingTask,
+          "A partial or failed list must not be reported as a deleted task.");
+    check(store.siteBoardVisibility(4,"fixture-material",true,currentTasks)==SiteBoardVisibility::unresolvedBinding,
+          "Conflicting source links must not be reclassified as local projects.");
     const auto legacyProjects = ProjectStore(legacy).listProjects();
     check(projectIds(legacyProjects) == projectIds(projects) &&
               std::none_of(legacyProjects.projects.begin(), legacyProjects.projects.end(),
                            [](const auto& row) { return row.originalSiteBinding.has_value(); }),
           "An older database without the binding view must retain rows without implying any binding.");
+    check(ProjectStore(legacy).siteBoardVisibility(3,"fixture-material",true,currentTasks)==
+              SiteBoardVisibility::unresolvedBinding,
+          "A legacy site-origin row without a verified binding is not a local-only project.");
     check(projectIds(store.listProjects("  aLpHa  ")) == std::vector<Id>{1},
           "Project-name search must trim and ignore ASCII case.");
     check(projectIds(store.listProjects("%")) == std::vector<Id>{2},
