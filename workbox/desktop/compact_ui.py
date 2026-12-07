@@ -337,11 +337,13 @@ class CompactPanel(DropSurface, QWidget):
     delivery_linkage_retry_requested = Signal(int, str)
     board_file_drag_requested = Signal(int, object)
     site_delivery_sync_requested = Signal(int, str)
+    site_start_sync_requested = Signal(int)
     history_archive_requested = Signal(int, int)
     rename_requested = Signal(int, str)
     project_change_preview_requested = Signal(object, object)
     project_change_requested = Signal(object)
     bulk_requested = Signal(object, object)
+    copied_pending_projects = Signal(object)
     bulk_delivery_requested = Signal(object)
     delete_requested = Signal(int)
     bulk_delete_requested = Signal(object)
@@ -930,7 +932,8 @@ class CompactPanel(DropSurface, QWidget):
         self.tabs.addTab(projects, '项目')
         zips = QWidget()
         zl = QVBoxLayout(zips)
-        zl.setContentsMargins(16, 16, 16, 12)
+        zl.setContentsMargins(12, 8, 12, 8)
+        zl.setSpacing(5)
         self.unmatched = QCheckBox('只看待关联 ZIP')
         zip_head = QHBoxLayout()
         zip_head.addWidget(self.unmatched)
@@ -967,7 +970,8 @@ class CompactPanel(DropSurface, QWidget):
         self.tabs.addTab(zips, 'ZIP 库')
         pending = QWidget()
         rl = QVBoxLayout(pending)
-        rl.setContentsMargins(16, 16, 16, 12)
+        rl.setContentsMargins(12, 8, 12, 8)
+        rl.setSpacing(5)
         self.review_empty = label('没有待核对的消息。', 'subtle')
         rl.addWidget(self.review_empty)
         self.receipt_list = WorkbenchListWidget()
@@ -1419,9 +1423,14 @@ class CompactPanel(DropSurface, QWidget):
             self.project_list.clearSelection()
 
     def copy_board_project_names(self):
-        names = [self._project_rows[pid]['name'] for pid in self.project_board.selected_ids]
+        rows = [self._project_rows[pid] for pid in self.project_board.selected_ids
+                if pid in self._project_rows]
+        names = [row['name'] for row in rows]
         if names:
             QApplication.clipboard().setText('\n'.join(names))
+            pending = tuple(row['id'] for row in rows if row['status'] == '待开发')
+            if pending:
+                self.copied_pending_projects.emit(pending)
 
     def project_export_ids(self, *, checked=False):
         if checked:
@@ -2126,6 +2135,10 @@ class CompactPanel(DropSurface, QWidget):
                        and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason')))
         delivery.setToolTip('选择归档项目工作文件，或明确指定一个 ZIP 版本；首次交付计入当天统计，补交只保留记录。')
         original_task_id = project.get('original_task_id')
+        if not batch_ids and editable and project['status'] == '开发中' and original_task_id:
+            action = add(menu, '补同步开工到这是家',
+                         lambda: self.site_start_sync_requested.emit(project_id))
+            action.setToolTip('只核对该项目是否进行中；不会提交交付或重发结果不明的开工请求。')
         if not batch_ids and editable and project['status'] == '已交付' and original_task_id:
             add(menu, '补同步到这是家…',
                 lambda: self.site_delivery_sync_requested.emit(project_id, original_task_id))
@@ -2768,15 +2781,15 @@ class CompactPanel(DropSurface, QWidget):
         density_changed = self.property('dense') != compact
         self.setProperty('dense', compact)
         self.document_pane.set_compact(compact)
-        self.header_surface.layout().setContentsMargins(10 if compact else 18, 8 if compact else 10,
-                                                       10 if compact else 18, 8 if compact else 10)
+        self.header_surface.layout().setContentsMargins(10 if compact else 14, 4 if compact else 6,
+                                                       10 if compact else 14, 4 if compact else 6)
         self.search.setMinimumHeight(28 if compact else 32)
         self.urgent_filter.setText('加急' if narrow else '只看加急')
-        self.project_page_layout.setContentsMargins(8 if compact else 14, 8 if compact else 12,
-                                                   8 if compact else 14, 6 if compact else 10)
-        self.project_page_layout.setSpacing(4 if compact else 8)
-        self.project_card_layout.setContentsMargins(0, 0, 6 if compact else 12, 0)
-        self.project_card_layout.setSpacing(2 if compact else 8)
+        self.project_page_layout.setContentsMargins(8 if compact else 12, 4 if compact else 6,
+                                                   8 if compact else 12, 4 if compact else 6)
+        self.project_page_layout.setSpacing(3 if compact else 5)
+        self.project_card_layout.setContentsMargins(0, 0, 6 if compact else 8, 0)
+        self.project_card_layout.setSpacing(2 if compact else 5)
         self.project_scope_tools.layout().setSpacing(0 if compact else 4)
         self.document_card_layout.setContentsMargins(8 if compact else 14, 4 if compact else 8,
                                                      8 if compact else 14, 4 if compact else 8)

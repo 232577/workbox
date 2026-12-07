@@ -210,6 +210,58 @@ def _complete(gateway, actor, ledger, prior, current, read, check_accounts, *, p
     return completed if completed.task.stage is Stage.COMPLETED else None
 
 
+def start_copied_site(gateway, actor, task, journal, check_account, *, check_local):
+    """Advance one copied task only to Working, using the dedicated start journal."""
+    if actor.role != 'material' or task.stage is not Stage.READY or not callable(check_local):
+        raise GatewayError('只能开始已确认归属的待制作任务。')
+
+    def require_local():
+        if check_local() is not True:
+            raise GatewayError('本机项目绑定已变化，未执行开工。')
+
+    def read():
+        check_account()
+        current = gateway.read_material_task(actor, task)
+        _require_same_task(task, current, actor)
+        return current
+
+    require_local()
+    current = read()
+    digest = sha256(('copy-start:' + task.revision).encode('utf-8')).hexdigest()
+    ledger = _Ledger(journal, gateway.base_url, actor, current, digest)
+    prior = ledger.current()
+    if prior is not None:
+        if prior.phase == 'working' and current.stage is Stage.WORKING and prior.revision == current.revision:
+            require_local()
+            return current
+        # An uncertain start must never trigger another write, even after restart.
+        if (prior.phase == 'start_pending' and _round(task) and current.stage is Stage.WORKING
+                and current.revision != prior.revision
+                and ledger.change(prior, _Attempt('working', current.revision))):
+            require_local()
+            return current
+        return None
+    if current != task:
+        raise GatewayError(_CONFLICT)
+
+    start = partial(gateway.start_verified, personal=True, check_local=check_local)
+    observed = _write(ledger, None, task, 'start', start, actor, check_account, read, require_local)
+    if observed is None:
+        return None
+    final = read()
+    require_local()
+    return final if final == observed.task and final.stage is Stage.WORKING else None
+
+
+def pending_copy_start(journal, origin, actor, task):
+    """Prevent a delivery from resending a start while its earlier receipt is uncertain."""
+    with closing(journal._open()) as db:
+        row = db.execute('''SELECT 1 FROM toolbox_site_operations
+            WHERE origin=? AND actor=? AND task=? AND phase='start_pending' LIMIT 1''',
+            (origin.rstrip('/'), site_account(actor.username), task.id)).fetchone()
+        return row is not None
+
+
 def submit_personal_site(gateway, actor, task, delivery_id, journal, check_account, *, verify_only=False,
                          check_local=None, round_id=1, resume_working=False):
     """Use a committed local delivery event as the durable request binding."""

@@ -261,6 +261,7 @@ class FloatingController(QObject):
         self.panel.project_change_preview_requested.connect(self.preview_project_change)
         self.panel.project_change_requested.connect(self.apply_project_change)
         self.panel.bulk_requested.connect(self.update_projects)
+        self.panel.copied_pending_projects.connect(self.start_copied_projects)
         self.panel.bulk_delivery_requested.connect(self.deliver_projects)
         self.panel.delete_requested.connect(lambda pid: self.set_project_deleted(pid, True))
         self.panel.bulk_delete_requested.connect(self.delete_projects)
@@ -275,6 +276,7 @@ class FloatingController(QObject):
         self.panel.delivery_linkage_save_requested.connect(self.save_delivery_linkage)
         self.panel.delivery_linkage_retry_requested.connect(self.retry_delivery_linkage)
         self.panel.site_delivery_sync_requested.connect(self.request_site_delivery_sync)
+        self.panel.site_start_sync_requested.connect(self.request_site_start_sync)
         self.panel.history_archive_requested.connect(lambda pid, fid: self.enqueue(
             '移入历史文稿',
             lambda **kw: self.service.archive_work_file(pid, fid, confirmed=True, **kw)))
@@ -378,6 +380,27 @@ class FloatingController(QObject):
         else:
             self.notify(f'已将 {count} 个项目设为「{status}」。', kind='page-success')
 
+    def start_copied_projects(self, project_ids):
+        ids = tuple(project_ids)
+
+        def complete(worker):
+            if self.closed or self.quitting or worker.cancelled:
+                return
+            if worker.error:
+                self.notify('已复制名称，但未能更新本机状态。' + worker.error)
+            elif worker.result:
+                self.refresh(project_only=True)
+                self.notify(f'已复制名称，{len(worker.result)} 项在本机标为开发中。', kind='page-success')
+                if self.personal_site is not None:
+                    self.personal_site.queue_copied_starts(worker.result)
+                else:
+                    self.notify('本机已开工，网页未同步。请先连接这是家的材料账号。')
+
+        queued = self.enqueue('更新所复制项目的状态', lambda **_: self.service.db.start_copied_projects(ids),
+                              silent=True, on_complete=complete)
+        if not queued and not self.closed and not self.quitting:
+            self.notify('已复制名称，但未更新本机状态。请解除当前阻塞后重新复制。')
+
     def _connect_personal_site(self, site):
         from workbox.desktop.personal_site_workspace import PersonalSiteWorkspace
         self.personal_site = PersonalSiteWorkspace(self, site)
@@ -391,6 +414,16 @@ class FloatingController(QObject):
             return
         self.panel.open_team_delivery()
         self.notify('请在团队交件登录「这是家」材料账号并刷新任务，再对该项目补同步。')
+
+    def request_site_start_sync(self, project_id):
+        if self.closed or self.quitting:
+            return
+        self.panel.activate_personal_site_workspace()
+        if self.personal_site is not None and self.personal_site.site.current_personal_snapshot() is not None:
+            self.personal_site.queue_copied_starts((project_id,))
+            return
+        self.panel.open_team_delivery()
+        self.notify('请登录这是家材料账号并刷新，再使用「补同步开工到这是家」。')
 
     def _can_queue_delivery(self):
         if (self.closed or self.quitting or self.storage_blocked or self.choosing_intake

@@ -682,6 +682,25 @@ def test_verified_working_after_lost_start_receipt_allows_one_complete_but_no_st
                                 ('/api/complete-material', {'ids': [201]})]
 
 
+def test_copy_start_qt_browser_posts_only_the_selected_task_and_reads_working(site, tmp_path):
+    from workbox.team_delivery.office_handoff import HandoffLog
+    from workbox.team_delivery.site_attempt import start_copied_site
+
+    session, gateway, worker = open_site(site)
+    session.set_personal_writes_enabled(True)
+    snapshot = execute(worker, gateway.snapshot)
+    task = snapshot.tasks[0]
+    journal = HandoffLog(tmp_path / 'copy-start.sqlite')
+
+    def start():
+        return execute(worker, start_copied_site, gateway, snapshot.account, task, journal,
+                       lambda: None, check_local=lambda: True)
+
+    assert start().stage is Stage.WORKING
+    assert start().stage is Stage.WORKING
+    assert writes(site[5]) == [('/api/start-material', {'ids': [201]})]
+
+
 def test_personal_recovery_from_lost_start_rechecks_claim_at_qt_egress(site, tmp_path):
     from workbox.team_delivery.office_handoff import HandoffLog
     from workbox.team_delivery.site_attempt import submit_personal_site

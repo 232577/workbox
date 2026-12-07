@@ -117,6 +117,81 @@ def test_single_click_selects_and_double_click_opens_inline_details(board_panel)
     assert lanes[1].rows[ids['匿名待交付项目']].hasFocus()
 
 
+@pytest.mark.parametrize('width', [660, 904])
+@pytest.mark.parametrize('existing_notice', ['', '这是家已确认提交。匿名项目'])
+def test_delivery_queue_indicator_does_not_move_board(board_panel, monkeypatch, width, existing_notice):
+    panel, ids = board_panel
+    panel.resize(width, 637)
+    panel.show_notice(existing_notice)
+    app = QApplication.instance()
+    app.processEvents()
+    board = panel.project_board
+    pid = ids['匿名待交付项目']
+    card = board.lanes['待交付'].rows[pid]
+    QTest.mouseClick(card, Qt.LeftButton)
+    app.processEvents()
+    app.processEvents()
+    def positions():
+        return (board.mapTo(panel, QPoint()).y(), board.height(),
+                card.mapTo(panel, QPoint()).y(), panel.select_all_button.mapTo(panel, QPoint()).y())
+    expected = positions()
+    details = []
+    monkeypatch.setattr('workbox.desktop.compact_ui.QMessageBox.exec',
+                        lambda self: details.append(self.detailedText()))
+    for pending, failures in ((frozenset({pid}), ()),
+                              (frozenset({pid}), ('匿名项目：工作文件暂不可读',)),
+                              (frozenset(), ('匿名项目：工作文件暂不可读',)),
+                              (frozenset(), ())):
+        panel.set_delivery_queue_state(True, pending, failures)
+        app.processEvents()
+        assert positions() == expected
+        assert card.isChecked()
+        status = panel.delivery_queue_status
+        assert status.isVisible() == bool(pending or failures)
+        assert status.isEnabled() == bool(failures)
+        if failures:
+            assert '工作文件暂不可读' in status.toolTip()
+            QTest.mouseClick(status, Qt.LeftButton)
+            assert details[-1] == failures[0]
+        if pending or failures:
+            assert status.parentWidget() is panel.footer_surface
+
+
+def test_copy_only_requests_start_for_pending_selected_cards(board_panel):
+    panel, ids = board_panel
+    panel.project_board.select_all()
+    requested = QSignalSpy(panel.copied_pending_projects)
+    panel.copy_board_project_names()
+    assert requested.count() == 1
+    assert requested.at(0)[0] == (ids['匿名批次待开发项目'],)
+    assert set(QApplication.clipboard().text().splitlines()) == set(ids)
+
+
+def test_copy_start_is_idempotent_and_checks_live_local_status(board_panel):
+    panel, ids = board_panel
+    db = panel.service.db
+    target = ids['匿名批次待开发项目']
+    assert db.start_copied_projects(tuple(ids.values())) == (target,)
+    assert db.start_copied_projects(tuple(ids.values())) == ()
+    rows = {row['id']: row['status'] for row in panel.service.list_projects()}
+    assert rows[target] == '开发中'
+    assert rows[ids['匿名待交付项目']] == '待交付'
+    assert rows[ids['匿名已交付项目']] == '已交付'
+
+
+def test_compacted_board_chrome_keeps_status_and_controls_visible(board_panel):
+    panel, _ = board_panel
+    panel.resize(910, 650)
+    panel.show_notice('状态已更新')
+    QApplication.processEvents()
+    assert panel.project_page_layout.contentsMargins().top() <= 6
+    assert panel.project_page_layout.spacing() <= 5
+    assert panel.notice.isVisible()
+    assert panel.search.isVisible() and panel.search.height() >= 32
+    assert panel.select_all_button.isVisible() and panel.project_export_button.isVisible()
+    assert all(lane.isVisible() for lane in panel.project_board.lanes.values())
+
+
 def test_return_opens_the_focused_card_and_space_selects_it(board_panel):
     panel, ids = board_panel
     project_id = ids['匿名待交付项目']

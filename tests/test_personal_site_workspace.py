@@ -35,6 +35,40 @@ def test_original_site_only_enables_local_intake_without_an_office_or_shared_dir
         app.processEvents()
 
 
+def test_copy_start_queue_checks_exact_project_and_skips_changed_account():
+    from threading import Event
+    from types import SimpleNamespace
+
+    from workbox.desktop.personal_site_workspace import PersonalSiteWorkspace
+
+    actor = Account('site-1', '材料甲', 'material', 's1', 'a')
+    other = Account('site-2', '材料乙', 'material', 's2', 'b')
+    intended = Task('55', '同名项目', actor.id, Stage.READY, 'r1')
+    unrelated = Task('56', '同名项目', other.id, Stage.READY, 'r1')
+    stale, permits = Event(), []
+    state = {'status': '开发中', 'match': 7}
+    scope = SimpleNamespace(
+        _start_queue={9: (other, unrelated, '开发中'), 7: (actor, intended, '开发中')}, _start_in_flight=None,
+        _superseded=stale, _message=lambda *_: None,
+        projects=SimpleNamespace(binding_for_task=lambda *_: state['match']),
+        desktop=SimpleNamespace(service=SimpleNamespace(get_project=lambda _: state)),
+        site=SimpleNamespace(start_personal_task=lambda a,t,check: permits.append((a,t,check)) or True),
+    )
+    assert PersonalSiteWorkspace._wake_copied_start(scope, Snapshot(actor, (intended,)))
+    assert not scope._start_queue and scope._start_in_flight == (actor, intended)
+    assert [(a,t) for a,t,_ in permits] == [(actor,intended)]
+    check = permits[0][2]
+    assert check()
+    state['match'] = 9
+    assert not check()
+    state['match'] = 7
+    state['status'] = '待交付'
+    assert not check()
+    state['status'] = '开发中'
+    stale.set()
+    assert not check()
+
+
 def test_personal_workspace_connects_through_the_normal_team_entry(tmp_path, monkeypatch):
     from workbox.desktop.desktop_controller import FloatingController
     from workbox.desktop.desktop_service import DesktopService

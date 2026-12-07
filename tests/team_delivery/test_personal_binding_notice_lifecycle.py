@@ -122,6 +122,7 @@ def test_supplemental_site_sync_uses_selected_existing_delivery(binding_desktop,
     account = Account('material-session', '匿名材料账号', 'material', 'material-browser', 'material')
     task = Task('624', title, account.id, Stage.READY, 'revision-624')
     other = Task('641', '匿名其他任务', account.id, Stage.READY, 'revision-641')
+    service.capture_message(other.title, '匿名既有其他项目批次')
     publish(Snapshot(account, (task, other)))
     workspace = desktop.personal_site
     assert not workspace.projects.pending(account)
@@ -210,12 +211,12 @@ def test_old_snapshot_error_after_account_switch_does_not_block_new_sync(persona
     sync = desktop.service.sync_personal_site_snapshot
     old_started, release_old = Event(), Event()
 
-    def sync_or_fail(snapshot):
+    def sync_or_fail(snapshot, **options):
         if snapshot.account == original.account:
             old_started.set()
             assert release_old.wait(8)
             raise RuntimeError('匿名旧会话同步失败。')
-        return sync(snapshot)
+        return sync(snapshot, **options)
 
     monkeypatch.setattr(desktop.service, 'sync_personal_site_snapshot', sync_or_fail)
     refreshed = replace(original, tasks=(replace(original.tasks[0], revision='old-refresh'),))

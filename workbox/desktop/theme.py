@@ -192,7 +192,7 @@ QLabel#brand { font-size: 24px; font-weight: 700; }
 QLabel#brandName { font-size: 18px; font-weight: 700; }
 QLabel#brandMark { background: %(accent)s; color: %(accent_text)s; font-size: 27px; font-weight: 700; border-radius: 8px; }
 QLabel#count, QLabel#emptyTitle { font-size: 22px; font-weight: 600; }
-QLabel#notice { color: %(ink)s; background: %(notice_bg)s; border: 1px solid %(border)s; border-radius: 8px; padding: 8px 10px; }
+QLabel#notice { color: %(ink)s; background: %(notice_bg)s; border: 1px solid %(border)s; border-radius: 6px; padding: 4px 8px; }
 QLabel#error { color: %(error)s; }
 QPushButton, QToolButton {
     color: %(ink)s; background: %(surface)s; border: 1px solid %(button_border)s;
@@ -437,7 +437,7 @@ QWidget#manager[dense="true"] QSpinBox, QWidget#manager[dense="true"] QDoubleSpi
 QWidget#manager[dense="true"] QDateTimeEdit[calendarPopup="true"] { padding: 4px 34px 4px 9px; min-height: 22px; }
 QWidget#manager[dense="true"] QTabBar::tab:top { padding: 6px 10px; font-size: 13px; }
 QWidget#manager[dense="true"] QLabel#title, QWidget#manager[dense="true"] QLabel#sectionTitle { font-size: 15px; }
-QWidget#manager[dense="true"] QLabel#notice { padding: 5px 8px; font-size: 12px; }
+QWidget#manager[dense="true"] QLabel#notice { padding: 3px 8px; font-size: 12px; }
 """ % c
     if role in ('feedback', 'bubble'):
         rules += ('\nQWidget#feedbackBubble { background: %(surface)s; color: %(ink)s; '

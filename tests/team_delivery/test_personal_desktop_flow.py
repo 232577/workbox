@@ -5,6 +5,7 @@ from time import monotonic, sleep
 import pytest
 from PySide6.QtCore import QMimeData, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDropEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 
 from anonymous_document import make_document
@@ -26,6 +27,95 @@ def until(predicate, seconds=15):
     assert predicate()
 
 
+@pytest.mark.parametrize('entry', ['copy', 'retry'])
+def test_start_copied_project_through_desktop_only_starts_its_mock_task(site, entry, tmp_path, monkeypatch):
+    browser, _, _, _, rows, history, _ = site
+    title = '匿名开工系统'
+    rows[0].update(id=55, name=title)
+    monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
+    service = DesktopService(tmp_path / 'data' / 'workbox.db')
+    # Existing local rows isolate copying/retrying from the first-intake trigger.
+    service.receive_text('1. ' + title + '\n2. ' + rows[1]['name'])
+    desktop = FloatingController(service, tray_enabled=False)
+    try:
+        assert desktop.start()
+        desktop.monitor_timer.stop()
+        desktop.panel.nav_team.click()
+        client = desktop.panel.team_controller
+        desktop.panel.team_page._login.click()
+        until(lambda: client.current_personal_snapshot() is not None, seconds=22)
+        install_completion_view(client._site_session.page)
+        until(lambda: len(service.list_projects()) == 2 and not desktop.busy)
+        project = next(p for p in service.list_projects() if p['original_task_id'] == '55')
+        pid = project['id']
+        assert project['status'] == '待开发'
+        assert not writes(history)
+        if entry == 'retry':
+            # This is the local state when the name was copied while disconnected.
+            assert service.db.start_copied_projects((pid,)) == (pid,)
+            desktop.refresh(project_only=True)
+        desktop.panel.nav_projects.click()
+        desktop.panel.show_project_board()
+        card = desktop.panel.project_board.lanes['待开发'].rows[pid]
+        if entry == 'copy':
+            QTest.mouseClick(card, Qt.LeftButton)
+            QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
+            assert QApplication.clipboard().text() == title
+        else:
+            menu = desktop.panel.project_context_menu(pid)
+            next(action for action in menu.actions() if action.text() == '补同步开工到这是家').trigger()
+        until(lambda: service.get_project(pid)['status'] == '开发中')
+        until(lambda: rows[0]['matStatus'] == '进行中')
+        until(lambda: '这是家已确认进行中' in desktop.panel.notice.toolTip())
+        assert rows[1]['matStatus'] == '待制作'
+        assert service.db.delivery_history()['event_count'] == 0
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+        card = desktop.panel.project_board.lanes['待开发'].rows[pid]
+        QTest.mouseClick(card, Qt.LeftButton)
+        QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
+        until(lambda: not desktop.busy)
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+    finally:
+        desktop.shutdown()
+
+
+def test_new_original_site_intake_starts_site_without_moving_local_card(site, tmp_path, monkeypatch):
+    browser, _, _, _, rows, history, _ = site
+    rows[0].update(id=55, name='匿名新收的项目')
+    rows[1].update(name='匿名既有待开发项目')
+    monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
+    service = DesktopService(tmp_path / 'data' / 'workbox.db')
+    previous_id, = service.capture_message(rows[1]['name'], '匿名历史批次')['project_ids']
+    desktop = FloatingController(service, tray_enabled=False)
+    try:
+        assert desktop.start()
+        desktop.monitor_timer.stop()
+        desktop.panel.nav_team.click()
+        client = desktop.panel.team_controller
+        desktop.panel.team_page._login.click()
+        until(lambda: client.current_personal_snapshot() is not None, seconds=22)
+        install_completion_view(client._site_session.page)
+        until(lambda: rows[0]['matStatus'] == '进行中', seconds=22)
+        until(lambda: '这是家已确认进行中' in desktop.panel.notice.toolTip())
+        project = next(p for p in service.list_projects() if p['original_task_id'] == '55')
+        assert service.get_project(project['id'])['status'] == '待开发'
+        assert service.get_project(previous_id)['status'] == '待开发' and rows[1]['matStatus'] == '待制作'
+        assert service.db.delivery_history()['event_count'] == 0
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+        desktop.panel.nav_projects.click()
+        desktop.panel.show_project_board()
+        card = desktop.panel.project_board.lanes['待开发'].rows[project['id']]
+        QTest.mouseClick(card, Qt.LeftButton)
+        QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
+        assert QApplication.clipboard().text() == rows[0]['name']
+        until(lambda: service.get_project(project['id'])['status'] == '开发中' and not desktop.busy)
+        desktop.personal_site.wake()
+        until(lambda: not desktop.busy)
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+    finally:
+        desktop.shutdown()
+
+
 @pytest.mark.parametrize('target', ['workspace', 'team'])
 @pytest.mark.parametrize(('number', 'version'), [('', ''), ('', 'V1.0'), ('1. ', '')],
                          ids=['exact', 'versionless-word', 'pasted-numbered-title'])
@@ -39,6 +129,10 @@ def test_drop_then_confirm_submits_only_the_bound_original_task(site, target, nu
         rows[1]['name'] = '2. 匿名第二资料平台'
         pasted_project_id, pasted_second_id = service.receive_text(
             rows[0]['name'] + rows[1]['name'])['project_ids']
+    else:
+        # Both projects already existed before the website snapshot in this delivery case.
+        for row in rows[:2]:
+            service.capture_message(row['name'], '匿名既有项目批次')
     desktop = FloatingController(service, tray_enabled=False)
     try:
         assert desktop.start()
@@ -123,6 +217,7 @@ def test_supplemental_sync_submits_only_existing_delivery_bound_after_archive(si
     monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
     service = DesktopService(tmp_path / 'data' / 'workbox.db')
     project_id, = service.receive_text(title)['project_ids']
+    service.capture_message(rows[1]['name'], '匿名既有其他项目批次')
     source = Path(service.workspaces.get_workspace(project_id)['path']) / (title + '.docx')
     make_document(source)
     original_bytes = source.read_bytes()
