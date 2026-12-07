@@ -7,6 +7,25 @@ from workbox.projects.project_urgency import board_urgency
 from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
 
 
+def test_snapshot_reports_only_new_waiting_projects_for_site_start(tmp_path):
+    service = DesktopService(tmp_path / 'intake.db')
+    account = Account('session', '匿名材料员', 'material', 'anonymous-browser', 'fixture-material')
+    eligible = Task('55', '新收待制作项目', account.id, Stage.READY, 'revision-a')
+    working = Task('56', '已开工项目', account.id, Stage.WORKING, 'revision-b')
+    linked = Task('57', '既有本地项目', account.id, Stage.READY, 'revision-c')
+    service.receive_text('1. ' + linked.title + '\n2. 另一本机匿名项目')
+    assert any(project['name'] == linked.title for project in service.list_projects())
+    snapshot = Snapshot(account, (eligible, working, linked))
+    candidates = []
+    assert service.sync_personal_site_snapshot(snapshot, newly_pending=candidates) == 3
+    ((pid, task),) = candidates
+    assert task == eligible
+    assert service.get_project(pid)['status'] == '待开发'
+    candidates.clear()
+    assert service.sync_personal_site_snapshot(snapshot, newly_pending=candidates) == 0
+    assert not candidates
+
+
 def test_original_batch_updates_existing_workspace_without_changing_local_identity(tmp_path):
     path = tmp_path / 'data' / 'anonymous.db'
     service = DesktopService(path)

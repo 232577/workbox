@@ -71,24 +71,28 @@ class PersonalSiteWorkspace(QObject):
 
         def prepare(*, cancel_event, **_):
             if stale.is_set() or cancel_event.is_set():
-                return 0, None, None, False
-            changed = self.desktop.service.sync_personal_site_snapshot(snapshot) if needs_import else 0
+                return 0, None, None, False, ()
+            newly_pending = []
+            changed = self.desktop.service.sync_personal_site_snapshot(
+                snapshot, newly_pending=newly_pending) if needs_import else 0
             unlinked = self.projects.unlinked_tasks(snapshot.account, snapshot.tasks) if needs_import else None
+            if newly_pending:
+                return changed, unlinked, None, False, tuple(newly_pending)
             for item in self.projects.pending(snapshot.account):
                 if stale.is_set() or cancel_event.is_set():
                     break
                 if item.event_id in deferred:
                     continue
                 if item.status != 'pending':
-                    return changed, unlinked, item, True
+                    return changed, unlinked, item, True, ()
                 current = next((task for task in snapshot.tasks if task.id == item.task_id), None)
                 if current is None:
-                    return changed, unlinked, item, True
+                    return changed, unlinked, item, True, ()
                 claim = self.projects.claim(item.event_id, snapshot.account, current)
                 if claim is not None:
-                    return changed, unlinked, claim, False
+                    return changed, unlinked, claim, False, ()
                 # The title, owner or local delivery may have changed since enumeration.
-            return changed, unlinked, None, False
+            return changed, unlinked, None, False, ()
 
         def complete(worker):
             self._loading = False
@@ -98,7 +102,7 @@ class PersonalSiteWorkspace(QObject):
                 if stale.is_set() and self._snapshot is not None:
                     self._retry.start(0)
                 return
-            changed, unlinked, item, verify_only = worker.result
+            changed, unlinked, item, verify_only, newly_pending = worker.result
             if changed:
                 self.desktop.refresh()
             active = not stale.is_set() and self._available(snapshot)
@@ -106,6 +110,10 @@ class PersonalSiteWorkspace(QObject):
                 self._imported = snapshot
                 if unlinked is not None:
                     self._set_unlinked(unlinked)
+                for project_id, task in newly_pending:
+                    self._start_queue.setdefault(project_id, (snapshot.account, task, '待开发'))
+                if newly_pending:
+                    self._retry.start(0)
             if item is not None:
                 check_local = (lambda: self.projects.claim_is_current(item, snapshot.account)) if item.claim_token else None
                 if active and self.site.submit_personal_delivery(
@@ -154,7 +162,7 @@ class PersonalSiteWorkspace(QObject):
                     if task.stage is Stage.WORKING:
                         working.append(task)
                     else:
-                        matched[project_id] = (snapshot.account, task)
+                        matched[project_id] = (snapshot.account, task, '开发中')
             return matched, tuple(working)
 
         def done(worker):
@@ -180,7 +188,7 @@ class PersonalSiteWorkspace(QObject):
 
     def _wake_copied_start(self, snapshot):
         while self._start_queue:
-            project_id, (actor, task) = next(iter(self._start_queue.items()))
+            project_id, (actor, task, expected_status) = next(iter(self._start_queue.items()))
             if snapshot.account != actor or task not in snapshot.tasks:
                 self._start_queue.pop(project_id)
                 self._message('网页未同步', f'原站 #{task.id} 状态或账号已变化，未发起操作。')
@@ -190,7 +198,7 @@ class PersonalSiteWorkspace(QObject):
             def check_local():
                 if stale.is_set() or self.projects.binding_for_task(actor, task) != project_id:
                     return False
-                return self.desktop.service.get_project(project_id)['status'] == '开发中'
+                return self.desktop.service.get_project(project_id)['status'] == expected_status
 
             if not self.site.start_personal_task(actor, task, check_local):
                 self._retry.start(350)
@@ -210,7 +218,7 @@ class PersonalSiteWorkspace(QObject):
             if working is not None:
                 self._message('这是家已确认进行中', f'原站 #{task.id} · {task.title}', intake_success=True)
             else:
-                self._message('本机已开工，网页待核对', f'原站 #{task.id} · {message}')
+                self._message('网页开工待核对', f'原站 #{task.id} · {message}')
         if not self.desktop.quitting:
             self._retry.start(0)
 

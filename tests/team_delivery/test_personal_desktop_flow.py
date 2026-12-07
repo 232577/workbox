@@ -34,6 +34,8 @@ def test_start_copied_project_through_desktop_only_starts_its_mock_task(site, en
     rows[0].update(id=55, name=title)
     monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
     service = DesktopService(tmp_path / 'data' / 'workbox.db')
+    # Existing local rows isolate copying/retrying from the first-intake trigger.
+    service.receive_text('1. ' + title + '\n2. ' + rows[1]['name'])
     desktop = FloatingController(service, tray_enabled=False)
     try:
         assert desktop.start()
@@ -71,6 +73,34 @@ def test_start_copied_project_through_desktop_only_starts_its_mock_task(site, en
         card = desktop.panel.project_board.lanes['待开发'].rows[pid]
         QTest.mouseClick(card, Qt.LeftButton)
         QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
+        until(lambda: not desktop.busy)
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+    finally:
+        desktop.shutdown()
+
+
+def test_new_original_site_intake_starts_site_without_moving_local_card(site, tmp_path, monkeypatch):
+    browser, _, _, _, rows, history, _ = site
+    rows[0].update(id=55, name='匿名新收的项目')
+    rows[1].update(matStatus='进行中')
+    monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
+    service = DesktopService(tmp_path / 'data' / 'workbox.db')
+    desktop = FloatingController(service, tray_enabled=False)
+    try:
+        assert desktop.start()
+        desktop.monitor_timer.stop()
+        desktop.panel.nav_team.click()
+        client = desktop.panel.team_controller
+        desktop.panel.team_page._login.click()
+        until(lambda: client.current_personal_snapshot() is not None, seconds=22)
+        install_completion_view(client._site_session.page)
+        until(lambda: rows[0]['matStatus'] == '进行中', seconds=22)
+        until(lambda: '这是家已确认进行中' in desktop.panel.notice.toolTip())
+        project = next(p for p in service.list_projects() if p['original_task_id'] == '55')
+        assert service.get_project(project['id'])['status'] == '待开发'
+        assert service.db.delivery_history()['event_count'] == 0
+        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+        desktop.personal_site.wake()
         until(lambda: not desktop.busy)
         assert writes(history) == [('/api/start-material', {'ids':[55]})]
     finally:

@@ -210,12 +210,12 @@ def test_old_snapshot_error_after_account_switch_does_not_block_new_sync(persona
     sync = desktop.service.sync_personal_site_snapshot
     old_started, release_old = Event(), Event()
 
-    def sync_or_fail(snapshot):
+    def sync_or_fail(snapshot, **options):
         if snapshot.account == original.account:
             old_started.set()
             assert release_old.wait(8)
             raise RuntimeError('匿名旧会话同步失败。')
-        return sync(snapshot)
+        return sync(snapshot, **options)
 
     monkeypatch.setattr(desktop.service, 'sync_personal_site_snapshot', sync_or_fail)
     refreshed = replace(original, tasks=(replace(original.tasks[0], revision='old-refresh'),))

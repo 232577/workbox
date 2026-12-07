@@ -419,9 +419,10 @@ class DesktopService(WorkBox):
         return self.workspaces.ensure_projects(ids)
 
     @_serialized_storage
-    def sync_personal_site_snapshot(self, snapshot):
+    def sync_personal_site_snapshot(self, snapshot, *, newly_pending=None):
         from workbox.projects.original_site import OriginalSiteProjects
-        return OriginalSiteProjects(self.db, self.workspaces).sync(snapshot.account, snapshot.tasks)
+        return OriginalSiteProjects(self.db, self.workspaces).sync(
+            snapshot.account, snapshot.tasks, newly_pending=newly_pending)
 
     @_serialized_storage
     def bind_personal_site_task(self, account, task, project_id):
