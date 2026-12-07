@@ -390,6 +390,10 @@ class FloatingController(QObject):
             elif worker.result:
                 self.refresh(project_only=True)
                 self.notify(f'已复制名称，{len(worker.result)} 项在本机标为开发中。', kind='page-success')
+                if self.personal_site is not None:
+                    self.personal_site.queue_copied_starts(worker.result)
+                else:
+                    self.notify('本机已开工，网页未同步。请先连接这是家的材料账号。')
 
         self.enqueue('更新所复制项目的状态', lambda **_: self.service.db.start_copied_projects(ids),
                      silent=True, on_complete=complete)

@@ -18,7 +18,9 @@ from workbox.team_delivery.contracts import (
 from workbox.team_delivery.desktop import DesktopWindow
 from workbox.team_delivery.pair_guard import PairGuard
 from workbox.team_delivery.personal_matching import matching_personal_word_tasks
-from workbox.team_delivery.site_attempt import PersonalWriteNotSent, site_account, submit_personal_site
+from workbox.team_delivery.site_attempt import (
+    PersonalWriteNotSent, pending_copy_start, site_account, start_copied_site, submit_personal_site,
+)
 from workbox.team_delivery.workflow import WorkflowService
 
 
@@ -51,6 +53,7 @@ def _no_office_login(connection):
 
 
 class _Worker(QObject):
+    personal_start_finished = Signal(object)
     snapshot_ready = Signal(object)
     personal_sync_ready = Signal(object, str)
     result_ready = Signal(object)
@@ -154,6 +157,28 @@ class _Worker(QObject):
         self._embedded_office = connection is not None
         self._pair(self._last_account)
 
+    def start_personal_task(self, actor, task, check_local):
+        from workbox.team_delivery.office_handoff import HandoffLog
+
+        def check_account():
+            if not _no_office_login(self._workbox) or self._gateway.current_account() != actor:
+                raise GatewayError('原站账号已变化，未确认开工。')
+
+        working = None
+        message = ''
+        try:
+            self._connect()
+            if self._personal_journal is None:
+                raise GatewayError('原站开工记录目录尚未就绪。')
+            self._personal_journal.parent.mkdir(parents=True, exist_ok=True)
+            journal = HandoffLog(self._personal_journal.with_name('个人开工.sqlite'))
+            working = start_copied_site(self._gateway, actor, task, journal, check_account, check_local=check_local)
+            if working is None:
+                message = '原站未确认进行中。请核对，系统不会自动重发。'
+        except Exception as error:
+            message = self._message(error, '无法确认原站开工。请核对，系统不会自动重发。')
+        self.personal_start_finished.emit((actor, task, working, message))
+
     def submit_personal_delivery(self, actor, account_username, task, delivery_id, verify_only, check_local, round_id,
                                  resume_working):
         from workbox.team_delivery.office_handoff import HandoffLog
@@ -172,6 +197,12 @@ class _Worker(QObject):
                 raise PersonalWriteNotSent('请使用绑定的这是家材料账号核对本地交付。')
             check_account()
             self._personal_journal.parent.mkdir(parents=True, exist_ok=True)
+            start_path = self._personal_journal.with_name('个人开工.sqlite')
+            if not verify_only and task.stage is Stage.READY and start_path.is_file() and pending_copy_start(
+                    HandoffLog(start_path), self._gateway.base_url, actor, task):
+                self.personal_delivery_finished.emit(result(
+                    Outcome.PENDING, '此前的网页开工尚未确认，不会重复发送。请先核对原站。'))
+                return
             verified = submit_personal_site(self._gateway, actor, task, delivery_id,
                                             HandoffLog(self._personal_journal), check_account,
                                             verify_only=verify_only, check_local=check_local, round_id=round_id,
@@ -463,6 +494,7 @@ class IntakeController(QObject):
     personal_snapshot_changed = Signal(object)
     personal_file_requested = Signal(str, object, object)
     personal_delivery_finished = Signal(object)
+    personal_start_finished = Signal(object)
     personal_sync_requested = Signal(object)
     saved_original_login_result = Signal(str, str)
 
@@ -510,6 +542,7 @@ class IntakeController(QObject):
         self._worker.snapshot_ready.connect(self._show_snapshot, Qt.ConnectionType.QueuedConnection)
         self._worker.result_ready.connect(self._show_result, Qt.ConnectionType.QueuedConnection)
         self._worker.personal_delivery_finished.connect(self._show_personal_result, Qt.ConnectionType.QueuedConnection)
+        self._worker.personal_start_finished.connect(self._show_personal_start, Qt.ConnectionType.QueuedConnection)
         self._worker.read_failed.connect(self._show_read_failure, Qt.ConnectionType.QueuedConnection)
         self._worker.read_deferred.connect(self._show_read_deferred, Qt.ConnectionType.QueuedConnection)
         self._worker.storage_changed.connect(self._show_storage, Qt.ConnectionType.QueuedConnection)
@@ -656,6 +689,15 @@ class IntakeController(QObject):
         if self._snapshot.account is not None:
             self._show_read_deferred(None, '原站登录已变化，正在重新核对本人待办。')
         self._poll(immediate=True)
+
+    def start_personal_task(self, actor, task, check_local) -> bool:
+        snapshot = self.current_personal_snapshot()
+        if (snapshot is None or snapshot.account != actor or task not in snapshot.tasks
+                or task.stage is not Stage.READY or task.owner_id != actor.id or not callable(check_local)
+                or not self._admit()):
+            return False
+        self._commands.put((self._worker.start_personal_task, (actor, task, check_local)))
+        return True
 
     def submit_personal_delivery(self, account_username: str, task_id: str, task_title: str, delivery_id: str,
                                  *, verify_only=False, check_local=None, round_id=1, source_revision=None,
@@ -996,6 +1038,18 @@ class IntakeController(QObject):
                 self._publish_personal_snapshot()
         self._idle()
         self.personal_delivery_finished.emit(result)
+
+    @Slot(object)
+    def _show_personal_start(self, result):
+        actor, task, working, _ = result
+        if working is not None and self._snapshot.account == actor and task in self._snapshot.tasks:
+            tasks = tuple(working if current == task else current for current in self._snapshot.tasks)
+            self._snapshot = Snapshot(actor, tasks)
+            self._window.set_snapshot(self._snapshot)
+            self.snapshot_changed.emit(self._snapshot)
+            self._publish_personal_snapshot()
+        self.personal_start_finished.emit(result)
+        self._idle()
 
     @Slot(object)
     def _show_result(self, result: DropResult) -> None:

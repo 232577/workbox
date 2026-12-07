@@ -97,6 +97,51 @@ def drop(fixture, site, member='7', *, actor=None, material=None):
     return deliver_prepared(office, office.member, prepared, HandoffLog(db), lambda: None, site)
 
 
+def test_copy_start_only_posts_start_and_reads_back(fixture):
+    from workbox.team_delivery.site_attempt import start_copied_site
+
+    _, actor, db = fixture
+    journal = HandoffLog(db)
+    site = Site(Stage.READY)
+    original = site.row
+    def start():
+        return start_copied_site(site, actor, original, journal, lambda: None, check_local=lambda: True)
+    assert start().stage is Stage.WORKING
+    assert start() == site.row
+    assert site.posts == ['start']
+
+
+def test_copy_start_does_not_resend_after_ambiguous_dispatch(fixture):
+    from workbox.team_delivery.site_attempt import pending_copy_start, start_copied_site
+
+    _, actor, db = fixture
+    site = Site(Stage.READY, lose='start')
+    site.lose_without_change = True
+    original = site.row
+    def start():
+        return start_copied_site(site, actor, original, HandoffLog(db), lambda: None, check_local=lambda: True)
+    assert start() is None
+    assert start() is None
+    assert site.posts == ['start']
+    assert pending_copy_start(HandoffLog(db), site.base_url, actor, original)
+    assert not pending_copy_start(HandoffLog(db), site.base_url, actor, replace(original, id='202'))
+
+
+def test_copy_start_blocks_changed_project_or_lost_binding(fixture):
+    from workbox.team_delivery.site_attempt import start_copied_site
+
+    _, actor, db = fixture
+    site = Site(Stage.READY)
+    original = site.row
+    journal = HandoffLog(db)
+    with pytest.raises(GatewayError):
+        start_copied_site(site, actor, original, journal, lambda: None, check_local=lambda: False)
+    site.row = replace(original, revision='other-copy')
+    with pytest.raises(GatewayError):
+        start_copied_site(site, actor, original, journal, lambda: None, check_local=lambda: True)
+    assert site.posts == []
+
+
 def test_personal_event_only_reports_exact_completed_task_after_ambiguous_request(fixture):
     from workbox.team_delivery.site_attempt import submit_personal_site
 
