@@ -730,6 +730,45 @@ bool ProjectStore::verifyZipDeliverySource(std::int64_t projectId, std::int64_t 
     return matchesRecordedZipBytes(file.make_preferred(), row.integer(1), row.text(2), stop);
 }
 
+std::vector<std::int64_t> ProjectStore::startCopiedProjects(std::span<const std::int64_t> ids) {
+    if (!canEdit() || ids.empty() || ids.size() > 500 ||
+        std::any_of(ids.begin(), ids.end(), [](auto id) { return id <= 0; })) return {};
+
+    std::unordered_set<std::int64_t> seen;
+    std::vector<std::int64_t> selected;
+    selected.reserve(ids.size());
+    for (const auto id : ids) {
+        if (!seen.insert(id).second) continue;
+        const auto collaboration = collaborationByProject_.find(id);
+        if (collaboration != collaborationByProject_.end() &&
+            (collaboration->second == SyncState::pending || collaboration->second == SyncState::review)) continue;
+        selected.push_back(id);
+    }
+    if (selected.empty()) return {};
+
+    auto* connection = connection_.get();
+    WriteTransaction transaction(connection);
+    std::unordered_set<std::int64_t> changed;
+    {
+        Statement update(connection, R"sql(
+            UPDATE projects SET status=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE status=? AND delivered_at IS NULL AND delivered_zip_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=projects.id AND d.archived_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM project_deletions d WHERE d.project_id=projects.id)
+              AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=projects.id)
+              AND NOT EXISTS (SELECT 1 FROM project_change_blocks b WHERE b.project_id=projects.id)
+              AND projects.id IN (
+        )sql" + placeholders(selected.size()) + ") RETURNING id");
+        update.bind(1, editableStatusName(Status::active));
+        update.bind(2, editableStatusName(Status::pending));
+        bindIds(update, selected, 3);
+        while (update.next()) changed.insert(update.integer(0));
+    }
+    std::erase_if(selected, [&](auto id) { return !changed.contains(id); });
+    transaction.commit();
+    return selected;
+}
+
 void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status target,
                                     std::span<const std::int64_t> confirmedDelivered) {
     if (!canEdit()) {

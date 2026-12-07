@@ -94,6 +94,31 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     check(active.statusCounts == std::array<int, 4>{2, 1, 1, 1},
           "Status counts must include all matching rows before the status filter.");
 
+    ProjectStore copyTrial(source);
+    check(copyTrial.startCopiedProjects(std::array<Id, 2>{1, 0}).empty() &&
+              projectIds(copyTrial.listProjects({}, Status::pending)) == std::vector<Id>{1, 8},
+          "An invalid copied ID must leave the selection untouched.");
+    const std::array<Id, 9> copySelection{8, 4, 2, 3, 6, 7, 99, 1, 1};
+    check(copyTrial.startCopiedProjects(copySelection) == std::vector<Id>{1},
+          "Only the eligible pending row in an exact copied selection may start.");
+    check(projectIds(copyTrial.listProjects({}, Status::active)) == std::vector<Id>{2, 1} &&
+              projectIds(copyTrial.listProjects({}, Status::pending)) == std::vector<Id>{8} &&
+              projectIds(copyTrial.listProjects({}, Status::delivered)) == std::vector<Id>{4} &&
+              projectIds(copyTrial.listProjects({}, Status::ready)) == std::vector<Id>{3} &&
+              copyTrial.startCopiedProjects(copySelection).empty(),
+          "Copy-start must be idempotent and preserve unrelated statuses.");
+    check(projectIds(ProjectStore(source).listProjects({}, Status::pending)) == std::vector<Id>{1, 8},
+          "Copy-start must not update the original database.");
+    ProjectStore archivedCopy(source);
+    archivedCopy.setProjectArchived(std::array<Id, 1>{1}, true);
+    const auto archivedPending = projectIds(archivedCopy.listProjects({}, Status::pending, true));
+    check(archivedCopy.startCopiedProjects(std::array<Id, 1>{1}).empty() &&
+              std::find(archivedPending.begin(), archivedPending.end(), 1) != archivedPending.end() &&
+              projectIds(archivedCopy.listProjects({}, Status::pending, true)) == archivedPending,
+          "Copy-start must not change a project archived after selection.");
+    check(ProjectStore(unversioned).startCopiedProjects(std::array<Id, 1>{1}).empty(),
+          "An unversioned source cannot be made writable by copying.");
+
     for (const Id invalid : {4, 5, 6, 7, 8, 404}) {
         expectRejected(store, std::array<Id, 2>{1, invalid}, Status::ready);
         check(projectIds(store.listProjects({}, Status::pending)) == std::vector<Id>{1, 8},

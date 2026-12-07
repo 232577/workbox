@@ -129,6 +129,8 @@ public:
     std::optional<VerifiedSiteDelivery> verifyPendingFileSiteDelivery(
         std::int64_t projectId, std::int64_t eventId, const TrialArchiveVerifier& verify) const;
     void setProjectArchived(std::span<const std::int64_t> ids, bool archived);
+    // Start only eligible copied rows, in the trial snapshot; never perform site writes.
+    std::vector<std::int64_t> startCopiedProjects(std::span<const std::int64_t> ids);
     void setProjectStatus(std::span<const std::int64_t> ids, Status target,
                           std::span<const std::int64_t> confirmedDelivered = {});
 
