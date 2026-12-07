@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
@@ -181,6 +182,75 @@ void testBoardFirst(const std::filesystem::path& source)
         "A single click must switch details after the panel is open.");
     view.setCurrentIndex(0);
     check(table.isVisible() && !left.isVisible(), "The project list must still be available.");
+}
+
+void testCopyStart(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    const auto window = createPrototypeWindow(source, PrototypeLayout::boardFirst);
+    window->show();
+    QTest::qWait(180);
+    auto& lane = control<QListView>(*window, QStringLiteral("待开发列"));
+    auto& view = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    const auto locate = [](QAbstractItemModel* model, const QString& part) {
+        for (int row = 0; row < model->rowCount(); ++row) {
+            const auto index = model->index(row, 0);
+            if (index.data().toString().contains(part)) return index;
+        }
+        return QModelIndex{};
+    };
+    const auto pendingLabel = QStringLiteral("Alpha");
+    auto pending = locate(lane.model(), pendingLabel);
+    auto active = locate(lane.model(), QStringLiteral("%"));
+    check(pending.isValid() && active.isValid(), "Missing pending and active fixture cards.");
+    const auto statusOf = [&](const QString& part) {
+        const auto item = locate(table.model(), part);
+        return item.siblingAtColumn(1).data().toString();
+    };
+    const auto activeStatus = statusOf(QStringLiteral("%"));
+    const auto blockedStatus = statusOf(QStringLiteral("等待恢复"));
+    QTest::mouseClick(lane.viewport(), Qt::LeftButton, Qt::NoModifier, lane.visualRect(active).center());
+    QTest::mouseClick(lane.viewport(), Qt::LeftButton, Qt::ControlModifier, lane.visualRect(pending).center());
+    check(lane.selectionModel()->selectedIndexes().size() == 2, "Mixed board selection must retain both cards.");
+    QStringList expected{pending.data().toString(), active.data().toString()};
+    QTest::keyClick(&lane, Qt::Key_C, Qt::ControlModifier);
+    auto copied = QApplication::clipboard()->text().split(u'\n');
+    copied.sort();
+    expected.sort();
+    check(copied == expected && statusOf(pendingLabel) == QStringLiteral("开发中") &&
+              statusOf(QStringLiteral("%")) == activeStatus && statusOf(QStringLiteral("等待恢复")) == blockedStatus &&
+              table.selectionModel()->selectedRows().size() == 2,
+          "Copy must include both selected names, start only the pending one and keep selection.");
+    QTest::keyClick(&lane, Qt::Key_C, Qt::ControlModifier);
+    check(statusOf(pendingLabel) == QStringLiteral("开发中") &&
+              statusOf(QStringLiteral("等待恢复")) == blockedStatus,
+          "Copying the same selection must not start an unrelated project.");
+    const auto blocked = locate(lane.model(), QStringLiteral("等待恢复"));
+    lane.scrollTo(blocked);
+    QTest::qWait(30);
+    QTest::mouseClick(lane.viewport(), Qt::LeftButton, Qt::NoModifier, lane.visualRect(blocked).center());
+    QTest::keyClick(&lane, Qt::Key_C, Qt::ControlModifier);
+    check(QApplication::clipboard()->text() == blocked.data().toString() &&
+              statusOf(QStringLiteral("等待恢复")) == blockedStatus &&
+              containsLabel(*window, QStringLiteral("已复制名称；本窗口更新 0 项，有 1 项未开工。未同步网页。")),
+          "A blocked board copy keeps the name, status, and explicit refusal visible.");
+    view.setCurrentIndex(0);
+    const auto other = locate(table.model(), QStringLiteral("0012"));
+    const auto otherTitle = other.data().toString();
+    table.selectionModel()->setCurrentIndex(other, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    table.setFocus();
+    QTest::keyClick(&table, Qt::Key_C, Qt::ControlModifier);
+    check(QApplication::clipboard()->text() == otherTitle &&
+              statusOf(QStringLiteral("0012")) == QStringLiteral("待开发"),
+          "Ordinary table copy must copy names without updating status.");
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    search.setText(QStringLiteral("native text to copy"));
+    search.setFocus();
+    search.selectAll();
+    QTest::keyClick(&search, Qt::Key_C, Qt::ControlModifier);
+    check(QApplication::clipboard()->text() == QStringLiteral("native text to copy"),
+          "Text-field Ctrl+C must keep the standard text selection behavior.");
 }
 
 void testRegisteredMaterials(const std::filesystem::path& source)
@@ -1019,6 +1089,7 @@ int main(int argc, char* argv[])
         const auto source = nativePath(app.arguments().at(1));
         testStartupIntegration(source);
         testBoardFirst(source);
+        if (QGuiApplication::platformName() == QStringLiteral("offscreen")) testCopyStart(source);
         testWindow(source);
         testFontScale(source);
         testBoardLanes(source);

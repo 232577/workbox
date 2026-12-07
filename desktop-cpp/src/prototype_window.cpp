@@ -8,6 +8,7 @@
 #include <QAbstractTableModel>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QColor>
@@ -17,6 +18,7 @@
 #include <QHBoxLayout>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QList>
@@ -33,6 +35,7 @@
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QSettings>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSplitter>
@@ -394,6 +397,7 @@ public:
         bool eligible;
     };
     std::function<void(const QModelIndex&)> openProject;
+    std::function<void()> copySelection;
     std::function<std::optional<InlineDelivery>(const QModelIndex&)> deliveryState;
     std::function<void(std::int64_t)> deliver;
 
@@ -439,6 +443,11 @@ protected:
     }
     void keyPressEvent(QKeyEvent* event) override
     {
+        if (copySelection && event->matches(QKeySequence::Copy)) {
+            copySelection();
+            event->accept();
+            return;
+        }
         if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
             (event->modifiers() == Qt::NoModifier || event->modifiers() == Qt::KeypadModifier) &&
             openItem(currentIndex())) {
@@ -741,6 +750,11 @@ public:
         table_->setSelectionBehavior(QAbstractItemView::SelectRows);
         table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
         table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        auto* listCopy = new QShortcut(QKeySequence::Copy, table_);
+        listCopy->setContext(Qt::WidgetShortcut);
+        connect(listCopy, &QShortcut::activated, this, [this] {
+            copyProjectNames(table_->selectionModel()->selectedRows(), false);
+        });
         table_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
         table_->setAlternatingRowColors(true);
         table_->setWordWrap(false);
@@ -1392,6 +1406,7 @@ private:
             lane->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
             if (boardFirst_) {
                 lane->setFrameShape(QFrame::NoFrame);
+                lane->setSelectionMode(QAbstractItemView::ExtendedSelection);
                 lane->setSpacing(2);
                 auto* delegate = new WorkspaceLaneDelegate(lane);
                 lane->setItemDelegate(delegate);
@@ -1403,6 +1418,10 @@ private:
                         QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
                     detailOpen_ = true;
                     updateDetailsPaneVisibility();
+                };
+                workspaceLane->copySelection = [this, lane, proxy] {
+                    const auto mapped = syncLaneSelection(*lane, *proxy, lane->currentIndex());
+                    copyProjectNames(mapped, true);
                 };
                 if (keys[i] == Status::ready && delivery_) {
                     workspaceLane->deliveryState = [this, proxy](const QModelIndex& index)
@@ -1429,7 +1448,11 @@ private:
                 bar->setEnabled(maximum > minimum);
             });
             bar->setEnabled(false);
-            connect(lane, &QListView::clicked, this, [this, proxy](const QModelIndex& visible) {
+            connect(lane, &QListView::clicked, this, [this, lane, proxy](const QModelIndex& visible) {
+                if (boardFirst_) {
+                    if (proxy->mapToSource(visible).isValid()) syncLaneSelection(*lane, *proxy, visible);
+                    return;
+                }
                 const auto source = proxy->mapToSource(visible);
                 if (source.isValid()) {
                     table_->selectionModel()->setCurrentIndex(source,
@@ -1444,6 +1467,29 @@ private:
         projectViews_->addWidget(board);
     }
 
+    QModelIndexList syncLaneSelection(QListView& lane, const ProjectLaneModel& proxy,
+                                      const QModelIndex& preferred)
+    {
+        QModelIndexList mapped;
+        QItemSelection rows;
+        for (const auto& index : lane.selectionModel()->selectedIndexes()) {
+            const auto source = proxy.mapToSource(index);
+            if (!source.isValid()) continue;
+            rows.select(source, source);
+            mapped.append(source);
+        }
+        const auto source = proxy.mapToSource(preferred);
+        auto* selection = table_->selectionModel();
+        {
+            const QSignalBlocker block(selection);
+            selection->select(rows, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            selection->setCurrentIndex(source.isValid() ? source : mapped.value(0),
+                                       QItemSelectionModel::NoUpdate);
+        }
+        updateDetails();
+        return mapped;
+    }
+
     void refreshBoardLanes()
     {
         if (!laneViews_[0]) return;
@@ -1451,12 +1497,22 @@ private:
         const auto row = selected->currentIndex().row();
         const auto current = row >= 0 && selected->isRowSelected(row, {})
             ? model_->index(row, 0) : QModelIndex();
+        const auto selectedRows = boardFirst_ ? selected->selectedRows() : QModelIndexList{};
         const std::array titles{QStringLiteral("待开发"), QStringLiteral("待交付"), QStringLiteral("已完成")};
         for (std::size_t i = 0; i < laneViews_.size(); ++i) {
             laneHeaders_[i]->setText(QStringLiteral("%1 · 当前 %2 项").arg(titles[i]).arg(laneModels_[i]->projectCount()));
             const auto projected = laneModels_[i]->mapFromSource(current);
             auto* selection = laneViews_[i]->selectionModel();
-            if (projected.isValid()) {
+            if (boardFirst_) {
+                const QSignalBlocker block(selection);
+                QItemSelection rows;
+                for (const auto& source : selectedRows) {
+                    const auto index = laneModels_[i]->mapFromSource(source);
+                    if (index.isValid()) rows.select(index, index);
+                }
+                selection->select(rows, QItemSelectionModel::ClearAndSelect);
+                selection->setCurrentIndex(projected, QItemSelectionModel::NoUpdate);
+            } else if (projected.isValid()) {
                 selection->setCurrentIndex(projected, QItemSelectionModel::ClearAndSelect);
             } else {
                 selection->clear();
@@ -1690,6 +1746,45 @@ private:
             archiveAction_->setEnabled(!importTrial_ && store_.canEdit());
         }
         details_->setText(details.join(u'\n'));
+    }
+
+    void copyProjectNames(QModelIndexList selected, bool startFromBoard)
+    {
+        std::sort(selected.begin(), selected.end(), [](const auto& a, const auto& b) {
+            return a.row() < b.row();
+        });
+        QStringList names;
+        std::vector<std::int64_t> pending;
+        for (const auto& index : selected) {
+            if (!index.isValid() || index.model() != model_) continue;
+            const auto* project = model_->projectAt(index.row());
+            if (!project) continue;
+            names.append(decode(project->name));
+            if (project->status == Status::pending) pending.push_back(project->id);
+        }
+        if (names.isEmpty()) return;
+        QApplication::clipboard()->setText(names.join(u'\n'));
+        if (!startFromBoard || pending.empty()) return;
+
+        const auto blocked = importTrial_ || delivery_ || !store_.canEdit() || archivedView() ||
+                             searchTimer_.isActive() || pending.size() > 500;
+        if (blocked) {
+            message_->setText(QStringLiteral("已复制名称，但未更新试验副本状态。请核对后重试。"));
+            return;
+        }
+        try {
+            const auto started = store_.startCopiedProjects(pending);
+            if (!started.empty()) reload();
+            if (started.size() == pending.size()) {
+                message_->setText(QStringLiteral("已复制名称，%1 个待开发项目在本窗口标为开发中；未同步网页。")
+                    .arg(started.size()));
+            } else {
+                message_->setText(QStringLiteral("已复制名称；本窗口更新 %1 项，有 %2 项未开工。未同步网页。")
+                    .arg(started.size()).arg(pending.size() - started.size()));
+            }
+        } catch (const std::exception&) {
+            message_->setText(QStringLiteral("已复制名称，但未更新试验副本状态。请核对后重试。"));
+        }
     }
 
     void applyStatus()
