@@ -374,6 +374,13 @@ def test_numberless_copy_keeps_card_identity_and_real_leading_digits(board_panel
     monkeypatch.setattr(QApplication, 'clipboard', lambda: SimpleNamespace(setText=copied.append))
     requested = QSignalSpy(panel.copied_pending_projects)
     lane = panel.project_board.lanes['待开发']
+    def displayed(name):
+        return lane.rows[ids[name]].findChild(QLabel, "projectBoardName").text()
+
+    assert displayed(sample[1]) == sample[1][1:]
+    assert displayed(sample[3]) == sample[3]
+    assert displayed(sample[4]) == sample[4]
+    assert panel.service.get_project(ids[sample[1]])["original_task_id"] == "81"
     for name in (sample[1], sample[3], sample[4]):
         QTest.mouseClick(lane.rows[ids[name]], Qt.LeftButton, Qt.ControlModifier)
     panel.copy_board_project_names()

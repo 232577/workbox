@@ -34,6 +34,14 @@ def _label(text, name):
     return label
 
 
+def _board_project_name(project):
+    # Pending and developing cards share the verified clipboard alias. The
+    # source title and project ID still drive all matching and actions.
+    if project["status"] in _LANES[0][1]:
+        return project.get("copy_name") or project["name"]
+    return project["name"]
+
+
 def _project_batch(project, original_progress, *, batch_key):
     local = project.get('batch_markers') or ()
     selected = next((marker for marker in local if marker['key'] == batch_key), None) if batch_key else None
@@ -498,7 +506,7 @@ class ProjectLane(QFrame):
         for project in projects:
             archived = bool(project.get('archived_at') or project.get('deleted_at'))
             pid = project['id']
-            name = project['name']
+            name = _board_project_name(project)
             if duplicates[name] > 1:
                 label = f"原站 #{project['original_task_id']}" if project.get('original_task_id') else f'工作箱 #{pid}'
                 name = f'{name} · {label}'
@@ -779,7 +787,7 @@ class ProjectBoard(QWidget):
 
     def update_projects(self, projects, *, single_selection=False, original_batch_progress=None, batch_key=None):
         self._single_selection = single_selection
-        duplicates = Counter(project['name'] for project in projects)
+        duplicates = Counter(_board_project_name(project) for project in projects)
         original_progress = original_batch_progress or {}
         for name, states in _LANES:
             rows = [project for project in projects if project['status'] in states]
