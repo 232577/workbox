@@ -117,29 +117,34 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     validateBatch(store, "", true, currentTasks);
     validateBatch(ProjectStore(legacy), "fixture-material", true, currentTasks);
     using workbox::prototype::SiteBoardScope;
+    using workbox::prototype::ProjectExportMode;
     const SiteBoardScope exportScope{"fixture-material", true, currentTasks};
     const std::array<std::string_view, 1> switchedTasks{"207"};
     const SiteBoardScope switchedExportScope{"fixture-merged", true, switchedTasks};
     const SiteBoardScope offlineExportScope{"fixture-material", false, currentTasks};
-    check(store.scopedProjectExportIds(exportScope) == std::vector<Id>{8} &&
-          store.scopedProjectExportIds(switchedExportScope) == std::vector<Id>{1, 8},
+    check(store.scopedProjectExportIds(exportScope, ProjectExportMode::allPending) == std::vector<Id>{8} &&
+          store.scopedProjectExportIds(switchedExportScope, ProjectExportMode::allPending) == std::vector<Id>{1, 8},
           "Pending export must preserve ordinary pending order and not include the other account's canonical row.");
     const auto orderedSelection = std::array<Id, 3>{3, 2, 3};
-    check(store.scopedProjectExportIds(exportScope, std::span<const Id>(orderedSelection)) ==
-              std::vector<Id>{3, 2},
-          "Explicit export scope must preserve selected order and deduplicate without adding visible rows.");
+    for (const auto mode : {ProjectExportMode::filteredRows, ProjectExportMode::selectedRows}) {
+        check(store.scopedProjectExportIds(exportScope, mode, orderedSelection) == std::vector<Id>{3, 2},
+              "Explicit export must preserve frozen visible or selected order without adding rows.");
+        check(!store.scopedProjectExportIds(exportScope, mode),
+              "Empty filtered results or selection must never fall back to pending export.");
+    }
+    check(!store.scopedProjectExportIds(exportScope, ProjectExportMode::allPending, orderedSelection),
+          "Pending export must reject IDs that conflict with the caller's intent.");
     const auto mixedWithRemote = std::array<Id, 2>{2, 3};
     const auto mixedWithForeign = std::array<Id, 2>{2, 1};
     const auto mixedWithInvalid = std::array<Id, 2>{2, 0};
-    check(!store.scopedProjectExportIds(switchedExportScope, std::span<const Id>(mixedWithRemote)) &&
-          !store.scopedProjectExportIds(offlineExportScope, std::span<const Id>(mixedWithRemote)) &&
-          !store.scopedProjectExportIds(exportScope, std::span<const Id>(mixedWithForeign)) &&
-          !store.scopedProjectExportIds(exportScope, std::span<const Id>(mixedWithInvalid)) &&
-          !store.scopedProjectExportIds(exportScope, std::span<const Id>{}),
+    check(!store.scopedProjectExportIds(switchedExportScope, ProjectExportMode::filteredRows, mixedWithRemote) &&
+          !store.scopedProjectExportIds(offlineExportScope, ProjectExportMode::selectedRows, mixedWithRemote) &&
+          !store.scopedProjectExportIds(exportScope, ProjectExportMode::selectedRows, mixedWithForeign) &&
+          !store.scopedProjectExportIds(exportScope, ProjectExportMode::selectedRows, mixedWithInvalid),
           "A stale, unconfirmed or empty selection must fail closed rather than exporting any subset.");
     for (const auto unavailable : {Id{5}, Id{6}, Id{7}, Id{9999}}) {
         const auto mixed = std::array<Id, 2>{2, unavailable};
-        check(!store.scopedProjectExportIds(exportScope, std::span<const Id>(mixed)),
+        check(!store.scopedProjectExportIds(exportScope, ProjectExportMode::selectedRows, mixed),
               "The ordinary view cannot silently replace or include an archived, deleted, merged or missing selection.");
     }
     check(projectIds(store.listProjects("  aLpHa  ")) == std::vector<Id>{1},
