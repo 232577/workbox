@@ -119,29 +119,32 @@ def _original_copy_names(connection):
     '''))
 
 
-def _read_original_batch_progress(connection):
-    # 沿用看板的原站绑定口径。统计本机已同步的项目，归档仍计入，删除不计入。
-    rows = connection.execute('''
-        SELECT o.source_batch_id AS batch_id, MAX(NULLIF(TRIM(o.source_batch_name), '')) AS label,
-            SUM(d.deleted_at IS NULL) AS total_count,
-            SUM(d.deleted_at IS NULL AND p.status='已交付') AS delivered_count,
-            SUM(d.deleted_at IS NULL AND p.status='待交付') AS pending_delivery_count
+def _read_original_board_metadata(connection):
+    # 同一次读取供批次统计与无编号名称使用；归档仍计入，删除不计入。
+    rows = list(connection.execute('''
+        SELECT p.id, p.name, o.title, o.available, o.account_username AS account,
+            o.source_batch_id AS batch, MAX(NULLIF(TRIM(o.source_batch_name), '')) OVER batch_rows AS label,
+            SUM(d.deleted_at IS NULL) OVER batch_rows AS total_count,
+            SUM(d.deleted_at IS NULL AND p.status='已交付') OVER batch_rows AS delivered_count,
+            SUM(d.deleted_at IS NULL AND p.status='待交付') OVER batch_rows AS pending_delivery_count
         FROM original_site_active_projects o
         JOIN projects p ON p.id=o.active_project_id
         LEFT JOIN project_deletions d ON d.project_id=p.id
-        WHERE o.source_batch_id!=''
-        GROUP BY o.source_batch_id
-    ''')
-    return {
-        row['batch_id']: dict(
-            label=row['label'] or f"原站批次 {row['batch_id']}",
+        WINDOW batch_rows AS (PARTITION BY o.source_batch_id)
+    '''))
+    progress = {}
+    for row in rows:
+        batch = row['batch']
+        if not batch or batch in progress:
+            continue
+        progress[batch] = dict(
+            label=row['label'] or f'原站批次 {batch}',
             total_count=row['total_count'],
             delivered_count=row['delivered_count'],
             pending_delivery_count=row['pending_delivery_count'],
             remaining_count=row['total_count'] - row['delivered_count'],
         )
-        for row in rows
-    }
+    return progress, original_batch_copy_names(rows)
 
 
 def _read_project_added_dates(connection, *, archived, deleted):
@@ -266,9 +269,8 @@ class DesktopService(WorkBox):
         with self.db.connect() as connection:
             connection.execute('BEGIN')
             projects = self.db.list_projects(connection=connection, **filters)
-            copy_names = _original_copy_names(connection)
             index = read_project_batch_index(connection)
-            original_batch_progress = _read_original_batch_progress(connection)
+            original_batch_progress, copy_names = _read_original_board_metadata(connection)
             added_dates, date_choices = _read_project_added_dates(connection, archived=archived, deleted=deleted)
             aliases, merged_ids = {}, {}
             for row in connection.execute('''SELECT DISTINCT c.canonical_id AS project_id,a.name AS alias_name
