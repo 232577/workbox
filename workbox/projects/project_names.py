@@ -75,10 +75,12 @@ def original_batch_copy_names(rows):
             aliases[row['id']] = full[match.start('title'):]
         if row['account'] and row['batch']:
             # A glued prefix can also be part of a name. Require a complete
-            # locally-known consecutive series in the same source batch.
-            match = _GLUED_LIST_NUMBER.fullmatch(normalized_prefix)
-            if match and _MEANINGFUL_NUMBER_START.match(match['title']):
-                match = None
+            # locally-known consecutive series in the same source batch. A
+            # punctuated ordinal is evidence too, not a gap in the series.
+            if match is None:
+                match = _GLUED_LIST_NUMBER.fullmatch(normalized_prefix)
+                if match and _MEANINGFUL_NUMBER_START.match(match['title']):
+                    match = None
             groups.setdefault((row['account'], row['batch']), []).append(
                 (row['id'], current, int(match['number']) if match else 0,
                  full[match.start('title'):] if match else ''))

@@ -198,6 +198,22 @@ def test_numberless_alias_requires_more_than_a_numeric_title_prefix(service, sit
         assert not route['candidates']
 
 
+def test_confirmed_batch_with_mixed_number_formats_still_routes_glued_title(service, site_projects, tmp_path):
+    titles = ['1、匿名井组巡检系统', '2匿名设备运维系统', '3. 匿名电机诊断系统']
+    tasks = [Task(str(300 + i), title, ACCOUNT.id, Stage.READY, 'r1', original_batch_id='mixed-ordinal-fixture')
+             for i, title in enumerate(titles)]
+    site_projects.sync(ACCOUNT, tasks)
+    target = site_projects.binding_for_task(ACCOUNT, tasks[1])
+    rows = {item['id']: item for item in service.project_workbench_snapshot()['projects']}
+    assert rows[target]['name'] == titles[1]
+    assert rows[target].get('copy_name') == '匿名设备运维系统'
+    material = tmp_path / '匿名设备运维系统.docx'
+    material.write_bytes(b'anonymous fixture')
+    route = service.file_routing(material, personal_account=ACCOUNT.username)
+    assert [row['id'] for row in route['candidates']] == [target]
+    assert not route.get('requires_choice')
+
+
 @pytest.mark.parametrize('plain', ['匿名总装诊断系统', '键盘布局配置系统'])
 def test_project_twenty_uses_same_numberless_name_for_word_and_zip(service, site_projects, tmp_path, plain):
     names = [f'匿名第{n}工段管理系统' for n in range(1, 20)] + [plain]
