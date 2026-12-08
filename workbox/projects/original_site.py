@@ -242,7 +242,7 @@ class OriginalSiteProjects:
         waiting = {task.id: task for task in observed.values()
                    if task.id not in existing and task.stage in MATERIAL_PREPARATION_STAGES}
         if not waiting:
-            return {}, frozenset()
+            return {}
         reassigned = {row['task_id'] for row in connection.execute(
             'SELECT DISTINCT task_id FROM original_site_bindings'
         ) if row['task_id'] in waiting}
@@ -255,16 +255,14 @@ class OriginalSiteProjects:
         conflicts = {row['task_id'] for row in result['conflicts']}
         projects = {task_id: project_id for task_id, project_id in source_project_links(connection).items()
                     if task_id in importing and task_id not in conflicts}
-        created_ids = set(result['created_project_ids'])
         if reassigned:
             created = {task_id: create_site_task_project(connection, task_id, waiting[task_id].title.strip())
                        for task_id in waiting if task_id in reassigned}
             self.db._assign_default_project_type(connection, list(created.values()))
             projects.update(created)
-            created_ids.update(created.values())
-        return projects, created_ids
+        return projects
 
-    def sync(self, account, tasks, *, newly_pending=None):
+    def sync(self, account, tasks):
         username = _account(account)
         if not username:
             return 0
@@ -274,7 +272,7 @@ class OriginalSiteProjects:
             if task.id in observed:
                 raise ValueError('原站本人待办存在重复任务编号。')
             observed[task.id] = task
-        changes, missing_workspaces, intake_candidates = 0, [], []
+        changes, missing_workspaces = 0, []
         with self.db.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             existing = {row['task_id']: row for row in connection.execute(
@@ -287,7 +285,7 @@ class OriginalSiteProjects:
                     changes += connection.execute(
                         'UPDATE original_site_bindings SET available=0 WHERE project_id=?', (row['project_id'],)
                     ).rowcount
-            new_projects, created_ids = self._bind_new_tasks(connection, existing, observed)
+            new_projects = self._bind_new_tasks(connection, existing, observed)
             for task_id, task in observed.items():
                 row = existing.get(task_id)
                 project_id = row['project_id'] if row else new_projects.get(task_id)
@@ -297,8 +295,6 @@ class OriginalSiteProjects:
                                    (task_id, project_id))
                 observed_change = self._observe(connection, username, task, project_id)
                 changes += observed_change
-                if newly_pending is not None and project_id in created_ids and task.stage is Stage.READY:
-                    intake_candidates.append((project_id, task))
                 workspace_id = row['active_project_id'] if row else project_id
                 if (self.workspaces is not None and task.stage in MATERIAL_PREPARATION_STAGES
                         and _editable(connection, workspace_id) and not connection.execute(
@@ -308,8 +304,6 @@ class OriginalSiteProjects:
                     if not observed_change:
                         changes += 1
         self._ensure_workspaces(missing_workspaces)
-        if newly_pending is not None:
-            newly_pending.extend(intake_candidates)
         return changes
 
     def bind_existing(self, account, task, project_id, *, confirmed=False):
