@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVB
 from shiboken6 import delete
 
 from workbox.team_delivery.contracts import Account, ActionUncertain, GatewayError, Snapshot, Stage, Task
+from workbox.team_delivery.operation_profile import SiteOperationProfileError, load_profile
 from workbox.team_delivery.qt_site_login_script import SAVED_LOGIN
 from workbox.team_delivery.qt_site_script import OBSERVE, OPERATE
 
@@ -150,10 +151,17 @@ class QtSiteSession(QObject):
     restored = Signal(bool)
     saved_login_finished = Signal(str)
 
-    def __init__(self, origin=_ORIGINAL, parent=None, *, pair_guard=None, profile_directory: Path | None = None):
+    def __init__(self, origin=_ORIGINAL, parent=None, *, pair_guard=None, profile_directory: Path | None = None,
+                 operation_configuration: Path | None = None):
         super().__init__(parent)
         self.origin = _approved_origin(origin)
         self._profile_directory = profile_directory
+        self._operation_error = ''
+        try:
+            self._operation_profile = load_profile(operation_configuration)
+        except SiteOperationProfileError as error:
+            self._operation_profile = None
+            self._operation_error = str(error)
         self._restore_failed = False
         self._initial_load_pending = False
         self.page = self.window = self._profile = self._requests = None
@@ -213,6 +221,11 @@ class QtSiteSession(QObject):
             return sent
 
     def request(self, operation, expected=None, *, expected_epoch=None, personal=False, check_local=None):
+        if operation != 'open':
+            if self._operation_profile is None:
+                raise GatewayError(self._operation_error + '请更正本机配置后重启 WorkBox。')
+            if not self._operation_profile.permits(operation):
+                raise GatewayError('此动作已被本机原站操作配置关闭。')
         with self._lock:
             if self._closed:
                 raise GatewayError(_MESSAGES['closed'])
@@ -605,7 +618,8 @@ class QtSiteSession(QObject):
             return
         arguments = json.dumps(dict(origin=self.origin, operation=job.operation, expected=job.expected,
                                     deadline=job.utc_deadline, remaining=max(0, (job.deadline - monotonic()) * 1000),
-                                    requestKey=job.key, writeToken=job.write_token, personal=job.personal))
+                                    requestKey=job.key, writeToken=job.write_token, personal=job.personal,
+                                    locators=dict(self._operation_profile.locators)))
         key = json.dumps(job.key)
         start = f'Promise.resolve(({OPERATE})({arguments})).then(r=>globalThis[{key}]=r); true'
         inspect = (f'(()=>{{const result=globalThis[{key}]; delete globalThis[{key}];'
