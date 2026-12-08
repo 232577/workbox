@@ -175,6 +175,52 @@ def test_numberless_intake_does_not_revive_archived_project(service, site_projec
     assert by_id[archived_id]['original_task_id'] == tasks[1].id
 
 
+@pytest.mark.parametrize('names,naive_name', [
+    (['1型泵组监测系统', '2型阀组运维系统', '3型电机诊断系统'], '型泵组监测系统'),
+    (['18匿名设备监测系统', '19匿名阀组运维系统', '20匿名电机诊断系统'], '匿名电机诊断系统'),
+], ids=['real-model-numbers', 'tail-only-numbered-batch'])
+def test_numberless_alias_requires_more_than_a_numeric_title_prefix(service, site_projects, tmp_path, names, naive_name):
+    tasks = [Task(str(100 + n), title, ACCOUNT.id, Stage.READY, 'r1',
+                  original_batch_id='verify-ambiguous-number-prefix') for n, title in enumerate(names)]
+    site_projects.sync(ACCOUNT, tasks)
+    board = service.project_workbench_snapshot()['projects']
+    assert len(board) == 3
+    assert {item['name'] for item in board} == set(names)
+    assert all(item.get('copy_name', item['name']) == item['name'] for item in board)
+    material = tmp_path / f'{naive_name}.docx'
+    material.write_bytes(b'anonymous fixture')
+    assert not service.file_routing(material, personal_account=ACCOUNT.username)['candidates']
+
+
+def test_project_twenty_uses_same_numberless_name_for_word_and_zip(service, site_projects, tmp_path):
+    plain = '匿名总装诊断系统'
+    names = [f'匿名第{n}工段管理系统' for n in range(1, 20)] + [plain]
+    tasks = [Task(str(200 + n), f'{n}{name}', ACCOUNT.id, Stage.READY, 'r1',
+                  original_batch_id='twenty-row-fixture') for n, name in enumerate(names, 1)]
+    site_projects.sync(ACCOUNT, tasks)
+    target = site_projects.binding_for_task(ACCOUNT, tasks[-1])
+    assert target is not None
+    card = next(row for row in service.project_workbench_snapshot(query=plain)['projects'] if row['id'] == target)
+    assert card['copy_name'] == plain and card['name'] == f'20{plain}'
+
+    word = tmp_path / (plain + '.docx')
+    word.write_bytes(b'anonymous word content')
+    zip_path = tmp_path / (plain + '.zip')
+    with ZipFile(zip_path, 'w') as archive:
+        archive.writestr('匿名材料.txt', 'zip fixture')
+    source_bytes = zip_path.read_bytes()
+    for path in (word, zip_path):
+        route = service.file_routing(path, personal_account=ACCOUNT.username)
+        assert not route['requires_choice']
+        assert [row['id'] for row in route['candidates']] == [target]
+        receipt = service.receive_path(path, personal_account=ACCOUNT.username)
+        assert not receipt.get('intake_choice') and not receipt.get('created_project_ids')
+    assert zip_path.read_bytes() == source_bytes
+    assert len(service.list_projects()) == 20
+    assert site_projects.binding_for_task(ACCOUNT, tasks[-1]) == target
+    assert service.get_project(target)['name'] == f'20{plain}'
+
+
 @pytest.mark.parametrize('separator', ['\n', ' '], ids=['separate-lines', 'same-line'])
 def test_pasted_list_reuses_a_numbered_project_already_imported_from_the_site(service, site_projects, separator):
     first = Task('55', '1. 匿名交件系统', ACCOUNT.id, Stage.READY, 'r1')
