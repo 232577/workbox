@@ -66,6 +66,51 @@ def test_word_routes_to_original_project_with_or_without_list_number(service, si
     assert len(service.list_projects()) == 1
 
 
+def test_word_with_plain_name_uses_the_glued_numbered_row_in_a_verified_batch(service, site_projects, tmp_path):
+    titles = ['甲类库存管理系统', '乙类库存管理系统', '丙类库存管理系统']
+    tasks = [Task(str(70 + n), f'{n}{title}', ACCOUNT.id, Stage.READY, 'r1',
+                  original_batch_id='fixture-numbered-batch')
+             for n, title in enumerate(titles, 1)]
+    site_projects.sync(ACCOUNT, tasks)
+    selected_id = site_projects.binding_for_task(ACCOUNT, tasks[2])
+    assert selected_id is not None
+    document = tmp_path / (titles[2] + '.docx')
+    document.write_bytes(b'anonymous document')
+
+    service.receive_path(document, personal_account=ACCOUNT.username)
+
+    project = service.get_project(selected_id)
+    assert project['status'] == '待交付'
+    assert project['name'] == tasks[2].title
+    assert len(service.list_projects()) == 3
+
+
+def test_numberless_upload_requires_choice_for_duplicate_or_unconfirmed_account(service, site_projects, tmp_path):
+    name = '匿名同名管理系统'
+    tasks = [Task(str(60 + n), f'{n}{title}', ACCOUNT.id, Stage.READY, 'r1',
+                  original_batch_id='fixture-ambiguous')
+             for n, title in enumerate([name, '匿名设备管理系统', name], 1)]
+    site_projects.sync(ACCOUNT, tasks)
+    material = tmp_path / (name + '.docx')
+    material.write_bytes(b'anonymous content')
+    matching = {site_projects.binding_for_task(ACCOUNT, tasks[i]) for i in (0, 2)}
+    assert len(matching) == 2 and None not in matching
+    result = service.receive_path(material, personal_account=ACCOUNT.username)
+    assert result['routing']['requires_choice']
+    assert {row['id'] for row in result['routing']['candidates']} == matching
+    assert all(service.get_project(pid)['status'] == '待开发' for pid in matching)
+
+    unique = tmp_path / '匿名设备管理系统.zip'
+    with ZipFile(unique, 'w') as archive:
+        archive.writestr('匿名材料.txt', 'export')
+    target = site_projects.binding_for_task(ACCOUNT, tasks[1])
+    normal = service.file_routing(unique, personal_account=ACCOUNT.username)
+    assert not normal['requires_choice']
+    assert [row['id'] for row in normal['candidates']] == [target]
+    assert service.file_routing(unique, personal_account='different-account')['requires_choice']
+    assert service.file_routing(unique)['requires_choice']
+
+
 @pytest.mark.parametrize('separator', ['\n', ' '], ids=['separate-lines', 'same-line'])
 def test_pasted_list_reuses_a_numbered_project_already_imported_from_the_site(service, site_projects, separator):
     first = Task('55', '1. 匿名交件系统', ACCOUNT.id, Stage.READY, 'r1')

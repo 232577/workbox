@@ -360,6 +360,28 @@ def test_board_copies_only_selected_project_names(board_panel, monkeypatch):
     assert len(copied) == 1 and set(copied[0].splitlines()) == set(titles)
 
 
+def test_numberless_copy_keeps_card_identity_and_real_leading_digits(board_panel, monkeypatch):
+    panel, _ = board_panel
+    account = Account('fixture', '匿名材料员', 'material', 'fixture-session', 'fixture-material')
+    sample = ['1匿名车间系统', '2匿名库存系统', '3匿名巡检系统', '3D空间设计软件', '20万吨储运统计系统']
+    tasks = tuple(Task(str(80 + i), name, account.id, Stage.READY, '1',
+                       original_batch_id='numbered-fixture' if i < 3 else 'separate-source')
+                  for i, name in enumerate(sample))
+    assert panel.service.sync_personal_site_snapshot(Snapshot(account, tasks)) == len(sample)
+    ids = {row['name']: row['id'] for row in panel.service.list_projects()}
+    panel.refresh()
+    copied = []
+    monkeypatch.setattr(QApplication, 'clipboard', lambda: SimpleNamespace(setText=copied.append))
+    requested = QSignalSpy(panel.copied_pending_projects)
+    lane = panel.project_board.lanes['待开发']
+    for name in (sample[1], sample[3], sample[4]):
+        QTest.mouseClick(lane.rows[ids[name]], Qt.LeftButton, Qt.ControlModifier)
+    panel.copy_board_project_names()
+    assert set(copied[-1].splitlines()) == {'匿名库存系统', sample[3], sample[4]}
+    assert set(requested.at(0)[0]) == {ids[sample[1]], ids[sample[3]], ids[sample[4]]}
+    assert panel.service.get_project(ids[sample[1]])['name'] == sample[1]
+
+
 def test_board_groups_verified_original_batches_and_displays_urgency_only(board_panel):
     panel, ids = board_panel
     account = Account('fixture', '匿名材料员', 'material', 'fixture-session', 'fixture-material')

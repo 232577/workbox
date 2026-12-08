@@ -15,6 +15,8 @@ _VERSION_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 _LIST_NUMBER = re.compile(r'^(?P<number>[0-9]{1,3})(?:\. |\.(?=[^\W\d_])|[)、] ?)(?P<title>\S.*)$')
+_GLUED_LIST_NUMBER = re.compile(r'(?P<number>[1-9][0-9]{0,2})(?P<title>[\u3400-\u9fff].+)$')
+_NUMBER_WIDTHS = str.maketrans('０１２３４５６７８９．）', '0123456789.)')
 
 
 class OriginalSiteNameMatch(IntEnum):
@@ -50,6 +52,32 @@ def numbered_project_key(title: str) -> tuple[str, str] | None:
 def numberless_project_key(title: str) -> str | None:
     numbered = numbered_project_key(title)
     return numbered[1] if numbered else None
+
+
+def original_batch_copy_names(rows):
+    """Return aliases only for source identities with evidence of list numbering."""
+    groups, aliases = {}, {}
+    for row in rows:
+        full = row['title'].strip()
+        current = row['available'] and project_name_key(row['name']) == project_name_key(full)
+        normalized_prefix = full.translate(_NUMBER_WIDTHS)
+        match = _LIST_NUMBER.fullmatch(normalized_prefix)
+        if match and current:
+            aliases[row['id']] = full[match.start('title'):]
+        if row['account'] and row['batch']:
+            # A glued prefix can also be part of a name. Require a complete
+            # locally-known consecutive series in the same source batch.
+            match = _GLUED_LIST_NUMBER.fullmatch(normalized_prefix)
+            if match and match['title'][0] in '号年月日台层栋期级组类':
+                match = None
+            groups.setdefault((row['account'], row['batch']), []).append(
+                (row['id'], current, int(match['number']) if match else 0,
+                 full[match.start('title'):] if match else ''))
+    for entries in groups.values():
+        if len(entries) < 3 or sorted(entry[2] for entry in entries) != list(range(1, len(entries) + 1)):
+            continue
+        aliases.update((project_id, title) for project_id, current, _, title in entries if current)
+    return aliases
 
 
 def _list_number_match(local, other):
