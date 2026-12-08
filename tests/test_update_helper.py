@@ -306,19 +306,32 @@ def test_source_no_args_and_windowless_self_check_never_scan_app(monkeypatch):
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Win32 process-handle waiting')
-def test_real_parent_wait_handles_exited_alive_and_timeout_without_killing():
+def test_real_parent_wait_handles_exited_alive_and_timeout_without_killing(tmp_path):
     h = helper()
     flags = subprocess.CREATE_NO_WINDOW
-    exited = subprocess.Popen([sys.executable, '-c', 'pass'], creationflags=flags)
-    exited.wait(timeout=5)
+    # The fixture needs only the standard library, not the virtualenv launcher.
+    python = getattr(sys, '_base_executable', None) or sys.executable
+    exited = subprocess.Popen([python, '-I', '-S', '-c', 'pass'], creationflags=flags)
+    exited.wait(timeout=20)
+    assert exited.returncode == 0
     h.wait_for_parent(exited.pid, timeout_ms=1000)
-    alive = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(.5)'], creationflags=flags)
+    ready = tmp_path / 'parent-ready'
+    alive = subprocess.Popen(
+        [python, '-I', '-S', '-c',
+         'import sys; from pathlib import Path; Path(sys.argv[1]).touch(); sys.stdin.buffer.read(1)',
+         str(ready)], stdin=subprocess.PIPE, creationflags=flags)
     try:
+        deadline = time.monotonic() + 20
+        while not ready.exists() and alive.poll() is None and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert ready.is_file(), 'test parent never initialized'
         with pytest.raises(TimeoutError):
             h.wait_for_parent(alive.pid, timeout_ms=20)
         assert alive.poll() is None
-        h.wait_for_parent(alive.pid, timeout_ms=2000)
-        assert alive.wait(timeout=2) == 0
+        assert alive.stdin is not None
+        alive.stdin.close()
+        h.wait_for_parent(alive.pid, timeout_ms=5000)
+        assert alive.wait(timeout=5) == 0
     finally:
         if alive.poll() is None:
             alive.terminate()
@@ -329,13 +342,14 @@ def test_real_parent_wait_handles_exited_alive_and_timeout_without_killing():
 @pytest.mark.parametrize('parent_alive', [False, True])
 def test_real_cli_waits_then_rejects_invalid_package_without_running_fixture(plan, parent_alive):
     path, config = plan
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(.6)' if parent_alive else 'pass'],
+    python = getattr(sys, '_base_executable', None) or sys.executable
+    child = subprocess.Popen([python, '-I', '-S', '-c', 'import time; time.sleep(.6)' if parent_alive else 'pass'],
                              creationflags=subprocess.CREATE_NO_WINDOW)
-    if not parent_alive:
-        child.wait(timeout=5)
-    config['parent_pid'] = child.pid
-    write_plan(path, config)
     try:
+        if not parent_alive:
+            assert child.wait(timeout=20) == 0
+        config['parent_pid'] = child.pid
+        write_plan(path, config)
         started = time.monotonic()
         result = subprocess.run([sys.executable, '-m', 'workbox.updates.update_helper_main', '--plan', str(path), '--noninteractive'],
             cwd=ROOT, capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
