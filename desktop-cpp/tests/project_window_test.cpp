@@ -875,6 +875,145 @@ void testCollaborationState(const std::filesystem::path& source, const QString& 
     check(window->grab().save(screenshot), "Unable to capture actual collaboration detail.");
 }
 
+void testSiteBoardScope(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    auto window = createSiteBoardScopeTrialWindow(source, {"fixture-material", true, {"202"}});
+    window->show();
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    auto& layout = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    auto& lane = control<QListView>(*window, QStringLiteral("待交付列"));
+    const auto current = QStringLiteral("匿名测试待交件");
+    const auto other = QStringLiteral("匿名测试已交件");
+    const auto local = QStringLiteral("匿名测试百分比%");
+    const auto find = [](QAbstractItemModel* model, const QString& title) {
+        for (int i = 0; i < model->rowCount(); ++i) {
+            const auto index = model->index(i, 0);
+            if (index.data().toString() == title) return index;
+        }
+        return QModelIndex{};
+    };
+    check(find(table.model(), current).isValid() && find(lane.model(), current).isValid() &&
+          !find(table.model(), other).isValid(), "Both layouts must show only the permitted site project.");
+    layout.setCurrentIndex(0);
+    search.setText(other);
+    check(QTest::qWaitFor([&]{ return table.model()->rowCount() == 0; }),
+          "Searching for an out-of-scope record must not reveal it.");
+    search.setText(current);
+    check(QTest::qWaitFor([&]{ return table.model()->rowCount() == 1; }),
+          "Searching for the verified task must return its record.");
+    const auto selected = find(table.model(), current);
+    table.selectionModel()->setCurrentIndex(selected, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    check(refreshSiteBoardScopeTrialWindow(*window, {"fixture-material", false, {"202"}}),
+          "An incomplete refresh must be accepted as local-only.");
+    check(table.model()->rowCount() == 0 && table.selectionModel()->selectedRows().isEmpty() &&
+          !find(lane.model(), current).isValid(), "Scope transitions must invalidate remote selection and both models.");
+    search.clear();
+    check(QTest::qWaitFor([&]{ return find(table.model(), local).isValid(); }),
+          "Local-only access must retain ordinary projects.");
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) {
+        table.setFocus();
+        table.selectAll();
+        QTest::keyClick(&table, Qt::Key_C, Qt::ControlModifier);
+        const auto copied = QApplication::clipboard()->text();
+        check(copied.contains(local) && !copied.contains(current) &&
+              !copied.contains(other), "Select all and copy must use the same scope.");
+    }
+    check(refreshSiteBoardScopeTrialWindow(*window, {"fixture-material", true, {"202"}}) &&
+          find(table.model(), current).isValid(), "Reverified task should return without a database mutation.");
+}
+
+void testSiteScopeSwitch(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    auto window = createSiteBoardScopeTrialWindow(source, {"fixture-material", true, {"202", "203"}});
+    window->show();
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));
+    auto& receipt = control<QComboBox>(*window, QStringLiteral("收件回执筛选"));
+    auto& archive = control<QPushButton>(*window, QStringLiteral("归档或恢复所选项目"));
+    auto& target = control<QComboBox>(*window, QStringLiteral("设置选中项目的状态"));
+    const auto first = QStringLiteral("匿名测试待交件");
+    const auto foreign = QStringLiteral("匿名另账号项目");
+    const auto groupTwo = QStringLiteral("同名批次（same-batch）  共 2 项");
+    const auto groupOne = QStringLiteral("同名批次（same-batch）  共 1 项");
+    const auto titleAt = [&ready](int row) { return ready.model()->index(row, 0).data().toString(); };
+    check(ready.model()->rowCount() == 3 && titleAt(0) == groupTwo && receipt.isHidden(),
+          "Initial batch total must include only the two same-account tasks; receipt filter stays absent.");
+    search.setText(first);
+    check(QTest::qWaitFor([&]{ return ready.model()->rowCount() == 2; }) && titleAt(0) == groupTwo &&
+          titleAt(1) == first, "A search narrows rows but retains the verified batch total.");
+    table.selectRow(0);
+    check(!target.isEnabled() && !archive.isEnabled(), "Scoped fixture actions must remain read-only.");
+    check(refreshSiteBoardScopeTrialWindow(*window, {"fixture-b", true, {"202"}}) &&
+          ready.model()->rowCount() == 0 && table.selectionModel()->selectedRows().isEmpty(),
+          "Changing account must clear selection even when both accounts use the same task ID.");
+    search.clear();
+    check(QTest::qWaitFor([&]{ return ready.model()->rowCount() == 2; }) && titleAt(0) == groupOne &&
+          titleAt(1) == foreign && !target.isEnabled() && !archive.isEnabled(),
+          "The second account must get only its own project and batch total.");
+}
+
+void testSiteScopeRefreshTiming(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    SiteBoardScopeTrial scope{"fixture-dense", true, {}};
+    for (int i = 100; i < 500; ++i) scope.taskIds.push_back(std::to_string(i));
+    auto baseline = createPrototypeWindow(source, PrototypeLayout::boardFirst);
+    auto scoped = createSiteBoardScopeTrialWindow(source, scope);
+    baseline->show();
+    scoped->show();
+    QApplication::processEvents();
+    auto& filter = control<QComboBox>(*baseline, QStringLiteral("按状态筛选"));
+    auto& baseTable = control<QTableView>(*baseline, QStringLiteral("项目清单"));
+    auto& scopedTable = control<QTableView>(*scoped, QStringLiteral("项目清单"));
+    QSignalSpy baseReset(baseTable.model(), &QAbstractItemModel::modelReset);
+    QSignalSpy scopedReset(scopedTable.model(), &QAbstractItemModel::modelReset);
+    check(scopedTable.model()->rowCount() == 876 && baseTable.model()->rowCount() == 876,
+          "The benchmark only compares identical 876-row panels.");
+    for (const auto* lane : {"待开发列", "待交付列", "已完成列"}) {
+        const auto label = QString::fromUtf8(lane);
+        const auto cards = [](const QAbstractItemModel* model) {
+            QStringList values;
+            for (int row = 0; row < model->rowCount(); ++row) {
+                const auto item = model->index(row, 0);
+                if (item.flags().testFlag(Qt::ItemIsSelectable)) values.push_back(item.data().toString());
+            }
+            values.sort();
+            return values;
+        };
+        check(cards(control<QListView>(*baseline, label).model()) ==
+              cards(control<QListView>(*scoped, label).model()),
+              "Both benchmarks need the same visible cards and titles.");
+    }
+    const auto time = [](QWidget& window, auto&& refresh) {
+        QElapsedTimer clock;
+        clock.start();
+        refresh();
+        QApplication::processEvents();
+        check(!window.grab().isNull(), "Unable to paint the refreshed board.");
+        return clock.nsecsElapsed() / 1e6;
+    };
+    const auto refRun = [&] { return time(*baseline, [&] { filter.currentIndexChanged(filter.currentIndex()); }); };
+    const auto scopeRun = [&] { return time(*scoped, [&] {
+        check(refreshSiteBoardScopeTrialWindow(*scoped, scope), "Scoped refresh failed.");
+    }); };
+    for (int warmup = 0; warmup < 3; ++warmup) { refRun(); scopeRun(); }
+    std::array<double, 48> reference{}, verified{};
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        if (i % 2 == 0) { reference[i] = refRun(); verified[i] = scopeRun(); }
+        else { verified[i] = scopeRun(); reference[i] = refRun(); }
+    }
+    check(baseReset.size() == scopedReset.size(), "Both paths must use the same Qt model refresh behavior.");
+    std::sort(reference.begin(), reference.end());
+    std::sort(verified.begin(), verified.end());
+    std::cout << "876-row Qt reload+offscreen paint, 48 each (ms): unscoped median "
+              << (reference[23] + reference[24]) / 2 << ", p95 " << reference[45]
+              << "; scoped median " << (verified[23] + verified[24]) / 2 << ", p95 " << verified[45] << '\n';
+}
+
 void testImportInSameWindow(const QString& source, const QString& config, const QString& port)
 {
     using namespace workbox::prototype;
@@ -1026,6 +1165,14 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--site-scope-switch-contract")) {
+            testSiteScopeSwitch(nativePath(app.arguments().at(2)));
+            return 0;
+        }
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--site-scope-refresh-probe")) {
+            testSiteScopeRefreshTiming(nativePath(app.arguments().at(2)));
+            return 0;
+        }
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--board-layout-contract")) {
             testBoardFirst(nativePath(app.arguments().at(2)));
             return 0;
@@ -1089,6 +1236,7 @@ int main(int argc, char* argv[])
         const auto source = nativePath(app.arguments().at(1));
         testStartupIntegration(source);
         testBoardFirst(source);
+        testSiteBoardScope(source);
         if (QGuiApplication::platformName() == QStringLiteral("offscreen")) testCopyStart(source);
         testWindow(source);
         testFontScale(source);

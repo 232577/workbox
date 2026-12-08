@@ -85,6 +85,13 @@ struct ProjectListing {
     std::vector<IntakeReceiptBatch> receiptOptions;
 };
 
+// Only a caller with an independently verified account and work-list snapshot may provide this.
+struct SiteBoardScope {
+    std::string_view account;
+    bool complete;
+    std::span<const std::string_view> taskIds;
+};
+
 struct RegisteredMaterial {
     std::string filename;
     std::int64_t bytes{};
@@ -116,11 +123,16 @@ public:
     ProjectListing listProjects(std::string_view search = {},
                                 std::optional<Status> status = std::nullopt,
                                 bool archivedOnly = false,
-                                std::optional<std::int64_t> receiptId = std::nullopt) const;
+                                std::optional<std::int64_t> receiptId = std::nullopt,
+                                const SiteBoardScope* scope = nullptr) const;
     // Diagnostic classification only. The caller must have independently verified the account
     // and whether its snapshot covers the entire relevant work list.
     SiteBoardVisibility siteBoardVisibility(std::int64_t projectId, std::string_view account,
                                             bool complete, std::span<const std::string_view> taskIds) const;
+    // Source eligibility, before view search/archive/status filters. A blank or incomplete
+    // verified scope admits local projects only. The caller remains responsible for scope proof.
+    std::vector<std::int64_t> siteBoardEligibleProjectIds(std::string_view account, bool complete,
+                                                        std::span<const std::string_view> taskIds) const;
     // Registered metadata only; no directory discovery, file open or extraction.
     RegisteredMaterials listRegisteredMaterials(std::int64_t projectId) const;
     // Read-only preflight inside an explicitly allowed folder; never extracts nor confirms a delivery.

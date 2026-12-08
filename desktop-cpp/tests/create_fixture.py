@@ -179,6 +179,8 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
         if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
         if verify_original_groups:
+            exercise_site_board_scope(executable, source.parent)
+            exercise_site_board_refresh(executable, source.parent)
             exercise_urgency_contract(executable, source.parent)
             exercise_registered_materials(executable, source.parent)
             exercise_receipt_lane_contract(executable, source.parent)
@@ -189,6 +191,41 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             stress_before = sha256(stress.read_bytes()).digest()
             subprocess.run([str(executable), "--render-timing-contract", str(stress)], check=True)
             assert sha256(stress.read_bytes()).digest() == stress_before
+
+
+def exercise_site_board_scope(executable: Path, folder: Path) -> None:
+    source = folder / "site-scope-switch.db"
+    create_fixture(source, 2)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE original_site_bindings SET source_batch_id='same-batch', "
+                   "source_batch_name='同名批次' WHERE account_username='fixture-material'")
+        db.executemany("UPDATE projects SET name=?,status='待交付' WHERE id=?",
+                       [("匿名同账号第二项", 9), ("匿名另账号项目", 10)])
+        db.executemany("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage,source_batch_id,source_batch_name)
+            VALUES (?,?,?,?,?,'进行中','same-batch','同名批次')""", [
+            ("fixture-material", "203", 9, "匿名同账号第二项", "a-2"),
+            ("fixture-b", "202", 10, "匿名另账号项目", "b-1"),
+        ])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--site-scope-switch-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
+
+
+def exercise_site_board_refresh(executable: Path, folder: Path) -> None:
+    source = folder / "site-scope-dense-refresh.db"
+    create_fixture(source, 871)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("DELETE FROM original_site_bindings")
+        db.execute("DELETE FROM site_task_project_links")
+        db.executemany("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage,source_batch_id,source_batch_name)
+            SELECT 'fixture-dense', CAST(? AS TEXT), id, name, 'dense-revision',
+                '进行中', 'dense-batch', '模拟批次' FROM projects WHERE id=?""",
+            [(number, number) for number in range(100, 500)])
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--site-scope-refresh-probe", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
 
 
 def exercise_registered_materials(executable: Path, folder: Path) -> None:

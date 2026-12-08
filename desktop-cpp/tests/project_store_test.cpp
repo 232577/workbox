@@ -94,6 +94,28 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     check(ProjectStore(legacy).siteBoardVisibility(3,"fixture-material",true,currentTasks)==
               SiteBoardVisibility::unresolvedBinding,
           "A legacy site-origin row without a verified binding is not a local-only project.");
+    const auto validateBatch = [](const ProjectStore& sample, std::string_view account, bool complete,
+                                  std::span<const std::string_view> tasks) {
+        std::vector<Id> expected;
+        for (const auto& row : sample.listProjects().projects) {
+            const auto visibility = sample.siteBoardVisibility(row.id, account, complete, tasks);
+            if (visibility == SiteBoardVisibility::local || visibility == SiteBoardVisibility::currentTask)
+                expected.push_back(row.id);
+        }
+        std::sort(expected.begin(), expected.end());
+        const auto eligible = sample.siteBoardEligibleProjectIds(account, complete, tasks);
+        std::vector<Id> actual;
+        for (const auto& row : sample.listProjects().projects)
+            if (std::binary_search(eligible.begin(), eligible.end(), row.id)) actual.push_back(row.id);
+        std::sort(actual.begin(), actual.end());
+        check(std::is_sorted(eligible.begin(), eligible.end()) && actual == expected,
+              "The batched reader must preserve the known visibility rules without per-card reads.");
+    };
+    validateBatch(store, "fixture-material", true, currentTasks);
+    validateBatch(store, "fixture-merged", true, currentTasks);
+    validateBatch(store, "fixture-material", false, currentTasks);
+    validateBatch(store, "", true, currentTasks);
+    validateBatch(ProjectStore(legacy), "fixture-material", true, currentTasks);
     check(projectIds(store.listProjects("  aLpHa  ")) == std::vector<Id>{1},
           "Project-name search must trim and ignore ASCII case.");
     check(projectIds(store.listProjects("%")) == std::vector<Id>{2},
@@ -288,6 +310,25 @@ void checkOriginalBatch(const std::filesystem::path& source,
     expect(store.listProjects({}, std::nullopt, true), 5, "orig-61", 3, 1, 1);
     expect(ProjectStore(deleted).listProjects(), 1, "orig-61", 2, 1, 0);
     expect(ProjectStore(restored).listProjects(), 1, "orig-61", 3, 1, 1);
+    const std::array<std::string_view, 3> tasks{"202","207","205"};
+    using workbox::prototype::SiteBoardScope;
+    const SiteBoardScope material{"fixture-material", true, tasks};
+    const auto scoped = store.listProjects({}, std::nullopt, false, std::nullopt, &material);
+    check(projectIds(scoped) == std::vector<Id>{3} &&
+          scoped.statusCounts == std::array<int, 4>{0, 0, 1, 0},
+          "Foreign and unresolved rows must not appear in either the scoped list or the counts.");
+    expect(scoped, 3, "orig-61", 1, 0, 1);
+    expect(store.listProjects("测试批次", Status::ready, false, std::nullopt, &material),
+           3, "orig-61", 1, 0, 1);
+    check(store.listProjects("Alpha", std::nullopt, false, std::nullopt, &material).projects.empty(),
+          "Search must not return another account by title.");
+    check(scoped.receiptOptions.empty() && scoped.projects[0].receiptBatches.empty() &&
+          scoped.projects[0].intakeBatchTotal == 0 && scoped.projects[0].intakeBatchId == 0,
+          "A scoped list must not expose unverified cross-account receipt or intake totals.");
+    const SiteBoardScope offline{"fixture-material", false, tasks};
+    const auto disconnected = store.listProjects({}, std::nullopt, false, std::nullopt, &offline);
+    check(disconnected.projects.empty() && disconnected.statusCounts == std::array<int, 4>{},
+          "A partial snapshot cannot reveal old remote projects.");
 }
 
 void checkZipPreflight(const std::filesystem::path& source, const std::filesystem::path& allowed,

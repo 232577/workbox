@@ -603,13 +603,48 @@ RegisteredMaterials ProjectStore::listRegisteredMaterials(std::int64_t projectId
 }
 
 ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
-                                         bool archivedOnly, std::optional<std::int64_t> receiptId) const {
+                                         bool archivedOnly, std::optional<std::int64_t> receiptId,
+                                         const SiteBoardScope* scope) const {
     search = trimSearch(search);
     if (search.size() > 4000) {
         throw std::invalid_argument("搜索文字过长。");
     }
+    if (scope && receiptId) return {};
+    const auto eligible = scope
+        ? siteBoardEligibleProjectIds(scope->account, scope->complete, scope->taskIds) : std::vector<std::int64_t>{};
+    const auto admitted = [&](std::int64_t id) {
+        return !scope || std::binary_search(eligible.begin(), eligible.end(), id);
+    };
     std::unordered_map<std::int64_t, OriginalSiteBatch> siteBatchByProject;
-    if (originalSiteBatchColumns_) {
+    if (scope && originalSiteBatchColumns_ && scope->complete && !scope->account.empty() && !eligible.empty()) {
+        std::unordered_map<std::string, OriginalSiteBatch> totals;
+        std::unordered_map<std::int64_t, std::string> membership;
+        Statement batches(connection_.get(), R"sql(
+            SELECT o.active_project_id, o.source_batch_id, TRIM(COALESCE(o.source_batch_name,'')), p.status
+            FROM original_site_active_projects o JOIN projects p ON p.id=o.active_project_id
+            LEFT JOIN project_deletions d ON d.project_id=p.id
+            WHERE o.account_username=? AND o.source_batch_id!='' AND d.deleted_at IS NULL
+        )sql");
+        batches.bind(1, scope->account);
+        while (batches.next()) {
+            const auto id = batches.integer(0);
+            if (!admitted(id)) continue;
+            const auto batchId = batches.text(1);
+            const auto name = batches.text(2);
+            const auto state = parseStatus(batches.text(3));
+            if (!membership.emplace(id, batchId).second) continue;
+            auto& total = totals.try_emplace(batchId, OriginalSiteBatch{batchId, {}, 0, 0, 0}).first->second;
+            if (name > total.label) total.label = name;
+            ++total.total;
+            if (state == Status::delivered) ++total.delivered;
+            if (state == Status::ready) ++total.pendingDelivery;
+        }
+        for (const auto& [id, batchId] : membership) {
+            auto& entry = totals.at(batchId);
+            if (entry.label.empty()) entry.label = "原站批次 " + batchId;
+            siteBatchByProject.emplace(id, entry);
+        }
+    } else if (!scope && originalSiteBatchColumns_) {
         // Match the released board's authoritative active bindings, not title or guessed membership.
         Statement batches(connection_.get(), R"sql(
             WITH totals AS (
@@ -638,7 +673,7 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
     ProjectListing result;
     ReceiptMemberships receipts;
     try {
-        receipts = readReceiptMemberships(connection_.get());
+        if (!scope) receipts = readReceiptMemberships(connection_.get());
     } catch (const std::runtime_error&) {
         // Optional receipt metadata must not make the verified base project list unreadable.
         receipts.warnings = 1;
@@ -646,8 +681,9 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
     result.receiptWarnings = receipts.warnings;
     result.receiptOptions = std::move(receipts.options);
     while (statement.next()) {
-        const auto state = parseStatus(statement.text(2));
         const auto id = statement.integer(0);
+        if (!admitted(id)) continue;
+        const auto state = parseStatus(statement.text(2));
         auto receipt = receipts.byProject.find(id);
         if (receiptId && (receipt == receipts.byProject.end() ||
                 std::none_of(receipt->second.begin(), receipt->second.end(),
@@ -663,10 +699,10 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                                        statement.text(5), statement.integer(6) != 0,
                                        binding == originalSiteBindings_.end()
                                            ? std::nullopt : std::optional{binding->second},
-                                       statement.integer(7),
+                                       scope ? 0 : statement.integer(7),
                                        siteBatch == siteBatchByProject.end()
                                            ? std::nullopt : std::optional{siteBatch->second},
-                                       statement.integer(8),
+                                       scope ? 0 : statement.integer(8),
                                        receipt == receipts.byProject.end()
                                            ? std::vector<IntakeReceiptBatch>{} : std::move(receipt->second),
                                        state == Status::delivered && collaboration != collaborationByProject_.end()
@@ -714,6 +750,60 @@ SiteBoardVisibility ProjectStore::siteBoardVisibility(std::int64_t projectId, st
         return Decision::local;
     } catch (const std::runtime_error&) {
         return Decision::unresolvedBinding;
+    }
+}
+
+std::vector<std::int64_t> ProjectStore::siteBoardEligibleProjectIds(
+        std::string_view account, bool complete, std::span<const std::string_view> taskIds) const {
+    using Id = std::int64_t;
+    try {
+        auto* db = connection_.get();
+        std::unordered_set<std::string> schema;
+        Statement objects(db, R"sql(
+            SELECT name FROM sqlite_master
+            WHERE (type='view' AND name IN ('project_canonical','original_site_active_projects'))
+               OR (type='table' AND name IN ('original_site_bindings','site_task_project_links'))
+        )sql");
+        while (objects.next()) schema.insert(objects.text(0));
+
+        std::unordered_set<Id> siteOwned, visibleRemote;
+        const bool hasCanonical = schema.contains("project_canonical");
+        for (const char* table : {"original_site_bindings", "site_task_project_links"}) {
+            if (!schema.contains(table)) continue;
+            const auto sql = hasCanonical
+                ? std::string("SELECT DISTINCT COALESCE(c.canonical_id,site.project_id) FROM ") + table +
+                      " site LEFT JOIN project_canonical c ON c.project_id=site.project_id"
+                : std::string("SELECT DISTINCT project_id FROM ") + table;
+            Statement links(db, sql);
+            while (links.next()) siteOwned.insert(links.integer(0));
+        }
+
+        if (schema.contains("original_site_active_projects")) {
+            const std::unordered_set<std::string_view> confirmed(taskIds.begin(), taskIds.end());
+            Statement bindings(db, R"sql(
+                SELECT active_project_id, MIN(account_username), MIN(task_id), MIN(available), COUNT(*)
+                FROM original_site_active_projects GROUP BY active_project_id
+            )sql");
+            while (bindings.next()) {
+                const auto id = bindings.integer(0);
+                siteOwned.insert(id);
+                if (complete && !account.empty() && bindings.integer(4) == 1 && bindings.integer(3) == 1 &&
+                        bindings.text(1) == account && confirmed.contains(bindings.text(2))) {
+                    visibleRemote.insert(id);
+                }
+            }
+        }
+
+        Statement projects(db, "SELECT id FROM projects ORDER BY id");
+        std::vector<Id> eligible;
+        while (projects.next()) {
+            const auto id = projects.integer(0);
+            if (!siteOwned.contains(id) || visibleRemote.contains(id)) eligible.push_back(id);
+        }
+        return eligible;
+    } catch (const std::runtime_error&) {
+        // On a changed/inconsistent source schema, an unscoped list is not a safe fallback.
+        return {};
     }
 }
 

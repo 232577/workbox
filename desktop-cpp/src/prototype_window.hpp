@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 class QWidget;
 
@@ -17,6 +18,15 @@ std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& sour
 // Fixture windows follow committed snapshots without permitting local edits.
 std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source);
 bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject);
+// Read-only anonymous acceptance fixture; not a source of authenticated account data.
+struct SiteBoardScopeTrial {
+    std::string account;
+    bool complete{};
+    std::vector<std::string> taskIds;
+};
+std::unique_ptr<QWidget> createSiteBoardScopeTrialWindow(const std::filesystem::path& source,
+                                                         SiteBoardScopeTrial scope);
+bool refreshSiteBoardScopeTrialWindow(QWidget& window, SiteBoardScopeTrial scope);
 class StartupStore;
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
                                                  std::unique_ptr<StartupStore> store);

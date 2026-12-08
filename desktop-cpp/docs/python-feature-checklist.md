@@ -1,6 +1,6 @@
 # WorkBox Python → C++ 功能验收清单
 
-基准：已安装的 Python 正式版 [v1.0.0.20261205.1](https://github.com/232577/workbox/releases/tag/v1.0.0.20261205.1)，源码 `7180df46289a949c124d6ad68bd2044dce87b9b8`。按桌面入口、服务、原站/团队流程和现用版测试交叉核对，拆成 **62 项**。基准后来更新时，先比较新入口、数据格式和已有功能差异，再添条目，不复用旧结论。
+基准：建立清单时的 Python 正式版 [v1.0.0.20261205.1](https://github.com/232577/workbox/releases/tag/v1.0.0.20261205.1)，标签解析后的源码提交为 `fd7ef72dd431550acabf1d8f22590aa8324bf613`。按桌面入口、服务、原站/团队流程和当时的正式版测试交叉核对，拆成 **62 项**。基准后来更新时，先比较新入口、数据格式和已有功能差异，再添条目，不复用旧结论。
 
 状态：**待验收**表示没有足够的 C++ 对等证据，不表示原版缺功能；**隔离**只覆盖表述的测试范围；**对等通过**必须有相同入口、成功与失败分支、数据回读和对应 Windows 证据。项目管理中的旧手工任务交接入口已退役，迁移保留历史记录，不恢复旧页面。正式切换前，还要验收真实授权环境及安装／升级／回退。
 
@@ -29,7 +29,7 @@
 | PJ06 | 单项及批量改状态 | 只改选中项目；阻塞状态和有效历史不能被绕过 | tests/test_bulk_project_status_refresh.py | 隔离：内存副本状态修改 |
 | PJ06a | 复制项目名后开工 | 只处理复制所选的待开发项目；本机成功不等于网页已确认，网页结果不明不重发 | tests/test_toolbox_project_board.py、tests/team_delivery/test_personal_desktop_flow.py（草稿 #180） | 隔离：看板复制、本地绑定及 Windows 本机 HTTP 模拟站独立读回已验，响应丢失或进程重启不重复发送，错账号或旧绑定不提交。产品浏览器和正式原站未接 |
 | PJ07 | 紧急程度及批量加急 | 原站紧急级别与本地加急分别展现；批量操作不漏项 | tests/test_bulk_urgency.py | 隔离：颜色与可访问性 |
-| PJ08 | 批次色标、合并回溯和未分批 | 同项目可有多次收件关联；批次总数不等于筛选后数量 | tests/test_project_batch_markers_ui.py、tests/test_project_batch_merge_history.py | 隔离：部分标签与分组 |
+| PJ08 | 批次色标、合并回溯和未分批 | 同项目可有多次收件关联；批次总数不等于筛选后数量 | tests/test_project_batch_markers_ui.py、tests/test_project_batch_merge_history.py | 隔离：部分标签与分组；匿名账号切换时，同批次按账号计数，搜索不改变总数 |
 | PJ09 | 项目归档、删除和恢复 | 隐藏或恢复记录不删除实体材料；选择批量目标需可核对 | tests/test_project_deletion.py、tests/test_bulk_project_delete.py | 隔离：归档、恢复副本 |
 | PJ10 | 项目重命名、并入已有项目 | 先预览再确认；材料、名称别名、批次和有效交付历史保持关联 | tests/test_project_rename_merge_service.py、tests/test_project_merge_database.py | 待验收 |
 | PJ11 | 项目类型、默认类型及选择器 | 可新设默认；不能回填已有类型；统计按当前分类口径 | tests/test_default_project_type.py、tests/test_project_type_picker.py | 待验收 |

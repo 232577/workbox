@@ -611,10 +611,12 @@ public:
                              std::unique_ptr<StartupStore> startupStore = {},
                              PrototypeLayout layoutMode = PrototypeLayout::projectList,
                              bool importTrial = false, DeliveryTrialContinuation afterVerified = {},
-                             SupplementalTrialActions supplemental = {})
+                             SupplementalTrialActions supplemental = {},
+                             std::optional<SiteBoardScopeTrial> siteBoardTrial = std::nullopt)
         : store_(source), source_(source), observeDelivery_(std::move(observer)),
           afterVerified_(std::move(afterVerified)), supplemental_(std::move(supplemental)),
-          boardFirst_(layoutMode == PrototypeLayout::boardFirst), importTrial_(importTrial)
+          boardFirst_(layoutMode == PrototypeLayout::boardFirst),
+          importTrial_(importTrial || siteBoardTrial.has_value()), siteBoardTrial_(std::move(siteBoardTrial))
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
         resize(boardFirst_ ? 1200 : 1010, boardFirst_ ? 780 : 620);
@@ -945,13 +947,13 @@ public:
         }
         previewFontScale(initial);
         applyFontScale(initial, false);
-        render(store_.listProjects());
+        reload();
         if (boardFirst_) view_->setCurrentIndex(1);
     }
 
     bool refreshImportTrial(std::int64_t expectedProject)
     {
-        if (!importTrial_ || expectedProject < 1 || delivery_) return false;
+        if (!importTrial_ || siteBoardTrial_ || expectedProject < 1 || delivery_) return false;
         try {
             ProjectStore snapshot(source_);
             const auto listing = snapshot.listProjects();
@@ -966,6 +968,13 @@ public:
             reload();
             return true;
         } catch (const std::exception&) { return false; }
+    }
+
+    bool refreshSiteBoardScopeTrial(SiteBoardScopeTrial scope)
+    {
+        if (!siteBoardTrial_) return false;
+        siteBoardTrial_ = std::move(scope);
+        return reload();
     }
 
     bool setTrialSiteState(VerifiedTrialDelivery receipt, TrialSiteState state)
@@ -1555,7 +1564,7 @@ private:
         receiptFilter_->setVisible(!entries.empty());
     }
 
-    void reload()
+    bool reload()
     {
         const int selectedFilter = filter_->currentIndex();
         std::optional<Status> status;
@@ -1566,14 +1575,21 @@ private:
             const auto search = search_->text().trimmed().toUtf8().toStdString();
             const auto archive = archivedView();
             const auto receipt = selectedReceipt();
+            std::vector<std::string_view> taskIds;
+            if (siteBoardTrial_) {
+                taskIds.assign(siteBoardTrial_->taskIds.begin(), siteBoardTrial_->taskIds.end());
+            }
+            const SiteBoardScope scope{siteBoardTrial_ ? std::string_view(siteBoardTrial_->account) : std::string_view{},
+                                       siteBoardTrial_ && siteBoardTrial_->complete, taskIds};
+            const auto* verifiedScope = siteBoardTrial_ ? &scope : nullptr;
             if (pendingDelivery_.empty() && unverifiedDelivery_.empty()) {
-                render(store_.listProjects(search, status, archive, receipt));
-                return;
+                render(store_.listProjects(search, status, archive, receipt, verifiedScope));
+                return true;
             }
             // A fresh snapshot can contain a later commit whose result this window
             // has not verified. Keep its display state (and status-filter counts)
             // pending until its own proof succeeds. Do not alter the snapshot.
-            auto listing = store_.listProjects(search, std::nullopt, archive, receipt);
+            auto listing = store_.listProjects(search, std::nullopt, archive, receipt, verifiedScope);
             for (auto& project : listing.projects) {
                 if (project.status != Status::delivered ||
                     (!pendingDelivery_.contains(project.id) && !unverifiedDelivery_.contains(project.id))) continue;
@@ -1584,8 +1600,11 @@ private:
             }
             if (status) std::erase_if(listing.projects, [status](const Project& row) { return row.status != *status; });
             render(std::move(listing));
+            return true;
         } catch (const std::exception& error) {
+            if (siteBoardTrial_) render(ProjectListing{});
             showError(this, QStringLiteral("无法刷新项目清单"), error);
+            return false;
         }
     }
 
@@ -1895,6 +1914,7 @@ private:
     QWidget* detailsPane_{};
     bool boardFirst_{};
     bool importTrial_{};
+    std::optional<SiteBoardScopeTrial> siteBoardTrial_;
     bool detailOpen_{};
     std::array<QLabel*, 3> laneHeaders_{};
     std::array<QListView*, 3> laneViews_{};
@@ -1937,6 +1957,20 @@ bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject)
 {
     auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
     return prototype && prototype->refreshImportTrial(expectedProject);
+}
+
+std::unique_ptr<QWidget> createSiteBoardScopeTrialWindow(const std::filesystem::path& source,
+                                                         SiteBoardScopeTrial scope)
+{
+    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
+        DeliveryTrialWake::poll, nullptr, PrototypeLayout::boardFirst, false, DeliveryTrialContinuation{},
+        SupplementalTrialActions{}, std::move(scope));
+}
+
+bool refreshSiteBoardScopeTrialWindow(QWidget& window, SiteBoardScopeTrial scope)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->refreshSiteBoardScopeTrial(std::move(scope));
 }
 
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
