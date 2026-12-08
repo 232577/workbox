@@ -125,6 +125,10 @@ public:
                                 bool archivedOnly = false,
                                 std::optional<std::int64_t> receiptId = std::nullopt,
                                 const SiteBoardScope* scope = nullptr) const;
+    // Preflight for ordinary-project export only; no filesystem operation. A missing
+    // selection requests all eligible pending IDs. An explicit selection never widens.
+    std::optional<std::vector<std::int64_t>> scopedProjectExportIds(
+        const SiteBoardScope& scope, std::optional<std::span<const std::int64_t>> selected = std::nullopt) const;
     // Diagnostic classification only. The caller must have independently verified the account
     // and whether its snapshot covers the entire relevant work list.
     SiteBoardVisibility siteBoardVisibility(std::int64_t projectId, std::string_view account,

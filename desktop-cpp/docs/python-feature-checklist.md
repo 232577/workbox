@@ -33,7 +33,7 @@
 | PJ09 | 项目归档、删除和恢复 | 隐藏或恢复记录不删除实体材料；选择批量目标需可核对 | tests/test_project_deletion.py、tests/test_bulk_project_delete.py | 隔离：归档、恢复副本 |
 | PJ10 | 项目重命名、并入已有项目 | 先预览再确认；材料、名称别名、批次和有效交付历史保持关联 | tests/test_project_rename_merge_service.py、tests/test_project_merge_database.py | 待验收 |
 | PJ11 | 项目类型、默认类型及选择器 | 可新设默认；不能回填已有类型；统计按当前分类口径 | tests/test_default_project_type.py、tests/test_project_type_picker.py | 待验收 |
-| PJ12 | 项目列表复制、待开发名单、批次及项目表导出 | 明确范围、筛选和选择；导出不修改项目 | tests/test_project_list_copy.py、tests/test_pending_project_export_ui.py、tests/test_project_batch_export.py、tests/test_project_table_export_ui.py | 待验收 |
+| PJ12 | 项目列表复制、待开发名单、批次及项目表导出 | 明确范围、筛选和选择；导出不修改项目 | tests/test_project_list_copy.py、tests/test_pending_project_export_ui.py、tests/test_project_batch_export.py、tests/test_project_table_export_ui.py | 隔离：已测切号后复制、日常待开发名单范围和明确选中编号校验；未接导出入口、批次或 XLSX 写入 |
 | PJ13 | 交付后看板补位与滚动 | 仅目标移动，下方补位，上方、选择及滚动锚点不跳 | tests/test_project_refresh_performance_ui.py、workbox/desktop/completed_lane_geometry.py | 隔离：补位与选择 |
 | PJ14 | 工作目录打开或迁移 | 只认登记路径；冲突、跨卷、失败恢复时保护文件 | tests/test_project_directory_changes.py、workbox/storage/project_directory_changes.py | 待验收 |
 

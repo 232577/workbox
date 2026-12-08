@@ -753,6 +753,31 @@ SiteBoardVisibility ProjectStore::siteBoardVisibility(std::int64_t projectId, st
     }
 }
 
+std::optional<std::vector<std::int64_t>> ProjectStore::scopedProjectExportIds(
+        const SiteBoardScope& scope, std::optional<std::span<const std::int64_t>> selected) const {
+    constexpr std::size_t maxDataRows = 1'048'575;  // One Excel row is reserved for headers.
+    if (selected && (selected->empty() || selected->size() > maxDataRows)) return std::nullopt;
+    const auto listing = listProjects({}, selected ? std::nullopt : std::optional{Status::pending},
+                                      false, std::nullopt, &scope);
+    std::vector<std::int64_t> ids;
+    if (!selected) {
+        if (listing.projects.size() > maxDataRows) return std::nullopt;
+        ids.reserve(listing.projects.size());
+        for (const auto& project : listing.projects) ids.push_back(project.id);
+        return ids;
+    }
+    std::unordered_set<std::int64_t> eligible;
+    eligible.reserve(listing.projects.size());
+    for (const auto& project : listing.projects) eligible.insert(project.id);
+    std::unordered_set<std::int64_t> seen;
+    ids.reserve(selected->size());
+    for (const auto id : *selected) {
+        if (id <= 0 || !eligible.contains(id)) return std::nullopt;
+        if (seen.insert(id).second) ids.push_back(id);
+    }
+    return ids;
+}
+
 std::vector<std::int64_t> ProjectStore::siteBoardEligibleProjectIds(
         std::string_view account, bool complete, std::span<const std::string_view> taskIds) const {
     using Id = std::int64_t;
