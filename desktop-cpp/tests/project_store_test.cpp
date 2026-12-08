@@ -126,6 +126,21 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
           store.scopedProjectExportIds(switchedExportScope, ProjectExportMode::allPending) == std::vector<Id>{1, 8},
           "Pending export must preserve ordinary pending order and not include the other account's canonical row.");
     const auto orderedSelection = std::array<Id, 3>{3, 2, 3};
+    const auto exportRows = store.scopedProjectExportSourceRows(
+        exportScope, ProjectExportMode::selectedRows, orderedSelection);
+    check(exportRows && exportRows->size() == 2 &&
+          (*exportRows)[0].id == 3 && (*exportRows)[0].status == Status::ready &&
+          (*exportRows)[0].dueDate == "2026-12-10" && !(*exportRows)[0].createdAt.empty() &&
+          !(*exportRows)[0].urgent &&
+          (*exportRows)[1].id == 2 && (*exportRows)[1].urgent,
+          "The raw export snapshot must retain selection order and the original typed fields.");
+    const auto pendingRows = store.scopedProjectExportSourceRows(switchedExportScope, ProjectExportMode::allPending);
+    check(pendingRows && pendingRows->size() == 2 && (*pendingRows)[0].id == 1 &&
+          (*pendingRows)[0].notes == "review note" && (*pendingRows)[1].id == 8,
+          "The raw pending export reads records and notes in the verified scope.");
+    check(!store.scopedProjectExportSourceRows(switchedExportScope, ProjectExportMode::selectedRows, orderedSelection) &&
+          !store.scopedProjectExportSourceRows(exportScope, ProjectExportMode::filteredRows),
+          "Raw export must reject stale and empty selections without returning a partial table.");
     for (const auto mode : {ProjectExportMode::filteredRows, ProjectExportMode::selectedRows}) {
         check(store.scopedProjectExportIds(exportScope, mode, orderedSelection) == std::vector<Id>{3, 2},
               "Explicit export must preserve frozen visible or selected order without adding rows.");

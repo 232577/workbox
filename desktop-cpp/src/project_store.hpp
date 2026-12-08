@@ -22,6 +22,19 @@ enum class SyncState { absent, pending, applied, review };
 enum class SiteBoardVisibility { local, currentTask, otherAccount, noVerifiedList, missingTask, unresolvedBinding };
 enum class ProjectExportMode { allPending, filteredRows, selectedRows };
 
+// Raw ordinary-view metadata. Date formatting, receipt codes and writing
+// a workbook are separate from taking this read-only selection snapshot.
+struct ProjectExportSourceRow {
+    std::int64_t id;
+    std::string name;
+    Status status;
+    std::string typeName;
+    std::string createdAt;
+    bool urgent;
+    std::string dueDate;
+    std::string notes;
+};
+
 struct OriginalSiteBinding {
     std::string taskId;
     std::string accountUsername;
@@ -129,6 +142,9 @@ public:
     // Read-only preflight. Filtered and selected modes require the caller's frozen
     // visible IDs. Only the explicit all-pending command can omit them.
     std::optional<std::vector<std::int64_t>> scopedProjectExportIds(
+        const SiteBoardScope& scope, ProjectExportMode mode,
+        std::span<const std::int64_t> frozenIds = {}) const;
+    std::optional<std::vector<ProjectExportSourceRow>> scopedProjectExportSourceRows(
         const SiteBoardScope& scope, ProjectExportMode mode,
         std::span<const std::int64_t> frozenIds = {}) const;
     // Diagnostic classification only. The caller must have independently verified the account

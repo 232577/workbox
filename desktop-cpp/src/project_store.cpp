@@ -211,6 +211,16 @@ private:
     bool committed_ = false;
 };
 
+class ReadSnapshot {
+public:
+    explicit ReadSnapshot(sqlite3* db) : db_(db) { execute(db_, "BEGIN DEFERRED"); }
+    ~ReadSnapshot() { sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
+    ReadSnapshot(const ReadSnapshot&) = delete;
+    ReadSnapshot& operator=(const ReadSnapshot&) = delete;
+private:
+    sqlite3* db_;
+};
+
 Status parseStatus(const std::string& value) {
     for (std::size_t index = 0; index < statusNames.size(); ++index) {
         if (value == statusNames[index]) {
@@ -779,6 +789,51 @@ std::optional<std::vector<std::int64_t>> ProjectStore::scopedProjectExportIds(
         if (seen.insert(id).second) ids.push_back(id);
     }
     return ids;
+}
+
+std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectExportSourceRows(
+        const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> frozenIds) const {
+    try {
+        auto* db = connection_.get();
+        const ReadSnapshot snapshot(db);
+        const auto ids = scopedProjectExportIds(scope, mode, frozenIds);
+        if (!ids || ids->empty()) return std::nullopt;
+        std::vector<ProjectExportSourceRow> result;
+        result.reserve(ids->size());
+        constexpr std::size_t chunkSize = 800;
+        for (std::size_t start = 0; start < ids->size(); start += chunkSize) {
+            const auto count = std::min(chunkSize, ids->size() - start);
+            std::string sql = R"sql(
+                SELECT p.id,p.name,p.status,t.name,p.created_at,p.urgent,d.due_date,d.notes
+                FROM projects p
+                LEFT JOIN project_details d ON d.project_id=p.id
+                LEFT JOIN project_type_links l ON l.project_id=p.id
+                LEFT JOIN project_types t ON t.id=l.type_id
+                WHERE p.id IN ()sql";
+            for (std::size_t i = 0; i < count; ++i) sql += i ? ",?" : "?";
+            sql += ')';
+            Statement query(db, sql);
+            for (std::size_t i = 0; i < count; ++i)
+                query.bind(static_cast<int>(i + 1), (*ids)[start + i]);
+            std::unordered_map<std::int64_t, ProjectExportSourceRow> rows;
+            rows.reserve(count);
+            while (query.next()) {
+                const auto id = query.integer(0);
+                if (!rows.emplace(id, ProjectExportSourceRow{id, query.text(1), parseStatus(query.text(2)),
+                                  query.text(3), query.text(4), query.integer(5) != 0,
+                                  query.text(6), query.text(7)}).second)
+                    return std::nullopt;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto found = rows.find((*ids)[start + i]);
+                if (found == rows.end()) return std::nullopt;
+                result.push_back(std::move(found->second));
+            }
+        }
+        return result;
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
 }
 
 std::vector<std::int64_t> ProjectStore::siteBoardEligibleProjectIds(
