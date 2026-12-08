@@ -111,6 +111,70 @@ def test_numberless_upload_requires_choice_for_duplicate_or_unconfirmed_account(
     assert service.file_routing(unique)['requires_choice']
 
 
+def test_numberless_zip_intake_links_the_existing_project_without_rewriting_source(service, site_projects, tmp_path):
+    name = '匿名二号库存系统'
+    tasks = [Task(str(70 + n), f'{n}{title}', ACCOUNT.id, Stage.READY, 'r1',
+                  original_batch_id='fixture-zip-pair')
+             for n, title in enumerate(['匿名一号库存系统', name, '匿名三号库存系统'], 1)]
+    site_projects.sync(ACCOUNT, tasks)
+    selected_id = site_projects.binding_for_task(ACCOUNT, tasks[1])
+    assert selected_id is not None
+    original = tmp_path / (name + '.zip')
+    with ZipFile(original, 'w') as archive:
+        archive.writestr('匿名材料.txt', 'intake fixture')
+    source_bytes = original.read_bytes()
+
+    result = service.receive_path(original, personal_account=ACCOUNT.username)
+
+    assert not result.get('intake_choice') and not result.get('created_project_ids')
+    assert original.read_bytes() == source_bytes
+    assert len(service.list_projects()) == 3
+    project = service.get_project(selected_id)
+    assert project['name'] == tasks[1].title
+    assert result['project_id'] == selected_id
+    working = Path(result['working_zip_path'])
+    assert working.parent == Path(service.workspaces.get_workspace(selected_id)['path'])
+    assert working.name == original.name and working.read_bytes() == source_bytes
+    assert site_projects.binding_for_task(ACCOUNT, tasks[1]) == selected_id
+    assert not site_projects.pending(ACCOUNT)
+
+
+@pytest.mark.parametrize('split_accounts', [False, True])
+def test_partial_numbered_batch_is_not_inferred_from_another_source(service, site_projects, split_accounts):
+    titles = ['1匿名一号系统', '2匿名二号系统', '3匿名三号系统']
+    local = [Task(str(80 + i), title, ACCOUNT.id, Stage.READY, 'r1', original_batch_id='same-visible-batch')
+             for i, title in enumerate(titles[:2], 1)]
+    site_projects.sync(ACCOUNT, local)
+    if split_accounts:
+        another = Account('another-anonymous', '另一个匿名账号', 'material', 'other-token', 'another-fixture')
+        site_projects.sync(another, [Task('83', titles[2], another.id, Stage.READY,
+                                          'r1', original_batch_id='same-visible-batch')])
+    rows = service.project_workbench_snapshot()['projects']
+    assert all('copy_name' not in row for row in rows)
+    assert {row['name'] for row in rows} == set(titles[:3 if split_accounts else 2])
+
+
+def test_numberless_intake_does_not_revive_archived_project(service, site_projects, tmp_path):
+    titles = ['1匿名一号仓库系统', '2匿名二号仓库系统', '3匿名三号仓库系统']
+    tasks = [Task(str(90 + i), title, ACCOUNT.id, Stage.READY, 'r1', original_batch_id='archive-test')
+             for i, title in enumerate(titles)]
+    site_projects.sync(ACCOUNT, tasks)
+    archived_id = site_projects.binding_for_task(ACCOUNT, tasks[1])
+    assert archived_id is not None
+    service.db.bulk_update_projects([archived_id], archived=True)
+    word = tmp_path / '匿名二号仓库系统.docx'
+    word.write_bytes(b'anonymous fixture')
+
+    result = service.receive_path(word, personal_account=ACCOUNT.username)
+
+    assert result['routing']['requires_choice']
+    assert not result['routing']['candidates']
+    by_id = {row['id']: row for row in service.list_projects(archived=None)}
+    assert len(by_id) == 3 and by_id[archived_id]['archived_at']
+    assert site_projects.binding_for_task(ACCOUNT, tasks[1]) is None  # archived is ineligible
+    assert by_id[archived_id]['original_task_id'] == tasks[1].id
+
+
 @pytest.mark.parametrize('separator', ['\n', ' '], ids=['separate-lines', 'same-line'])
 def test_pasted_list_reuses_a_numbered_project_already_imported_from_the_site(service, site_projects, separator):
     first = Task('55', '1. 匿名交件系统', ACCOUNT.id, Stage.READY, 'r1')
