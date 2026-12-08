@@ -945,6 +945,23 @@ void testSiteScopeSwitch(const std::filesystem::path& source)
     search.setText(first);
     check(QTest::qWaitFor([&]{ return ready.model()->rowCount() == 2; }) && titleAt(0) == groupTwo &&
           titleAt(1) == first, "A search narrows rows but retains the verified batch total.");
+    auto& layout = control<QComboBox>(*window, QStringLiteral("项目视图"));
+    const auto copyVisibleNames = [&table, &layout] {
+        const auto previousLayout = layout.currentIndex();
+        layout.setCurrentIndex(0);
+        check(table.isVisible(), "List layout must be visible for keyboard shortcuts.");
+        table.setFocus();
+        QTest::keyClick(&table, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(&table, Qt::Key_C, Qt::ControlModifier);
+        const auto copied = QApplication::clipboard()->text();
+        layout.setCurrentIndex(previousLayout);
+        return copied;
+    };
+    const auto useIsolatedClipboard = QGuiApplication::platformName() == QStringLiteral("offscreen");
+    if (useIsolatedClipboard) {
+        check(copyVisibleNames() == first,
+              "Select-all and copy must respect both the verified account and its active search.");
+    }
     table.selectRow(0);
     check(!target.isEnabled() && !archive.isEnabled(), "Scoped fixture actions must remain read-only.");
     check(refreshSiteBoardScopeTrialWindow(*window, {"fixture-b", true, {"202"}}) &&
@@ -954,6 +971,11 @@ void testSiteScopeSwitch(const std::filesystem::path& source)
     check(QTest::qWaitFor([&]{ return ready.model()->rowCount() == 2; }) && titleAt(0) == groupOne &&
           titleAt(1) == foreign && !target.isEnabled() && !archive.isEnabled(),
           "The second account must get only its own project and batch total.");
+    if (useIsolatedClipboard) {
+        const auto copied = copyVisibleNames().split(u'\n');
+        check(copied.contains(foreign) && !copied.contains(first),
+              "After switching accounts, select-all and copy must exclude previously visible titles.");
+    }
 }
 
 void testSiteScopeRefreshTiming(const std::filesystem::path& source)
