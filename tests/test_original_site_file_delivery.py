@@ -177,8 +177,9 @@ def test_numberless_intake_does_not_revive_archived_project(service, site_projec
 
 @pytest.mark.parametrize('names,naive_name', [
     (['1型泵组监测系统', '2型阀组运维系统', '3型电机诊断系统'], '型泵组监测系统'),
+    (['1键巡检设备系统', '2键运维设备系统', '3键诊断设备系统'], '键巡检设备系统'),
     (['18匿名设备监测系统', '19匿名阀组运维系统', '20匿名电机诊断系统'], '匿名电机诊断系统'),
-], ids=['real-model-numbers', 'tail-only-numbered-batch'])
+], ids=['real-model-numbers', 'real-key-counts', 'tail-only-numbered-batch'])
 def test_numberless_alias_requires_more_than_a_numeric_title_prefix(service, site_projects, tmp_path, names, naive_name):
     tasks = [Task(str(100 + n), title, ACCOUNT.id, Stage.READY, 'r1',
                   original_batch_id='verify-ambiguous-number-prefix') for n, title in enumerate(names)]
@@ -197,8 +198,8 @@ def test_numberless_alias_requires_more_than_a_numeric_title_prefix(service, sit
         assert not route['candidates']
 
 
-def test_project_twenty_uses_same_numberless_name_for_word_and_zip(service, site_projects, tmp_path):
-    plain = '匿名总装诊断系统'
+@pytest.mark.parametrize('plain', ['匿名总装诊断系统', '键盘布局配置系统'])
+def test_project_twenty_uses_same_numberless_name_for_word_and_zip(service, site_projects, tmp_path, plain):
     names = [f'匿名第{n}工段管理系统' for n in range(1, 20)] + [plain]
     tasks = [Task(str(200 + n), f'{n}{name}', ACCOUNT.id, Stage.READY, 'r1',
                   original_batch_id='twenty-row-fixture') for n, name in enumerate(names, 1)]

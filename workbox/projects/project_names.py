@@ -17,7 +17,7 @@ _VERSION_SUFFIX = re.compile(
 _LIST_NUMBER = re.compile(r'^(?P<number>[0-9]{1,3})(?:\. |\.(?=[^\W\d_])|[)、] ?)(?P<title>\S.*)$')
 _GLUED_LIST_NUMBER = re.compile(r'(?P<number>[1-9][0-9]{0,2})(?P<title>[\u3400-\u9fff].+)$')
 _NUMBER_WIDTHS = str.maketrans('０１２３４５６７８９．）', '0123456789.)')
-_MEANINGFUL_NUMBER_START = re.compile(r'^[号年月日台层栋期级组类型代式轴色相档轮维路线区段分秒元吨米寸度倍]|^万(?:吨|米|元|千瓦)')
+_MEANINGFUL_NUMBER_START = re.compile(r'^[号年月日台层栋期级组类型代式轴色相档轮维路线区段分秒元吨米寸度倍]|^万(?:吨|米|元|千瓦)|^键(?!盘)')
 
 
 class OriginalSiteNameMatch(IntEnum):
