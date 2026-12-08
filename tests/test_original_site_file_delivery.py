@@ -189,7 +189,12 @@ def test_numberless_alias_requires_more_than_a_numeric_title_prefix(service, sit
     assert all(item.get('copy_name', item['name']) == item['name'] for item in board)
     material = tmp_path / f'{naive_name}.docx'
     material.write_bytes(b'anonymous fixture')
-    assert not service.file_routing(material, personal_account=ACCOUNT.username)['candidates']
+    route = service.file_routing(material, personal_account=ACCOUNT.username)
+    if names[0].startswith('18'):
+        assert route.get('requires_choice')
+        assert [row['name'] for row in route['candidates']] == [names[-1]]
+    else:
+        assert not route['candidates']
 
 
 def test_project_twenty_uses_same_numberless_name_for_word_and_zip(service, site_projects, tmp_path):
@@ -219,6 +224,35 @@ def test_project_twenty_uses_same_numberless_name_for_word_and_zip(service, site
     assert len(service.list_projects()) == 20
     assert site_projects.binding_for_task(ACCOUNT, tasks[-1]) == target
     assert service.get_project(target)['name'] == f'20{plain}'
+
+
+@pytest.mark.parametrize('with_duplicate', [False, True])
+@pytest.mark.parametrize('ext', ['.docx', '.pdf', '.zip'])
+def test_glued_prefix_without_source_batch_prompts_instead_of_creating(service, site_projects, tmp_path, ext, with_duplicate):
+    plain = '匿名工业设备接入与数据管理平台'
+    task = Task('55', '3' + plain, ACCOUNT.id, Stage.READY, 'r1')
+    site_projects.sync(ACCOUNT, [task])
+    original = site_projects.binding_for_task(ACCOUNT, task)
+    other = service.receive_text(plain)['project_ids'][0] if with_duplicate else None
+    before = {row['id'] for row in service.list_projects()}
+    path = tmp_path / (plain + ext)
+    if ext == '.zip':
+        with ZipFile(path, 'w') as archive:
+            archive.writestr('匿名材料.txt', 'zip fixture')
+    else:
+        path.write_bytes(b'anonymous word fixture')
+    original_bytes = path.read_bytes()
+    result = service.receive_path(path, personal_account=ACCOUNT.username)
+    assert result.get('intake_choice')
+    assert {row['id'] for row in result['routing']['candidates']} == ({original, other} if other else {original})
+    assert {row['id'] for row in service.list_projects()} == before
+    assert path.read_bytes() == original_bytes
+    assert site_projects.binding_for_task(ACCOUNT, task) == original
+    accepted = service.receive_path(path, project_id=original, manual=True, personal_account=ACCOUNT.username)
+    assert not accepted.get('created_project_ids')
+    assert (accepted.get('project_id') or accepted['file']['project_id']) == original
+    assert path.read_bytes() == original_bytes
+    assert {row['id'] for row in service.list_projects()} == before
 
 
 @pytest.mark.parametrize('separator', ['\n', ' '], ids=['separate-lines', 'same-line'])

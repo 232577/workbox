@@ -34,7 +34,8 @@ from workbox.projects.workflow_policy import read_policy, creation_disabled_mess
 from workbox.projects.site_task_import import import_site_tasks
 from workbox.projects.text_intake import TextProjectConflict, create_intake_message, resolve_text_projects
 from workbox.projects.project_names import (OriginalSiteNameMatch, original_batch_copy_names,
-                                            original_site_name_match, project_name_key, versionless_project_key)
+                                            original_site_name_match, possible_glued_number_key,
+                                            project_name_key, versionless_project_key)
 from functools import wraps
 
 EXTENSIONS = '''
@@ -560,6 +561,18 @@ class DesktopService(WorkBox):
         plain = project_name_key(source.stem)
         alternates = [row for row in all_projects.values() if row.get('copy_name')
                       and project_name_key(row['copy_name']) == plain]
+        confirmed_ids = {row['id'] for row in alternates}
+        possible = [row for row in all_projects.values()
+                    if row['id'] not in confirmed_ids and possible_glued_number_key(row['name']) == plain]
+
+        def review_possible_prefix(named_rows):
+            if not possible:
+                return None
+            candidates = {row['id']: row for row in named_rows + inside + possible
+                          if not row.get('archived_at') and not row.get('deleted_at')
+                          and (not personal_account or row.get('original_account_username') in ('', None, personal_account))}
+            return dict(candidates=list(candidates.values()),
+                        basis='文件名可能省略了项目序号，无法自动确认，请选择原项目', requires_choice=True)
 
         def include_numberless(named_rows):
             ids = {row['id'] for row in named_rows}
@@ -576,6 +589,8 @@ class DesktopService(WorkBox):
                 named = match_projects(source.name, list(all_projects.values()))
             original_named = {row['id'] for row in named}
             named, choice = include_numberless(named)
+            if prefix_review := review_possible_prefix(named):
+                return prefix_review
             if any(row.get('archived_at') or row.get('deleted_at') for row in named):
                 return dict(candidates=[row for row in named if not row.get('archived_at') and not row.get('deleted_at')],
                     basis='ZIP 名称涉及已归档或已删除项目，请恢复项目或人工选择', requires_choice=True)
@@ -623,6 +638,8 @@ class DesktopService(WorkBox):
         if combined is not named['candidates']:
             named = dict(candidates=combined, requires_choice=bool(choice or named.get('requires_choice')),
                          basis='文件名匹配项目的无编号名称')
+        if prefix_review := review_possible_prefix(named['candidates']):
+            return prefix_review
         if any(row.get('archived_at') or row.get('deleted_at') for row in named['candidates']):
             return dict(candidates=[row for row in named['candidates'] if not row.get('archived_at') and not row.get('deleted_at')],
                 basis=named['basis'] + '，涉及已归档或已删除项目，请恢复项目或人工选择', requires_choice=True)

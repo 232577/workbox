@@ -55,6 +55,14 @@ def numberless_project_key(title: str) -> str | None:
     return numbered[1] if numbered else None
 
 
+def possible_glued_number_key(title: str) -> str | None:
+    """Suggest a manual choice, not a confirmed alias, when batch evidence is missing."""
+    match = _GLUED_LIST_NUMBER.fullmatch(normalized_project_name(title))
+    if match and not _MEANINGFUL_NUMBER_START.match(match['title']):
+        return project_name_key(match['title'])
+    return None
+
+
 def original_batch_copy_names(rows):
     """Return aliases only for source identities with evidence of list numbering."""
     groups, aliases = {}, {}
