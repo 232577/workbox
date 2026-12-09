@@ -167,12 +167,29 @@ struct NormalizedProjectNameCandidate {
     std::int64_t id;
     bool blocked;
     std::string name;
+    bool operator==(const NormalizedProjectNameCandidate&) const = default;
 };
 
 struct ProjectNamePreview {
     // False means one or more visible names could not be compared. Not a uniqueness check.
     bool complete{};
     std::vector<NormalizedProjectNameCandidate> candidates;
+};
+
+// An owned, read-only preview, not permission to change or merge either project.
+class FrozenProjectMergePair {
+    friend class ProjectStore;
+    FrozenProjectMergePair() = default;
+    struct Entry {
+        std::int64_t id{};
+        std::string name, status, notes, dueDate;
+        bool operator==(const Entry&) const = default;
+    };
+    Entry source_, target_;
+    std::string proposedName_, account_;
+    std::uint64_t generation_{};
+    std::vector<std::string> taskIds_;
+    std::vector<NormalizedProjectNameCandidate> candidates_;
 };
 
 // The source is opened read-only. Edits apply to this process's private snapshot.
@@ -193,6 +210,9 @@ public:
     // Read-only; names and aliases are not changed, and candidates are never merged here.
     std::optional<ProjectNamePreview> previewNormalizedProjectName(
         std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope = nullptr) const;
+    std::optional<FrozenProjectMergePair> freezeProjectMergePair(
+        std::int64_t sourceId, std::int64_t targetId, std::string_view name, const SiteBoardScope& scope) const;
+    bool recheckProjectMergePair(const FrozenProjectMergePair& pair, const SiteBoardScope& scope) const;
 
     // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
     std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;

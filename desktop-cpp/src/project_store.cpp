@@ -1175,6 +1175,51 @@ std::optional<ProjectNamePreview> ProjectStore::previewNormalizedProjectName(
     return preview;
 }
 
+std::optional<FrozenProjectMergePair> ProjectStore::freezeProjectMergePair(
+    std::int64_t sourceId, std::int64_t targetId, std::string_view name, const SiteBoardScope& scope) const {
+    if (!scope.complete || scope.account.empty() || !scope.sessionGeneration.value_or(0) ||
+        sourceId <= 0 || targetId <= 0 || sourceId == targetId) return std::nullopt;
+    try {
+        auto* db = connection_.get();
+        const ReadSnapshot snapshot(db);
+        const auto preview = previewNormalizedProjectName(sourceId, name, &scope);
+        if (!preview || !preview->complete ||
+            std::none_of(preview->candidates.begin(), preview->candidates.end(),
+                [targetId](const auto& c) { return c.id == targetId && !c.blocked; })) return std::nullopt;
+        Statement rows(db, R"sql(
+            SELECT p.id,p.name,p.status,COALESCE(d.notes,''),COALESCE(d.due_date,'')
+            FROM projects p LEFT JOIN project_details d ON d.project_id=p.id
+            WHERE p.id IN (?,?)
+        )sql");
+        rows.bind(1, sourceId);
+        rows.bind(2, targetId);
+        FrozenProjectMergePair pair;
+        while (rows.next()) {
+            const auto id = rows.integer(0);
+            auto& item = id == sourceId ? pair.source_ : pair.target_;
+            item = {id, rows.text(1), rows.text(2), rows.text(3), rows.text(4)};
+        }
+        if (pair.source_.id != sourceId || pair.target_.id != targetId) return std::nullopt;
+        pair.account_ = scope.account;
+        pair.generation_ = *scope.sessionGeneration;
+        pair.taskIds_ = exportScopeTasks(scope);
+        pair.proposedName_ = name;
+        pair.candidates_ = preview->candidates;
+        return pair;
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+}
+
+bool ProjectStore::recheckProjectMergePair(
+    const FrozenProjectMergePair& pair, const SiteBoardScope& scope) const {
+    if (!scope.complete || scope.account != pair.account_ ||
+        scope.sessionGeneration != pair.generation_ || exportScopeTasks(scope) != pair.taskIds_) return false;
+    const auto current = freezeProjectMergePair(pair.source_.id, pair.target_.id, pair.proposedName_, scope);
+    return current && current->source_ == pair.source_ && current->target_ == pair.target_ &&
+        current->candidates_ == pair.candidates_;
+}
+
 ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,
                                                     const std::filesystem::path& allowedRoot) const {
     using State = ZipDeliverySourceState;

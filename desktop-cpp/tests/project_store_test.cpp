@@ -110,6 +110,30 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
         check(uncertain && !uncertain->complete && uncertain->candidates.size() == 1 &&
                   uncertain->candidates.front().id == 5 && uncertain->candidates.front().blocked,
               "An unsupported visible stored title makes the scan incomplete even with a known match.");
+        ProjectStore mergeTrial(source);
+        const SiteBoardScope session{"fixture-material", true, tasks, 7};
+        const auto pair = mergeTrial.freezeProjectMergePair(2, 3, paddedRemote, session);
+        check(pair && mergeTrial.recheckProjectMergePair(*pair, session),
+              "Keep the chosen source and target under the same verified login.");
+        check(!mergeTrial.freezeProjectMergePair(2, 3, paddedRemote, visible) &&
+              !mergeTrial.freezeProjectMergePair(2, 2, paddedRemote, session) &&
+              !mergeTrial.freezeProjectMergePair(2, 5, nameFor(5), session),
+              "Do not freeze without login proof, for self, or for an archived destination.");
+        const SiteBoardScope loginChanged{"fixture-material", true, tasks, 8};
+        const SiteBoardScope switched{"fixture-office", true, tasks, 7};
+        const SiteBoardScope unverified{"fixture-material", false, tasks, 7};
+        const std::array<std::string_view, 1> changedTasks{"201"};
+        const SiteBoardScope differentSnapshot{"fixture-material", true, changedTasks, 7};
+        check(!mergeTrial.recheckProjectMergePair(*pair, loginChanged) &&
+              !mergeTrial.recheckProjectMergePair(*pair, switched) &&
+              !mergeTrial.recheckProjectMergePair(*pair, unverified) &&
+              !mergeTrial.recheckProjectMergePair(*pair, differentSnapshot),
+              "A stale login or task snapshot invalidates the chosen pair.");
+        auto updated = mergeTrial.readProjectDetails(2);
+        updated.notes += "new local note";
+        mergeTrial.updateProjectDetails(2, updated);
+        check(!mergeTrial.recheckProjectMergePair(*pair, session),
+              "Changing local metadata requires a new preview.");
 #else
         check(!normalized->complete && normalized->candidates.empty(),
               "Missing normalization backend must not imply a unique name.");
