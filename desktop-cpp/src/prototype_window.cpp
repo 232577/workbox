@@ -692,6 +692,27 @@ public:
         receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
         receiptFilter_->hide();
         filters->addWidget(receiptFilter_);
+        auto* resetFilters = new QToolButton;
+        resetFilters->setText(QStringLiteral("重置筛选"));
+        resetFilters->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        resetFilters->setAccessibleName(resetFilters->text());
+        filters->addWidget(resetFilters);
+        connect(resetFilters, &QToolButton::clicked, this, [this] {
+            if (search_->text().isEmpty() && filter_->currentIndex() == 0 &&
+                    archiveFilter_->currentIndex() == 0 && receiptFilter_->currentIndex() == 0) return;
+            searchTimer_.stop();
+            {
+                const QSignalBlocker searchSignals(search_);
+                const QSignalBlocker statusSignals(filter_);
+                const QSignalBlocker archiveSignals(archiveFilter_);
+                const QSignalBlocker receiptSignals(receiptFilter_);
+                search_->clear();
+                filter_->setCurrentIndex(0);
+                archiveFilter_->setCurrentIndex(0);
+                receiptFilter_->setCurrentIndex(0);
+            }
+            reload();
+        });
         view_ = new QComboBox;
         view_->setAccessibleName(QStringLiteral("项目视图"));
         view_->addItem(QStringLiteral("项目清单"));
