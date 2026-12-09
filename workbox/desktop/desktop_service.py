@@ -120,11 +120,30 @@ def _original_copy_names(connection):
     '''))
 
 
+_EDITION_MATERIAL_TAG = re.compile(r'[^\W_][\w.\-]{0,22}版\Z')
+
+
+def _material_name_keys(source, standard):
+    """Full name first, followed by at most two explicit comparison-only labels."""
+    if not standard:
+        return ()
+    full = project_name_key(source.stem)
+    base, _, tag = full.rpartition('_')
+    if not base or not (tag == standard or _EDITION_MATERIAL_TAG.fullmatch(tag)):
+        return ()
+    short, _, previous = base.rpartition('_')
+    if short and ((tag == standard and _EDITION_MATERIAL_TAG.fullmatch(previous))
+                  or (previous == standard and _EDITION_MATERIAL_TAG.fullmatch(tag))):
+        return full, base, short
+    return full, base
+
+
 def _annotated_original_route(db, source, rows, inside, account):
     """A documented material label is not part of the source project's identity."""
     ext = source.suffix.casefold()
-    suffix = {'.docx': '_操作手册', '.zip': '_备注'}.get(ext)
-    if not suffix or not source.stem.endswith(suffix):
+    standard = {'.docx': '操作手册', '.zip': '备注'}.get(ext)
+    keys = _material_name_keys(source, standard)
+    if not keys:
         return None
     if ext == '.zip' and ZIP_PROJECT_CODE.search(source.stem):
         return None  # Explicit project codes have their own routing contract.
@@ -133,23 +152,26 @@ def _annotated_original_route(db, source, rows, inside, account):
         for item in conn.execute('''SELECT c.canonical_id, b.title, b.available, b.account_username
                 FROM original_site_bindings b JOIN project_canonical c ON c.project_id=b.project_id'''):
             bindings.setdefault(item['canonical_id'], []).append(item)
-    if not account and not bindings:
+    if not account and not bindings and keys[0].endswith('_' + standard) and len(keys) == 2:
         return None  # Purely local intake retains its normal provisioning policy.
 
-    for key in (project_name_key(source.stem), project_name_key(source.stem[:-len(suffix)])):
-        if not key:
-            continue
+    def selectable(row):
+        owners = bindings.get(row['id'])
+        return (not row.get('archived_at') and not row.get('deleted_at') and
+                (not owners or (bool(account) and all(b['account_username'] == account for b in owners))))
+
+    for group in (keys[:1], keys[1:]):
         named, uncertain = {}, False
         for row in rows:
             known = [row['name'], row.get('copy_name'), *row.get('name_aliases', [])]
-            exact = any(value and project_name_key(value) == key for value in known)
+            exact = any(value and project_name_key(value) in group for value in known)
             # Source/local names may have diverged, or a batch observation may
             # have expired. Neither is sufficient evidence for automatic intake.
             sources = bindings.get(row['id'], [])
             suspect = any(value and (possible_glued_number_key(value) == key or
                           original_site_name_match(key, value) in (
                               OriginalSiteNameMatch.FULL, OriginalSiteNameMatch.OMITTED_NUMBER))
-                          for value in (row['name'], *(s['title'] for s in sources)))
+                          for value in (row['name'], *(s['title'] for s in sources)) for key in group)
             if not (exact or suspect):
                 continue
             named[row['id']] = row
@@ -158,13 +180,12 @@ def _annotated_original_route(db, source, rows, inside, account):
                  or sources[0]['account_username'] != account))
         if named:
             named.update((r['id'], r) for r in inside)
-            visible = [r for r in named.values() if not r.get('archived_at') and not r.get('deleted_at')
-                       and (not account or not r.get('original_account_username')
-                            or r['original_account_username'] == account)]
+            visible = [r for r in named.values() if selectable(r)]
             choice = uncertain or len(named) != 1 or len(visible) != 1
             return dict(candidates=visible, requires_choice=choice,
                         basis='材料归属需要选择原项目' if choice else '材料文件名匹配已核实项目')
-    return dict(candidates=inside, requires_choice=True, basis='材料文件名未对应到已核实项目，请选择原项目')
+    return dict(candidates=[r for r in inside if selectable(r)], requires_choice=True,
+                basis='材料文件名未对应到已核实项目，请选择原项目')
 
 
 def _read_original_board_metadata(connection):
