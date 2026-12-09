@@ -112,6 +112,16 @@ struct SiteBoardScope {
     std::span<const std::string_view> taskIds;
 };
 
+// Owned values, not string_views into the web worker's replaceable snapshot.
+class FrozenProjectExportSelection {
+    friend class ProjectStore;
+    FrozenProjectExportSelection() = default;
+    std::string account_;
+    std::vector<std::string> taskIds_;
+    ProjectExportMode mode_{};
+    std::vector<std::int64_t> projectIds_;
+};
+
 struct RegisteredMaterial {
     std::string filename;
     std::int64_t bytes{};
@@ -134,6 +144,10 @@ struct ZipDeliverySource {
 // The source is opened read-only. Edits apply to this process's private snapshot.
 class ProjectStore {
 public:
+    std::optional<FrozenProjectExportSelection> freezeProjectExportSelection(
+        const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> visibleIds) const;
+    std::optional<std::vector<ProjectExportSourceRow>> readFrozenProjectExportSelection(
+        const FrozenProjectExportSelection& selection, const SiteBoardScope& current) const;
     explicit ProjectStore(const std::filesystem::path& source);
     bool canEdit() const noexcept { return editable_; }
 

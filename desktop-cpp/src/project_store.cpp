@@ -765,6 +765,34 @@ SiteBoardVisibility ProjectStore::siteBoardVisibility(std::int64_t projectId, st
     }
 }
 
+static std::vector<std::string> exportScopeTasks(const SiteBoardScope& scope) {
+    std::vector<std::string> result(scope.taskIds.begin(), scope.taskIds.end());
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+std::optional<FrozenProjectExportSelection> ProjectStore::freezeProjectExportSelection(
+        const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> visibleIds) const {
+    if (!scope.complete || scope.account.empty() ||
+        (mode != ProjectExportMode::selectedRows && mode != ProjectExportMode::filteredRows)) return std::nullopt;
+    const auto ids = scopedProjectExportIds(scope, mode, visibleIds);
+    if (!ids || ids->empty()) return std::nullopt;
+    FrozenProjectExportSelection selection;
+    selection.account_ = scope.account;
+    selection.taskIds_ = exportScopeTasks(scope);
+    selection.mode_ = mode;
+    selection.projectIds_ = *ids;
+    return selection;
+}
+
+std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::readFrozenProjectExportSelection(
+        const FrozenProjectExportSelection& selection, const SiteBoardScope& current) const {
+    if (!current.complete || current.account != selection.account_ ||
+        exportScopeTasks(current) != selection.taskIds_) return std::nullopt;
+    return scopedProjectExportSourceRows(current, selection.mode_, selection.projectIds_);
+}
+
 std::optional<std::vector<std::int64_t>> ProjectStore::scopedProjectExportIds(
         const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> frozenIds) const {
     constexpr std::size_t maxDataRows = 1'048'575;  // One Excel row is reserved for headers.

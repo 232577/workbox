@@ -145,6 +145,19 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     }
     const auto exportRows = store.scopedProjectExportSourceRows(
         exportScope, ProjectExportMode::selectedRows, orderedSelection);
+    const auto frozen = store.freezeProjectExportSelection(exportScope, ProjectExportMode::selectedRows, orderedSelection);
+    check(frozen.has_value(), "Visible selection must be captured from a complete verified scope.");
+    if (frozen) {
+        const auto frozenRows = store.readFrozenProjectExportSelection(*frozen, exportScope);
+        check(frozenRows && frozenRows->size() == 2 && (*frozenRows)[0].id == 3 && (*frozenRows)[1].id == 2,
+              "Preflight and execution must use the captured ordered selection.");
+        check(!store.readFrozenProjectExportSelection(*frozen, switchedExportScope) &&
+              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, false, exportScope.taskIds}) &&
+              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, true, {}}),
+              "A switch, incomplete refresh or changed task set must invalidate frozen selection.");
+    }
+    check(!store.freezeProjectExportSelection(exportScope, ProjectExportMode::allPending, {}),
+          "All pending must stay an explicit command, not a fallback for a stale selection.");
     check(exportRows && exportRows->size() == 2 &&
           (*exportRows)[0].id == 3 && (*exportRows)[0].status == Status::ready &&
           (*exportRows)[0].dueDate == "2026-12-10" && !(*exportRows)[0].createdAt.empty() &&
