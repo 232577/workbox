@@ -521,6 +521,19 @@ int main(int argc, char* argv[]) {
             checkIntakeReceipts(argv[2]);
             return 0;
         }
+        if (argc == 3 && std::filesystem::path(argv[1]) == "--export-cross-account-alias-contract") {
+            using namespace workbox::prototype;
+            const ProjectStore store(argv[2]);
+            const std::array<std::string_view,1> tasks{"207"};
+            const std::array<Id,1> conflicted{1};
+            for (const auto account : {"fixture-merged", "fixture-material"}) {
+                const SiteBoardScope scope{account,true,tasks};
+                check(!store.scopedProjectExportIds(scope,ProjectExportMode::selectedRows,conflicted) &&
+                      !store.scopedProjectExportSourceRows(scope,ProjectExportMode::selectedRows,conflicted),
+                      "Cross-account merged scope must fail before reading batch metadata");
+            }
+            return 0;
+        }
         if (argc == 6 && std::filesystem::path(argv[1]) == "--export-batch-contract") {
             using namespace workbox::prototype;
             const ProjectStore store(argv[2]);

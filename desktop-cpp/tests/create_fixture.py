@@ -460,6 +460,17 @@ def exercise_export_codes(executable: Path, folder: Path) -> None:
     subprocess.run([str(executable),'--export-batch-contract',str(src),*expected], check=True)
     assert sha256(src.read_bytes()).digest() == before
 
+    # Merge an alias owned by another account, with the same upstream task ID,
+    # into canonical 1. Its raw receipt and creation batch must not leak.
+    with closing(sqlite3.connect(src)) as db, db:
+        db.execute("INSERT INTO batches(id,name,created_at) VALUES (29,'fixture private batch','2026-12-10T00:00Z')")
+        db.execute("UPDATE projects SET batch_id=29 WHERE id=3")
+        db.execute("UPDATE original_site_bindings SET task_id='207' WHERE project_id=3")
+        db.execute("INSERT INTO project_merges(source_id,target_id,operation_id,snapshot_json) VALUES (3,1,'cross-account-fixture','{}')")
+    conflicted = sha256(src.read_bytes()).digest()
+    subprocess.run([str(executable),'--export-cross-account-alias-contract',str(src)], check=True)
+    assert sha256(src.read_bytes()).digest() == conflicted
+
 
 def exercise_receipt_contract(executable: Path, folder: Path) -> None:
     source = folder / "intake-receipt-memberships.db"
