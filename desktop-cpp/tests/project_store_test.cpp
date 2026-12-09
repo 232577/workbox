@@ -126,11 +126,29 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
           store.scopedProjectExportIds(switchedExportScope, ProjectExportMode::allPending) == std::vector<Id>{1, 8},
           "Pending export must preserve ordinary pending order and not include the other account's canonical row.");
     const auto orderedSelection = std::array<Id, 3>{3, 2, 3};
+    using workbox::prototype::projectExportBeijingDate;
+    check(projectExportBeijingDate("2026-12-08 15:59:59") == "2026-12-08" &&
+          projectExportBeijingDate("2026-12-08 16:00:00") == "2026-12-09" &&
+          projectExportBeijingDate("2028-02-29T16:00:00.123456Z") == "2028-03-01" &&
+          projectExportBeijingDate("2026-12-09T00:15:00+09:00") == "2026-12-08" &&
+          projectExportBeijingDate("2026-12-31T15:00-0200") == "2027-01-01" &&
+          projectExportBeijingDate("0001-01-01T00:00Z") == "0001-01-01" &&
+          projectExportBeijingDate("9999-12-31T15:59:59Z") == "9999-12-31",
+          "Export dates must use UTC+8, including day, leap-month and year rollover.");
+    for (const auto value : {"", "2026-12-08", "2026-02-29T16:00:00Z", "2026-12-08T24:00Z",
+                             "2026-12-08T12:00:00+25:00", "2026-12-08T12:00:00Zextra",
+                             "9999-12-31T23:59:00Z", "0000-01-01T00:00Z",
+                             "0001-01-01T00:00+09:00"}) {
+        const auto unexpectedDate = projectExportBeijingDate(value);
+        if (unexpectedDate) std::cerr << "Unexpected export date for [" << value << "]: " << *unexpectedDate << '\n';
+        check(!unexpectedDate, "Unknown or invalid timestamps must not become guessed export dates.");
+    }
     const auto exportRows = store.scopedProjectExportSourceRows(
         exportScope, ProjectExportMode::selectedRows, orderedSelection);
     check(exportRows && exportRows->size() == 2 &&
           (*exportRows)[0].id == 3 && (*exportRows)[0].status == Status::ready &&
           (*exportRows)[0].dueDate == "2026-12-10" && !(*exportRows)[0].createdAt.empty() &&
+          (*exportRows)[0].createdOnBeijing.has_value() &&
           !(*exportRows)[0].urgent &&
           (*exportRows)[1].id == 2 && (*exportRows)[1].urgent,
           "The raw export snapshot must retain selection order and the original typed fields.");

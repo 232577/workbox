@@ -22,8 +22,8 @@ enum class SyncState { absent, pending, applied, review };
 enum class SiteBoardVisibility { local, currentTask, otherAccount, noVerifiedList, missingTask, unresolvedBinding };
 enum class ProjectExportMode { allPending, filteredRows, selectedRows };
 
-// Raw ordinary-view metadata. Date formatting, receipt codes and writing
-// a workbook are separate from taking this read-only selection snapshot.
+// Ordinary-view metadata from one snapshot. The normalized date is absent
+// when the persisted timestamp has no recognized valid calendar value.
 struct ProjectExportSourceRow {
     std::int64_t id;
     std::string name;
@@ -33,7 +33,10 @@ struct ProjectExportSourceRow {
     bool urgent;
     std::string dueDate;
     std::string notes;
+    std::optional<std::string> createdOnBeijing;
 };
+
+std::optional<std::string> projectExportBeijingDate(std::string_view timestamp);
 
 struct OriginalSiteBinding {
     std::string taskId;

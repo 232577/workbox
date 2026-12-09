@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
 #include <iterator>
 #include <stdexcept>
 #include <tuple>
@@ -791,6 +793,71 @@ std::optional<std::vector<std::int64_t>> ProjectStore::scopedProjectExportIds(
     return ids;
 }
 
+std::optional<std::string> projectExportBeijingDate(std::string_view timestamp) {
+    using namespace std::chrono;
+    if (timestamp.size() < 16 || timestamp.size() > 48 || timestamp[4] != '-' ||
+        timestamp[7] != '-' || (timestamp[10] != 'T' && timestamp[10] != ' ') ||
+        timestamp[13] != ':') return std::nullopt;
+    const auto number = [&](std::size_t begin, std::size_t size) {
+        if (begin > timestamp.size() || size > timestamp.size() - begin) return -1;
+        int value = 0;
+        for (std::size_t i = begin; i < begin + size; ++i) {
+            if (timestamp[i] < '0' || timestamp[i] > '9') return -1;
+            value = value * 10 + timestamp[i] - '0';
+        }
+        return value;
+    };
+    const int y = number(0, 4), m = number(5, 2), d = number(8, 2);
+    const int h = number(11, 2), minute = number(14, 2);
+    if (y < 1 || m < 1 || m > 12 || d < 1 || d > 31 || h < 0 ||
+        h > 23 || minute < 0 || minute > 59) return std::nullopt;
+    const year_month_day dayAtSource{year{y}, month{static_cast<unsigned>(m)}, day{static_cast<unsigned>(d)}};
+    if (!dayAtSource.ok()) return std::nullopt;
+    std::size_t at = 16;
+    int second = 0;
+    if (at < timestamp.size() && timestamp[at] == ':') {
+        second = number(at + 1, 2);
+        if (second < 0 || second > 59) return std::nullopt;
+        at += 3;
+    }
+    if (at < timestamp.size() && (timestamp[at] == '.' || timestamp[at] == ',')) {
+        const auto first = ++at;
+        while (at < timestamp.size() && timestamp[at] >= '0' && timestamp[at] <= '9') ++at;
+        if (first == at) return std::nullopt;
+    }
+    int offset = 0; // Legacy SQLite values without an offset are UTC.
+    if (at < timestamp.size()) {
+        const char sign = timestamp[at++];
+        if (sign == '+' || sign == '-') {
+            const int oh = number(at, 2);
+            if (oh < 0 || oh > 23) return std::nullopt;
+            at += 2;
+            int om = 0;
+            if (at < timestamp.size()) {
+                if (timestamp[at] == ':') ++at;
+                om = number(at, 2);
+                if (om < 0 || om > 59) return std::nullopt;
+                at += 2;
+            }
+            offset = (sign == '+' ? 1 : -1) * (oh * 60 + om);
+        } else if (sign != 'Z') {
+            return std::nullopt;
+        }
+    }
+    if (at != timestamp.size()) return std::nullopt;
+    // Shift the date by a small day offset without narrowing a wide calendar
+    // date into the platform's system_clock precision.
+    const auto dayShift = floor<days>(hours{h + 8} + minutes{minute - offset} + seconds{second});
+    const year_month_day result{sys_days{dayAtSource} + dayShift};
+    const int resultYear = static_cast<int>(result.year());
+    if (resultYear < 1 || resultYear > 9999) return std::nullopt;
+    std::array<char, 11> date{};
+    if (std::snprintf(date.data(), date.size(), "%04d-%02u-%02u", resultYear,
+                     static_cast<unsigned>(result.month()), static_cast<unsigned>(result.day())) != 10)
+        return std::nullopt;
+    return date.data();
+}
+
 std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectExportSourceRows(
         const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> frozenIds) const {
     try {
@@ -819,9 +886,10 @@ std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectEx
             rows.reserve(count);
             while (query.next()) {
                 const auto id = query.integer(0);
+                const auto added = query.text(4);
                 if (!rows.emplace(id, ProjectExportSourceRow{id, query.text(1), parseStatus(query.text(2)),
-                                  query.text(3), query.text(4), query.integer(5) != 0,
-                                  query.text(6), query.text(7)}).second)
+                                  query.text(3), added, query.integer(5) != 0,
+                                  query.text(6), query.text(7), projectExportBeijingDate(added)}).second)
                     return std::nullopt;
             }
             for (std::size_t i = 0; i < count; ++i) {
