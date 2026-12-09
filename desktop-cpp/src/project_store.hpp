@@ -110,6 +110,7 @@ struct ProjectListing {
 struct ProjectCreatedDateRange {
     std::string first;
     std::string last;
+    bool unknownOnly = false;
 };
 
 // Only a caller with an independently verified account and work-list snapshot may provide this.

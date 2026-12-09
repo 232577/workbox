@@ -10,6 +10,7 @@
 #include <QCloseEvent>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QCoreApplication>
 #include <QColor>
 #include <QDateTime>
@@ -1632,6 +1633,11 @@ private:
 
     void updateCreatedFilter()
     {
+        if (createdRange_ && createdRange_->unknownOnly) {
+            createdFilter_->setText(QStringLiteral("日期未知"));
+            createdFilter_->setToolTip(QStringLiteral("仅显示没有有效新增日期的项目"));
+            return;
+        }
         createdFilter_->setText(createdRange_ ? QStringLiteral("新增日期已筛选") : QStringLiteral("新增日期"));
         createdFilter_->setToolTip(createdRange_
             ? QStringLiteral("北京时间：%1 至 %2（含首尾）").arg(decode(createdRange_->first), decode(createdRange_->last))
@@ -1652,8 +1658,13 @@ private:
             date->setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31));
             date->setCalendarPopup(true);
         }
-        first.setDate(createdRange_ ? QDate::fromString(decode(createdRange_->first), Qt::ISODate) : today);
-        last.setDate(createdRange_ ? QDate::fromString(decode(createdRange_->last), Qt::ISODate) : today);
+        const bool hasRange = createdRange_ && !createdRange_->unknownOnly;
+        first.setDate(hasRange ? QDate::fromString(decode(createdRange_->first), Qt::ISODate) : today);
+        last.setDate(hasRange ? QDate::fromString(decode(createdRange_->last), Qt::ISODate) : today);
+        QCheckBox unknown(QStringLiteral("仅显示新增日期未知"), &dialog);
+        unknown.setObjectName(QStringLiteral("createdDateUnknown"));
+        unknown.setChecked(createdRange_ && createdRange_->unknownOnly);
+        form.addRow(&unknown);
         form.addRow(QStringLiteral("开始日期"), &first);
         form.addRow(QStringLiteral("结束日期"), &last);
         QLabel explanation(QStringLiteral("按北京时间计算，包含首尾日期；不显示日期未知的项目。"), &dialog);
@@ -1664,7 +1675,12 @@ private:
         auto* clear = actions.addButton(QStringLiteral("清除日期"), QDialogButtonBox::ResetRole);
         clear->setEnabled(createdRange_.has_value());
         form.addRow(&actions);
-        const auto validate = [&] { apply->setEnabled(first.date() <= last.date()); };
+        const auto validate = [&] {
+            first.setEnabled(!unknown.isChecked());
+            last.setEnabled(!unknown.isChecked());
+            apply->setEnabled(unknown.isChecked() || first.date() <= last.date());
+        };
+        connect(&unknown, &QCheckBox::toggled, &dialog, validate);
         connect(&first, &QDateEdit::dateChanged, &dialog, validate);
         connect(&last, &QDateEdit::dateChanged, &dialog, validate);
         connect(&actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -1673,7 +1689,8 @@ private:
         validate();
         const int decision = dialog.exec();
         if (decision == QDialog::Accepted)
-            createdRange_ = ProjectCreatedDateRange{first.date().toString(Qt::ISODate).toStdString(),
+            createdRange_ = unknown.isChecked() ? ProjectCreatedDateRange{{}, {}, true}
+                : ProjectCreatedDateRange{first.date().toString(Qt::ISODate).toStdString(),
                                                      last.date().toString(Qt::ISODate).toStdString()};
         else if (decision == 2)
             createdRange_.reset();

@@ -625,7 +625,8 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
         const auto validDay = [](const std::string& day) {
             return day.size() == 10 && projectExportBeijingDate(day + "T00:00Z") == day;
         };
-        if (!validDay(created->first) || !validDay(created->last) || created->first > created->last)
+        if (created->unknownOnly ? (!created->first.empty() || !created->last.empty())
+                                 : (!validDay(created->first) || !validDay(created->last) || created->first > created->last))
             throw std::invalid_argument("新增日期必须按 YYYY-MM-DD 提供，开始日期不能晚于结束日期。");
     }
     if (scope && receiptId) return {};
@@ -704,7 +705,7 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
         if (!admitted(id)) continue;
         if (created) {
             const auto day = projectExportBeijingDate(statement.text(9));
-            if (!day || *day < created->first || *day > created->last) continue;
+            if (created->unknownOnly ? day.has_value() : (!day || *day < created->first || *day > created->last)) continue;
         }
         const auto state = parseStatus(statement.text(2));
         auto receipt = receipts.byProject.find(id);

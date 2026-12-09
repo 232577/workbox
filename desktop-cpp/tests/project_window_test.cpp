@@ -658,10 +658,29 @@ void testCreatedDateRange(const std::filesystem::path& source)
     auto& filter = control<QToolButton>(*window, QStringLiteral("新增日期筛选"));
     auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
     const auto before = table.model()->rowCount();
+    bool unknownOption = false;
+    QTimer::singleShot(0, window.get(), [&] {
+        if (auto* option = window->findChild<QCheckBox*>(QStringLiteral("createdDateUnknown"))) {
+            unknownOption = true;
+            option->setChecked(true);
+            check(!control<QDateEdit>(*window, QStringLiteral("新增开始日期")).isEnabled(),
+                  "Unknown-only must not apply a date interval.");
+        }
+        control<QPushButton>(*window, QStringLiteral("应用新增日期")).click();
+    });
+    QTest::mouseClick(&filter, Qt::LeftButton);
+    check(unknownOption && table.model()->rowCount() == 1 &&
+              containsLabel(*window, QStringLiteral("共 1 项  ·  待开发 0  ·  开发中 0  ·  待交付 0  ·  已交付 1")),
+          "Unknown-only must include exactly the malformed timestamp fixture and count its lane.");
+    check(filter.text() == QStringLiteral("日期未知"), "The applied unknown-date filter must remain visible.");
+    if (const auto screenshot = qEnvironmentVariable("WORKBOX_CPP_UNKNOWN_DATE_QA_CAPTURE"); !screenshot.isEmpty())
+        check(window->grab().save(screenshot, "PNG"), "Unable to save the actual unknown-date Qt window.");
     const auto enterRange = [&](const QDate& first, const QDate& last) {
         QTimer::singleShot(0, window.get(), [&] {
             auto& from = control<QDateEdit>(*window, QStringLiteral("新增开始日期"));
             auto& to = control<QDateEdit>(*window, QStringLiteral("新增结束日期"));
+            if (auto* option = window->findChild<QCheckBox*>(QStringLiteral("createdDateUnknown")))
+                option->setChecked(false);
             from.setDate(first);
             to.setDate(last);
             control<QPushButton>(*window, QStringLiteral("应用新增日期")).click();
@@ -707,9 +726,14 @@ void testCreatedDateRange(const std::filesystem::path& source)
     check(scoped.projects.size() == 1 && scoped.projects.front().id == 3 &&
               scoped.statusCounts == std::array{0, 0, 1, 0},
           "A date match must not expand the account's verified project scope or counts.");
+    const ProjectCreatedDateRange unknown{{}, {}, true};
+    const auto scopedUnknown = store.listProjects({}, {}, false, {}, &scope, &unknown);
+    check(scopedUnknown.projects.empty() && scopedUnknown.statusCounts == std::array{0, 0, 0, 0},
+          "Unknown dates cannot bypass verified account scope.");
     const std::array invalidRanges{
         ProjectCreatedDateRange{"2026-11-09", "2026-11-08"}, ProjectCreatedDateRange{"2026-02-30", "2026-11-08"},
-        ProjectCreatedDateRange{"", "2026-11-08"}, ProjectCreatedDateRange{"2026-11-8", "2026-11-09"}};
+        ProjectCreatedDateRange{"", "2026-11-08"}, ProjectCreatedDateRange{"2026-11-8", "2026-11-09"},
+        ProjectCreatedDateRange{"2026-11-08", "2026-11-09", true}};
     for (const auto& invalid : invalidRanges) {
         bool rejected = false;
         try {
