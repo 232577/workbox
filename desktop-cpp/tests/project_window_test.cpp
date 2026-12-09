@@ -1131,6 +1131,39 @@ void testSiteBoardScope(const std::filesystem::path& source)
     }
     check(refreshSiteBoardScopeTrialWindow(*window, {"fixture-material", true, {"202"}}) &&
           find(table.model(), current).isValid(), "Reverified task should return without a database mutation.");
+#ifdef _WIN32
+    const auto localRow = find(table.model(), local);
+    table.selectionModel()->setCurrentIndex(localRow, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    auto* previewAction = window->findChild<QPushButton*>(QStringLiteral("projectNamePreviewAction"));
+    check(previewAction && previewAction->isVisible(), "The selected project must have a read-only name preview.");
+    bool verified = false, invalidated = false;
+    QTimer::singleShot(0, window.get(), [&] {
+        auto* dialog = window->findChild<QDialog*>(QStringLiteral("projectNamePreviewDialog"));
+        if (!dialog) return;
+        auto* input = dialog->findChild<QLineEdit*>(QStringLiteral("projectNamePreviewInput"));
+        auto* rows = dialog->findChild<QTreeWidget*>(QStringLiteral("projectNamePreviewCandidates"));
+        auto* lookup = dialog->findChild<QPushButton*>(QStringLiteral("projectNamePreviewLookup"));
+        if (input && rows && lookup) {
+            input->setText(QStringLiteral("  %1  ").arg(current));
+            lookup->click();
+            const auto* candidate = rows->topLevelItem(0);
+            verified = rows->topLevelItemCount() == 1 && candidate &&
+                candidate->text(0) == current && candidate->text(1) == QStringLiteral("3");
+            if (const auto shot = qEnvironmentVariable("WORKBOX_CPP_NAME_PREVIEW_CAPTURE"); !shot.isEmpty())
+                verified = dialog->grab().save(shot, "PNG") && verified;
+            input->setText(other);
+            lookup->click();
+            verified = verified && rows->topLevelItemCount() == 0;
+            input->setText(current);
+            lookup->click();
+            invalidated = refreshSiteBoardScopeTrialWindow(*window, {"fixture-material", false, {"202"}})
+                && !dialog->isVisible();
+        }
+        if (dialog->isVisible()) dialog->reject();
+    });
+    previewAction->click();
+    check(verified && invalidated, "Preview must show the exact target identity, hide other accounts, and close on scope change.");
+#endif
 }
 
 void testSiteScopeSwitch(const std::filesystem::path& source)

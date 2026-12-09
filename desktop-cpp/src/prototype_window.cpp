@@ -898,6 +898,11 @@ public:
         detailEdit_->hide();
         sideLayout->addWidget(detailEdit_);
         connect(detailEdit_, &QPushButton::clicked, this, [this] { editProjectDetails(); });
+        namePreviewAction_ = new QPushButton(QStringLiteral("预览同名项目…"), side);
+        namePreviewAction_->setObjectName(QStringLiteral("projectNamePreviewAction"));
+        namePreviewAction_->hide();
+        sideLayout->addWidget(namePreviewAction_);
+        connect(namePreviewAction_, &QPushButton::clicked, this, [this] { previewProjectName(); });
         materialState_ = new QLabel(side);
         materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
         materialState_->setTextFormat(Qt::PlainText);
@@ -1063,6 +1068,7 @@ public:
     bool refreshSiteBoardScopeTrial(SiteBoardScopeTrial scope)
     {
         if (!siteBoardTrial_) return false;
+        if (namePreviewDialog_) namePreviewDialog_->reject();
         siteBoardTrial_ = std::move(scope);
         return reload();
     }
@@ -1839,6 +1845,8 @@ private:
         const auto* selectionModel = table_->selectionModel();
         const auto rows = selectionModel->selectedRows();
         detailEdit_->setVisible(rows.size() == 1);
+        const auto* previewRow = rows.size() == 1 ? model_->projectAt(rows.first().row()) : nullptr;
+        namePreviewAction_->setVisible(previewRow && mayPreviewProjectName(*previewRow));
         selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
         target_->setEnabled(false);
         apply_->setEnabled(false);
@@ -1946,6 +1954,95 @@ private:
             !searchTimer_.isActive() && !pendingDelivery_.contains(project.id) &&
             !unverifiedDelivery_.contains(project.id) && project.collaboration != SyncState::pending &&
             project.collaboration != SyncState::review;
+    }
+
+    bool mayPreviewProjectName(const Project& project) const
+    {
+        return store_.canEdit() && !archivedView() && !project.blocked && !searchTimer_.isActive();
+    }
+
+    void previewProjectName()
+    {
+        const auto selected = table_->selectionModel()->selectedRows();
+        if (selected.size() != 1 || searchTimer_.isActive() || namePreviewDialog_) return;
+        const auto* row = model_->projectAt(selected.first().row());
+        if (!row || !mayPreviewProjectName(*row)) return;
+        const auto sourceId = row->id;
+        QDialog dialog(this);
+        namePreviewDialog_ = &dialog;
+        dialog.setObjectName(QStringLiteral("projectNamePreviewDialog"));
+        dialog.setWindowTitle(QStringLiteral("合并候选预览"));
+        dialog.resize(520, 320);
+        QVBoxLayout layout(&dialog);
+        QLabel source(QStringLiteral("来源项目 #%1：%2").arg(sourceId).arg(decode(row->name)), &dialog);
+        source.setTextFormat(Qt::PlainText);
+        source.setWordWrap(true);
+        layout.addWidget(&source);
+        QHBoxLayout search;
+        QLineEdit input(&dialog);
+        input.setObjectName(QStringLiteral("projectNamePreviewInput"));
+        input.setPlaceholderText(QStringLiteral("输入想并入的项目名称"));
+        input.setAccessibleName(QStringLiteral("候选项目名称"));
+        input.setMaxLength(480);
+        QPushButton lookup(QStringLiteral("查找"), &dialog);
+        lookup.setObjectName(QStringLiteral("projectNamePreviewLookup"));
+        lookup.setEnabled(false);
+        search.addWidget(&input, 1);
+        search.addWidget(&lookup);
+        layout.addLayout(&search);
+        QLabel status(QStringLiteral("仅预览，不会修改或合并项目。"), &dialog);
+        status.setWordWrap(true);
+        status.setTextFormat(Qt::PlainText);
+        layout.addWidget(&status);
+        QTreeWidget results(&dialog);
+        results.setObjectName(QStringLiteral("projectNamePreviewCandidates"));
+        results.setHeaderLabels({QStringLiteral("原项目名"), QStringLiteral("项目 ID"), QStringLiteral("状态")});
+        results.setRootIsDecorated(false);
+        results.setSelectionMode(QAbstractItemView::NoSelection);
+        results.header()->setSectionResizeMode(0, QHeaderView::Stretch);
+        results.header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        results.header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        layout.addWidget(&results, 1);
+        auto refresh = [&] {
+            results.clear();
+            try {
+                std::vector<std::string_view> tasks;
+                if (siteBoardTrial_) tasks.assign(siteBoardTrial_->taskIds.begin(), siteBoardTrial_->taskIds.end());
+                const SiteBoardScope scope{siteBoardTrial_ ? std::string_view(siteBoardTrial_->account) : std::string_view{},
+                                           siteBoardTrial_ && siteBoardTrial_->complete, tasks};
+                const auto answer = store_.previewNormalizedProjectName(sourceId, input.text().toUtf8().toStdString(),
+                                                                         siteBoardTrial_ ? &scope : nullptr);
+                if (!answer) {
+                    status.setText(QStringLiteral("当前项目不能预览。没有修改任何项目。"));
+                    return;
+                }
+                for (const auto& hit : answer->candidates)
+                    new QTreeWidgetItem(&results, {decode(hit.name), QString::number(hit.id),
+                            hit.blocked ? QStringLiteral("不可并入") : QStringLiteral("待核对")});
+                if (!answer->complete)
+                    status.setText(QStringLiteral("部分名称无法核对，不能确认是否同名。"));
+                else if (answer->candidates.empty())
+                    status.setText(QStringLiteral("当前范围未见同名候选。没有修改任何项目。"));
+                else
+                    status.setText(QStringLiteral("仅预览。名称一致也不会自动合并。"));
+            } catch (const std::exception&) {
+                status.setText(QStringLiteral("暂时无法核对候选。没有修改任何项目。"));
+            }
+        };
+        connect(&lookup, &QPushButton::clicked, &dialog, refresh);
+        connect(&input, &QLineEdit::textChanged, &dialog, [&](const QString& value) {
+            results.clear();
+            lookup.setEnabled(!value.trimmed().isEmpty());
+            status.setText(QStringLiteral("仅预览，不会修改或合并项目。"));
+        });
+        QDialogButtonBox actions(QDialogButtonBox::Close, &dialog);
+        actions.button(QDialogButtonBox::Close)->setText(QStringLiteral("关闭"));
+        connect(&actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout.addWidget(&actions);
+        input.setFocus();
+        lookup.setDefault(true);
+        dialog.exec();
+        namePreviewDialog_ = nullptr;
     }
 
     void editProjectDetails()
@@ -2208,6 +2305,8 @@ private:
     QLabel* selected_{};
     QLabel* details_{};
     QPushButton* detailEdit_{};
+    QPushButton* namePreviewAction_{};
+    QDialog* namePreviewDialog_{}; // Borrowed only while its modal event loop is running.
     QLabel* detailMetadata_{};
     QLabel* materialState_{};
     QTreeWidget* materialFiles_{};
