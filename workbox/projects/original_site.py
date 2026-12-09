@@ -304,10 +304,25 @@ class OriginalSiteProjects:
                 project_id = row['project_id'] if row else new_projects.get(task_id)
                 if project_id is None:
                     continue
+                verified = (row is not None and row['active_project_id'] is not None
+                            and row['title'] == task.title
+                            and task.website_verified_revision == task.revision)
+                if row and row['website_completed_revision'] and not (verified and (
+                        task.stage is Stage.COMPLETED or task.stage in MATERIAL_PREPARATION_STAGES)):
+                    # An omitted, unchecked or renamed record cannot retract verified completion.
+                    continue
+                if row and task.stage is Stage.COMPLETED and row['title'] != task.title:
+                    continue
                 connection.execute('INSERT OR IGNORE INTO site_task_project_links(task_id,project_id) VALUES (?,?)',
                                    (task_id, project_id))
                 observed_change = self._observe(connection, username, task, project_id,
                                                 packet_alias=packet_aliases.get(task_id, ''))
+                if verified:
+                    marker = task.revision if task.stage is Stage.COMPLETED else ''
+                    marker_change = connection.execute('''UPDATE original_site_bindings
+                        SET website_completed_revision=? WHERE project_id=? AND website_completed_revision != ?''',
+                        (marker, project_id, marker)).rowcount
+                    observed_change = max(observed_change, marker_change)
                 changes += observed_change
                 workspace_id = row['active_project_id'] if row else project_id
                 if (self.workspaces is not None and task.stage in MATERIAL_PREPARATION_STAGES

@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS original_site_bindings (
     source_batch_name TEXT NOT NULL DEFAULT '',
     source_urgency TEXT NOT NULL DEFAULT '',
     source_copy_alias TEXT,
+    website_completed_revision TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (account_username,task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_original_site_bindings_task ON original_site_bindings(task_id);
@@ -311,6 +312,8 @@ class Database:
                     connection.execute(f"ALTER TABLE original_site_bindings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             if 'source_copy_alias' not in binding_columns:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN source_copy_alias TEXT")
+            if 'website_completed_revision' not in binding_columns:
+                connection.execute("ALTER TABLE original_site_bindings ADD COLUMN website_completed_revision TEXT NOT NULL DEFAULT ''")
             self._migrate_delivery_events(connection)
             self._migrate_project_type_presets(connection)
             self._migrate_default_project_type(connection)
@@ -1553,6 +1556,8 @@ class Database:
             COALESCE(pt.name,'') AS project_type_name,
             COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
             COALESCE(o.title,'') AS original_task_title,
+            (o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
+                AND o.website_completed_revision=o.revision) AS website_completed,
             COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
             COALESCE(o.source_urgency,'') AS original_urgency,
             (SELECT COUNT(*) FROM zip_project_links l WHERE l.project_id=p.id) AS zip_count,
@@ -1574,7 +1579,8 @@ class Database:
             if not main_path or Path(main_path).resolve() != self.path:
                 raise ValueError('项目列表连接不是当前工作箱数据库。')
         with (nullcontext(connection) if supplied_connection else self.connect()) as connection:
-            return [dict(row) for row in connection.execute(sql, parameters)]
+            return [dict(row, website_completed=bool(row['website_completed']))
+                    for row in connection.execute(sql, parameters)]
 
     def list_batches(self) -> list[dict]:
         with self.connect() as connection:
@@ -1593,6 +1599,8 @@ class Database:
                     COALESCE(d.notes,'') AS notes, d.due_date, d.archived_at, x.deleted_at,
                     tl.type_id AS project_type_id,COALESCE(pt.name,'') AS project_type_name,
                     COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
+                    (o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
+                        AND o.website_completed_revision=o.revision) AS website_completed,
                     COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
                     COALESCE(o.source_urgency,'') AS original_urgency,
                     pm.target_id AS merged_into_id,COALESCE(pb.reason,'') AS block_reason FROM projects p
@@ -1609,6 +1617,7 @@ class Database:
             if row is None:
                 raise KeyError("项目不存在，请刷新列表。")
             result = dict(row)
+            result['website_completed'] = bool(row['website_completed'])
             result["zips"] = [dict(item) for item in connection.execute(
                 "SELECT z.* FROM zips z JOIN zip_project_links l ON l.zip_id=z.id WHERE l.project_id=? ORDER BY z.id DESC", (project_id,)
             )]
@@ -1703,7 +1712,10 @@ class Database:
                     WHERE id=? AND status='待开发' AND delivered_at IS NULL AND delivered_zip_id IS NULL
                     AND NOT EXISTS (SELECT 1 FROM project_details WHERE project_id=? AND archived_at IS NOT NULL)
                     AND NOT EXISTS (SELECT 1 FROM project_deletions WHERE project_id=?)
-                    AND NOT EXISTS (SELECT 1 FROM project_change_blocks WHERE project_id=?)""", (pid, pid, pid, pid))
+                    AND NOT EXISTS (SELECT 1 FROM project_change_blocks WHERE project_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM original_site_active_projects
+                        WHERE active_project_id=? AND website_completed_revision != '' AND website_completed_revision=revision)""",
+                    (pid, pid, pid, pid, pid))
                 if result.rowcount:
                     changed.append(pid)
             return tuple(changed)

@@ -230,6 +230,34 @@ def writes(history):
     return [(path, body) for method, path, body in history if method == 'POST']
 
 
+def test_read_only_website_completion_reaches_the_linked_project(site, tmp_path):
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.projects.original_site import OriginalSiteProjects
+
+    session, gateway, worker = open_site(site)
+    rows, history = site[4:6]
+    rows[0]['name'] = '匿名线上完成验收项目'
+    service = DesktopService(tmp_path / 'workbox.db')
+    original = OriginalSiteProjects(service.db, service.workspaces)
+    pending = execute(worker, gateway.snapshot)
+    service.sync_personal_site_snapshot(pending)
+    task = pending.tasks[0]
+    pid = original.binding_for_task(pending.account, task)
+    assert pid is not None
+    rows[0].update(matStatus='已完成')
+    without_timestamp = execute(worker, gateway.snapshot)
+    service.sync_personal_site_snapshot(without_timestamp)
+    assert not service.get_project(pid)['website_completed']
+    rows[0]['lastOperatedAt'] = '2026-11-26T06:00:00Z'
+    rows[2].update(matStatus='已完成', lastOperatedAt='2026-11-26T06:01:00Z')
+    completed = execute(worker, gateway.snapshot)
+    assert completed.tasks[0].website_verified_revision == completed.tasks[0].revision != task.revision
+    service.sync_personal_site_snapshot(completed)
+    assert service.get_project(pid)['website_completed']
+    assert service.get_project(pid)['status'] == '待开发'
+    assert not writes(history)
+
+
 def test_original_batch_metadata_follows_urgency_from_the_same_site_batch(site):
     session, gateway, worker = open_site(site)
     rows, history = site[4:6]
