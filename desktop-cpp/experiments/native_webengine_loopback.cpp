@@ -1,6 +1,7 @@
 // Isolated acceptance fixture. This target cannot navigate to the original site.
 #include "original_site_profile.hpp"
 #include "original_site_snapshot.hpp"
+#include "verified_login_lifecycle.hpp"
 
 #include <QApplication>
 #include <QDir>
@@ -173,6 +174,7 @@ int main(int argc, char** argv) {
                               : QWebEngineProfile::AllowPersistentCookies);
     QObject::connect(&profile, &QWebEngineProfile::downloadRequested, &app,
                      [](QWebEngineDownloadRequest* request) { request->cancel(); });
+    workbox::experiment::VerifiedLoginLifecycle login;
     FixturePage page(&profile, entry);
     page.settings()->setAttribute(QWebEngineSettings::ErrorPageEnabled, false);
     const auto read = QStringLiteral(R"JS((() => {
@@ -207,9 +209,10 @@ int main(int argc, char** argv) {
     bool printed = false;
     poll.setSingleShot(true);
     QObject::connect(&poll, &QTimer::timeout, &app, [&] {
+        const auto ticket = login.beginRead();
         page.runJavaScript(QStringLiteral("globalThis.fixturePacket"), QWebEngineScript::ApplicationWorld,
-            [&](const QVariant& reply) {
-                if (!reply.isValid())
+            [&, ticket](const QVariant& reply) {
+                if (!reply.isValid() || !login.isCurrent(ticket))
                     return;
                 const auto packet = reply.toString();
                 if (packet.isEmpty()) {
@@ -219,13 +222,21 @@ int main(int argc, char** argv) {
                 try {
                     if (packet == QStringLiteral("!") || page.url() != entry)
                         throw std::invalid_argument("unverified page");
-                    std::cout << QJsonDocument(verifiedReply(packet)).toJson(QJsonDocument::Compact).constData() << std::endl;
+                    const auto verified = verifiedReply(packet);
+                    if (!login.accept(ticket, verified.value("account").toString().toStdString()))
+                        throw std::invalid_argument("unverified authentication lifecycle");
+                    std::cout << QJsonDocument(verified).toJson(QJsonDocument::Compact).constData() << std::endl;
                     printed = true;
                     app.exit(0);
                 } catch (const std::invalid_argument&) {
+                    login.invalidate();
                     app.exit(5);
                 }
             });
+    });
+    QObject::connect(&page, &QWebEnginePage::loadStarted, &app, [&] {
+        poll.stop();
+        login.invalidate();
     });
     QObject::connect(&page, &QWebEnginePage::loadFinished, &app, [&](bool ok) {
         if (!ok || page.url() != entry) {

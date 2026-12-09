@@ -1,4 +1,5 @@
 #include "project_store.hpp"
+#include "../experiments/verified_login_lifecycle.hpp"
 #include "zip_source_integrity.hpp"
 
 #include <algorithm>
@@ -531,6 +532,20 @@ void checkIntakeReceipts(const std::filesystem::path& source)
 int wmain(int argc, wchar_t* argv[]) {
 #else
 int main(int argc, char* argv[]) {
+    {
+        workbox::experiment::VerifiedLoginLifecycle login;
+        const auto first = login.accept(login.beginRead(), "fixture");
+        check(first && login.accept(login.beginRead(), "fixture") == first,
+              "Verified refresh should preserve the active login generation.");
+        const auto delayed = login.beginRead();
+        login.invalidate();
+        const auto other = login.accept(login.beginRead(), "other");
+        const auto restored = login.accept(login.beginRead(), "fixture");
+        check(first && other && restored && first != restored && other != restored &&
+              !login.accept(delayed, "") && !login.accept(delayed, "fixture") &&
+              login.accept(login.beginRead(), "fixture") == restored,
+              "Invalidate stale successes and failures across logout and verified A-B-A recovery.");
+    }
 #endif
     try {
         if (argc == 5 && std::filesystem::path(argv[1]) == "--zip-preflight-contract") {
