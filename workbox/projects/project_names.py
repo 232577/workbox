@@ -65,7 +65,7 @@ def possible_glued_number_key(title: str) -> str | None:
 
 def original_batch_copy_names(rows):
     """Return aliases only for source identities with evidence of list numbering."""
-    groups, aliases = {}, {}
+    groups, aliases, packet_groups = {}, {}, set()
     for row in rows:
         full = row['title'].strip()
         current = row['available'] and project_name_key(row['name']) == project_name_key(full)
@@ -73,6 +73,13 @@ def original_batch_copy_names(rows):
         match = _LIST_NUMBER.fullmatch(normalized_prefix)
         if match and current:
             aliases[row['id']] = full[match.start('title'):]
+        # A sync packet includes completed tasks that never become local cards.
+        # NULL means pre-upgrade/unknown. Empty means observed without proof.
+        if 'source_copy_alias' in row.keys() and row['source_copy_alias'] is not None:
+            packet_groups.add((row['account'], row['batch']))
+            if current and row['source_copy_alias']:
+                aliases[row['id']] = row['source_copy_alias']
+            continue
         if row['account'] and row['batch']:
             # A glued prefix can also be part of a name. Require a complete
             # locally-known consecutive series in the same source batch. A
@@ -84,7 +91,9 @@ def original_batch_copy_names(rows):
             groups.setdefault((row['account'], row['batch']), []).append(
                 (row['id'], current, int(match['number']) if match else 0,
                  full[match.start('title'):] if match else ''))
-    for entries in groups.values():
+    for key, entries in groups.items():
+        if key in packet_groups:
+            continue  # Never infer from just the legacy subset of a migrated group.
         if len(entries) < 3 or sorted(entry[2] for entry in entries) != list(range(1, len(entries) + 1)):
             continue
         aliases.update((project_id, title) for project_id, current, _, title in entries if current)

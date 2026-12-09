@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from re import fullmatch
 from uuid import uuid4
 
-from workbox.projects.project_names import original_site_name_match
+from workbox.projects.project_names import original_batch_copy_names, original_site_name_match
 from workbox.projects.site_task_import import create_site_task_project, import_site_tasks, source_project_links
 from workbox.team_delivery.contracts import Account, MATERIAL_PREPARATION_STAGES, Stage, Task
 from workbox.team_delivery.site_attempt import site_account
@@ -190,11 +190,18 @@ class OriginalSiteProjects:
         self.workspaces = workspaces
 
     @staticmethod
-    def _observe(connection, username, task, project_id):
+    def _observe(connection, username, task, project_id, *, packet_alias=None):
         previous = connection.execute('''
-            SELECT round,return_revision FROM original_site_bindings WHERE task_id=? AND account_username=?
+            SELECT round,return_revision,title,source_batch_id,available,source_copy_alias FROM original_site_bindings WHERE task_id=? AND account_username=?
         ''', (task.id, username)).fetchone()
         available = task.stage in MATERIAL_PREPARATION_STAGES
+        if packet_alias is None:
+            # A single-task refresh is not independent batch evidence.
+            same = (previous and previous['available'] and previous['title'] == task.title
+                    and previous['source_batch_id'] == task.original_batch_id)
+            packet_alias = previous['source_copy_alias'] if same else ''
+        if not available:
+            packet_alias = ''
         round_id = previous['round'] if previous else 1
         return_revision = previous['return_revision'] if previous else ''
         if task.stage is Stage.RETURNED and task.revision != return_revision:
@@ -214,24 +221,25 @@ class OriginalSiteProjects:
             if not known_return:
                 return_revision = task.revision
         connection.execute('''
-            UPDATE original_site_bindings SET available=0
+            UPDATE original_site_bindings SET available=0,source_copy_alias=''
             WHERE task_id=? AND account_username!=? AND available=1
         ''', (task.id, username))
         return connection.execute('''
             INSERT INTO original_site_bindings(account_username,task_id,project_id,title,revision,stage,round,
-                                               return_revision,available,source_batch_id,source_batch_name,source_urgency)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                                               return_revision,available,source_batch_id,source_batch_name,source_urgency,source_copy_alias)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(account_username,task_id) DO UPDATE SET title=excluded.title,revision=excluded.revision,
                 stage=excluded.stage,round=excluded.round,return_revision=excluded.return_revision,
                 available=excluded.available,source_batch_id=excluded.source_batch_id,
-                source_batch_name=excluded.source_batch_name,source_urgency=excluded.source_urgency
-            WHERE (title,revision,stage,round,return_revision,available,source_batch_id,source_batch_name,source_urgency) !=
+                source_batch_name=excluded.source_batch_name,source_urgency=excluded.source_urgency,
+                source_copy_alias=excluded.source_copy_alias
+            WHERE (title,revision,stage,round,return_revision,available,source_batch_id,source_batch_name,source_urgency,source_copy_alias) IS NOT
                 (excluded.title,excluded.revision,excluded.stage,excluded.round,
                  excluded.return_revision,excluded.available,excluded.source_batch_id,
-                 excluded.source_batch_name,excluded.source_urgency)
+                 excluded.source_batch_name,excluded.source_urgency,excluded.source_copy_alias)
         ''', (username, task.id, project_id, task.title, task.revision, task.stage.value,
               round_id, return_revision, available, task.original_batch_id, task.original_batch_name,
-              task.original_urgency)).rowcount
+              task.original_urgency, packet_alias)).rowcount
 
     def _ensure_workspaces(self, project_ids):
         if self.workspaces is not None:
@@ -272,6 +280,11 @@ class OriginalSiteProjects:
             if task.id in observed:
                 raise ValueError('原站本人待办存在重复任务编号。')
             observed[task.id] = task
+        # Use the whole owner-validated packet only for proof, never for intake.
+        packet_aliases = original_batch_copy_names(
+            dict(id=t.id, name=t.title, title=t.title, available=True,
+                 account=username, batch=t.original_batch_id) for t in observed.values()
+        )
         changes, missing_workspaces = 0, []
         with self.db.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
@@ -283,7 +296,7 @@ class OriginalSiteProjects:
             for task_id, row in existing.items():
                 if task_id not in observed and row['available']:
                     changes += connection.execute(
-                        'UPDATE original_site_bindings SET available=0 WHERE project_id=?', (row['project_id'],)
+                        "UPDATE original_site_bindings SET available=0,source_copy_alias='' WHERE project_id=?", (row['project_id'],)
                     ).rowcount
             new_projects = self._bind_new_tasks(connection, existing, observed)
             for task_id, task in observed.items():
@@ -293,7 +306,8 @@ class OriginalSiteProjects:
                     continue
                 connection.execute('INSERT OR IGNORE INTO site_task_project_links(task_id,project_id) VALUES (?,?)',
                                    (task_id, project_id))
-                observed_change = self._observe(connection, username, task, project_id)
+                observed_change = self._observe(connection, username, task, project_id,
+                                                packet_alias=packet_aliases.get(task_id, ''))
                 changes += observed_change
                 workspace_id = row['active_project_id'] if row else project_id
                 if (self.workspaces is not None and task.stage in MATERIAL_PREPARATION_STAGES

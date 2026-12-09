@@ -115,7 +115,7 @@ def _project_added_on(value):
 def _original_copy_names(connection):
     return original_batch_copy_names(connection.execute('''
         SELECT p.id, p.name, o.title, o.available, o.account_username AS account,
-               o.source_batch_id AS batch
+               o.source_copy_alias, o.source_batch_id AS batch
         FROM original_site_active_projects o JOIN projects p ON p.id=o.active_project_id
     '''))
 
@@ -124,7 +124,7 @@ def _read_original_board_metadata(connection):
     # 同一次读取供批次统计与无编号名称使用；归档仍计入，删除不计入。
     rows = list(connection.execute('''
         SELECT p.id, p.name, o.title, o.available, o.account_username AS account,
-            o.source_batch_id AS batch, MAX(NULLIF(TRIM(o.source_batch_name), '')) OVER batch_rows AS label,
+            o.source_copy_alias, o.source_batch_id AS batch, MAX(NULLIF(TRIM(o.source_batch_name), '')) OVER batch_rows AS label,
             SUM(d.deleted_at IS NULL) OVER batch_rows AS total_count,
             SUM(d.deleted_at IS NULL AND p.status='已交付') OVER batch_rows AS delivered_count,
             SUM(d.deleted_at IS NULL AND p.status='待交付') OVER batch_rows AS pending_delivery_count
