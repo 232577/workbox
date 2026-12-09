@@ -66,6 +66,16 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
         check(after.notes == note && after.dueDate == "2028-02-29" &&
                   ProjectStore(source).readProjectDetails(1).notes == before.notes,
               "Exact notes must round-trip only in the private draft.");
+        const auto savedDetails = detailTrial.saveTrialCopy(source.parent_path() / "native-trial-details");
+        const ProjectStore reopenedDetails(savedDetails);
+        const auto saved = reopenedDetails.readProjectDetails(1);
+        const auto original = ProjectStore(source).readProjectDetails(1);
+        check(saved.notes == note && saved.dueDate == "2028-02-29" &&
+                  reopenedDetails.listProjects().statusCounts == store.listProjects().statusCounts &&
+                  reopenedDetails.readProjectDetails(2).notes.empty() &&
+                  !reopenedDetails.readProjectDetails(2).dueDate &&
+                  original.notes == before.notes && original.dueDate == before.dueDate,
+              "Explicit trial save and reopen must keep the edited fields without touching the source or another project.");
         detailTrial.updateProjectDetails(1, {"", ""});
         check(detailTrial.readProjectDetails(1).notes.empty() && !detailTrial.readProjectDetails(1).dueDate,
               "An empty optional date removes the existing deadline.");
