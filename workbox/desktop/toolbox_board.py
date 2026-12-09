@@ -423,11 +423,17 @@ class ProjectLane(QFrame):
             # Qt reflows the scroll area's rows before delivering the frame's resize event.
             self._resize_anchor = self._reading_anchor
             if self._resize_anchor is not None:
-                QTimer.singleShot(0, self, self._restore_resized_scroll)
+                anchor = self._resize_anchor
+                QTimer.singleShot(0, self, lambda: self._restore_resized_scroll(anchor))
         super().resizeEvent(event)
 
-    def _restore_resized_scroll(self):
-        self._restore_scroll(self._resize_anchor, self.scroll.verticalScrollBar().value())
+    def _restore_resized_scroll(self, anchor):
+        if self._resize_anchor is not anchor:
+            return
+        self._resize_anchor = None
+        self._restore_scroll(anchor, self.scroll.verticalScrollBar().value())
+
+    def cancel_resize_anchor(self):
         self._resize_anchor = None
 
     @staticmethod
@@ -888,6 +894,12 @@ class ProjectBoard(QWidget):
     def clear_selection(self):
         self._selection_anchor = None
         self._set_selection(())
+
+    def keep_detail_dismiss_scroll(self):
+        # Closing details expands each lane; keep its actual scrollbar position
+        # rather than applying a stale card offset on the next event-loop turn.
+        for lane in self.lanes.values():
+            lane.cancel_resize_anchor()
 
     def focus_project(self, project_id, *, select=True):
         for lane in self._displayed_lanes():

@@ -2895,6 +2895,7 @@ class CompactPanel(DropSurface, QWidget):
         if self._project_board_mode:
             self._board_blank_press = None
             self._sync_project_layout()
+            self.project_board.keep_detail_dismiss_scroll()
             if not self.project_board.focus_project(self.document_pane.project_id, select=False):
                 self.search.setFocus(Qt.OtherFocusReason)
             return
