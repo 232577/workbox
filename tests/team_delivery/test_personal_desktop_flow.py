@@ -79,10 +79,16 @@ def test_start_copied_project_through_desktop_only_starts_its_mock_task(site, en
         desktop.shutdown()
 
 
-def test_original_site_intake_stays_pending_until_copy_then_starts_after_local_update(site, tmp_path, monkeypatch):
+@pytest.mark.parametrize('numbered', [False, True], ids=['plain', 'ordinal-and-parenthesized-number'])
+def test_original_site_intake_stays_pending_until_copy_then_starts_after_local_update(site, tmp_path, monkeypatch, numbered):
     browser, _, _, _, rows, history, _ = site
     rows[0].update(id=55, name='匿名新收的项目')
     rows[1].update(name='匿名既有待开发项目')
+    copy_title = rows[0]['name']
+    if numbered:
+        copy_title = '匿名巡检系统（1）'
+        rows[0].update(name='1. ' + copy_title)
+        rows[1].update(name='2. 匿名巡检系统（2）')
     monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
     service = DesktopService(tmp_path / 'data' / 'workbox.db')
     previous_id, = service.capture_message(rows[1]['name'], '匿名历史批次')['project_ids']
@@ -117,7 +123,7 @@ def test_original_site_intake_stays_pending_until_copy_then_starts_after_local_u
         card = desktop.panel.project_board.lanes['待开发'].rows[project['id']]
         QTest.mouseClick(card, Qt.LeftButton)
         QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
-        assert QApplication.clipboard().text() == rows[0]['name']
+        assert QApplication.clipboard().text() == copy_title
         until(lambda: service.get_project(project['id'])['status'] == '开发中')
         until(lambda: rows[0]['matStatus'] == '进行中', seconds=22)
         until(lambda: '这是家已确认进行中' in desktop.panel.notice.toolTip())
