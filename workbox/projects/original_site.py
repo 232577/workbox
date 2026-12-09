@@ -304,15 +304,21 @@ class OriginalSiteProjects:
                 project_id = row['project_id'] if row else new_projects.get(task_id)
                 if project_id is None:
                     continue
-                verified = (task.website_verified_revision == task.revision and task.website_observed_at
+                verified = (task.website_verified_revision == task.revision
                             and (row is None or (row['active_project_id'] is not None
                                                 and row['title'] == task.title)))
+                if verified and not task.website_observed_at and (
+                        task.stage is not Stage.COMPLETED or (row and row['website_observed_at'])):
+                    continue  # Unordered completion cannot replace an ordered website observation.
+                if row and row['website_completed_revision'] and not row['website_observed_at']:
+                    # Neither a new phase nor an old timestamp can safely anchor an unordered completion.
+                    continue
                 if (row and verified and row['website_observed_at'] and
                         (task.website_observed_at < row['website_observed_at'] or
                          (task.website_observed_at == row['website_observed_at'] and
                           (task.stage.value, task.revision) != (row['stage'], row['revision'])))):
                     continue  # A delayed observation cannot invert a newer verified transition.
-                if row and row['website_observed_at'] and not (verified and (
+                if row and (row['website_observed_at'] or row['website_completed_revision']) and not (verified and (
                         task.stage is Stage.COMPLETED or task.stage in MATERIAL_PREPARATION_STAGES)):
                     # An omitted, unchecked or renamed record cannot retract verified completion.
                     continue

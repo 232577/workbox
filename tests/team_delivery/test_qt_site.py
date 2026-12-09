@@ -236,7 +236,7 @@ def test_read_only_website_completion_reaches_the_linked_project(site, tmp_path)
 
     session, gateway, worker = open_site(site)
     rows, history = site[4:6]
-    rows[0]['name'] = '匿名线上完成验收项目'
+    rows[0].update(name='匿名线上完成验收项目', lastOperatedAt='2026-11-26T05:00:00Z')
     service = DesktopService(tmp_path / 'workbox.db')
     original = OriginalSiteProjects(service.db, service.workspaces)
     pending = execute(worker, gateway.snapshot)
@@ -245,6 +245,7 @@ def test_read_only_website_completion_reaches_the_linked_project(site, tmp_path)
     pid = original.binding_for_task(pending.account, task)
     assert pid is not None
     rows[0].update(matStatus='已完成')
+    rows[0].pop('lastOperatedAt')
     without_timestamp = execute(worker, gateway.snapshot)
     service.sync_personal_site_snapshot(without_timestamp)
     assert not service.get_project(pid)['website_completed']
@@ -261,6 +262,52 @@ def test_read_only_website_completion_reaches_the_linked_project(site, tmp_path)
     service.sync_personal_site_snapshot(completed)
     assert service.get_project(pid)['website_completed']
     assert service.get_project(pid)['status'] == '待开发'
+    assert not writes(history)
+
+
+def test_untimed_completion_applies_only_to_the_bound_account_in_qt(site, tmp_path):
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.projects.original_site import OriginalSiteProjects
+
+    _, gateway, worker = open_site(site)
+    user, rows, history = site[3:6]
+    rows.pop(1)  # Keep one identically titled task for each distinct account.
+    service = DesktopService(tmp_path / 'workbox.db')
+    original = OriginalSiteProjects(service.db, service.workspaces)
+
+    def sync_as(owner):
+        user['account'] = owner
+        packet = execute(worker, gateway.snapshot)
+        service.sync_personal_site_snapshot(packet)
+        return packet
+
+    first = sync_as('fixture')
+    first_id = original.binding_for_task(first.account, first.tasks[0])
+    other = sync_as('another')
+    other_id = original.create_for_selected(other.account, other.tasks[0], confirmed=True)
+    assert first_id is not None and other_id is not None and first_id != other_id
+    rows[0]['matStatus'] = '已完成'
+    sync_as('another')
+    assert not service.get_project(first_id)['website_completed']
+    confirmed = sync_as('fixture')
+    assert confirmed.tasks[0].website_verified_revision == confirmed.tasks[0].revision
+    assert confirmed.tasks[0].website_observed_at == ''
+    assert service.get_project(first_id)['website_completed']
+    assert not service.get_project(other_id)['website_completed']
+    assert service.get_project(first_id)['status'] == '待开发'
+    rows[0].update(matStatus='待制作', lastOperatedAt='2026-11-26T05:00:00Z')
+    sync_as('fixture')
+    assert service.get_project(first_id)['website_completed']
+    rows[0].update(matStatus='已完成', lastOperatedAt='2026-11-26T04:00:00Z')
+    sync_as('fixture')
+    rows[0].update(matStatus='待制作', lastOperatedAt='2026-11-26T05:00:00Z')
+    sync_as('fixture')
+    assert service.get_project(first_id)['website_completed']
+    with service.db.connect() as connection:
+        assert connection.execute('SELECT COUNT(*) FROM delivery_events').fetchone()[0] == 0
+        assert connection.execute('SELECT COUNT(*) FROM original_site_deliveries').fetchone()[0] == 0
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='project_delivery_archives'").fetchone():
+            assert connection.execute('SELECT COUNT(*) FROM project_delivery_archives').fetchone()[0] == 0
     assert not writes(history)
 
 

@@ -761,7 +761,9 @@ class QtSiteGateway:
                 _normalized(row['ownerAccount']) == _normalized(account.username) and
                 task.stage is not Stage.UNKNOWN for row, task in zip(rows, tasks))):
             tasks = tuple(replace(task, website_verified_revision=task.revision, website_observed_at=stamp)
-                          if (stamp := _site_timestamp(row['updated'])) else task for row, task in zip(rows, tasks))
+                          if (stamp := _site_timestamp(row['updated'])) or (
+                              task.stage is Stage.COMPLETED and row.get('timestampUnavailable') is True)
+                          else task for row, task in zip(rows, tasks))
         return Snapshot(account, tasks)
 
     def poll_snapshot(self):

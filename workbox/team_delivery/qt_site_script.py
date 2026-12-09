@@ -87,6 +87,8 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
             ownerAccount: key(project.matOwner),
             updated: typeof project.lastOperatedAt === 'string' ? project.lastOperatedAt :
                 (typeof project.updatedAt === 'string' ? project.updatedAt : ''),
+            timestampUnavailable: [project.lastOperatedAt, project.updatedAt].every(
+                value => value == null || value === ''),
             batchId,
             batchName: text(batch?.namedProject?.batchName) || text(project.batchName),
             urgency: batch ? batch.urgency || batch.defaultUrgency :
