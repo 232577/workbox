@@ -53,6 +53,54 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
         const std::filesystem::path& unversioned, const std::filesystem::path& future,
         const std::filesystem::path& readySite) {
     ProjectStore store(source);
+    {
+        ProjectStore detailTrial(source);
+        const auto before = detailTrial.readProjectDetails(1);
+        check(before.notes == "review note" && before.dueDate == "2026-12-20",
+              "Exact project details must return saved notes and optional due date.");
+        check(detailTrial.readProjectDetails(2).notes.empty() && !detailTrial.readProjectDetails(2).dueDate,
+              "An existing project without a details row needs empty defaults.");
+        const std::string note = "  原样备注\n100% _  ";
+        detailTrial.updateProjectDetails(1, {note, "2028-02-29"});
+        auto after = detailTrial.readProjectDetails(1);
+        check(after.notes == note && after.dueDate == "2028-02-29" &&
+                  ProjectStore(source).readProjectDetails(1).notes == before.notes,
+              "Exact notes must round-trip only in the private draft.");
+        detailTrial.updateProjectDetails(1, {"", ""});
+        check(detailTrial.readProjectDetails(1).notes.empty() && !detailTrial.readProjectDetails(1).dueDate,
+              "An empty optional date removes the existing deadline.");
+        const auto rejects = [](auto&& edit) {
+            try { edit(); } catch (const std::exception&) { return true; }
+            return false;
+        };
+        for (const Id id : {0, 5, 6, 7, 8, 999}) {
+            check(rejects([&] { detailTrial.updateProjectDetails(id, {note, std::nullopt}); }),
+                  "Archived, deleted, merged, blocked, missing, and invalid IDs must not be edited.");
+        }
+        check(rejects([&] { (void)detailTrial.readProjectDetails(999); }),
+              "An unknown exact ID must not produce a blank project.");
+        check(rejects([&] { ProjectStore(unversioned).updateProjectDetails(1, {note, std::nullopt}); }),
+              "Unversioned snapshots must not accept detail edits.");
+        for (const auto* date : {"2026-02-29", "2026-2-03", "0000-01-01", "2026-11-01T00:00:00Z", " 2026-08-09"}) {
+            check(rejects([&] { detailTrial.updateProjectDetails(1, {note, date}); }),
+                  "Date validation must reject non-ISO and impossible dates before writing.");
+        }
+        std::string limit;
+        for (int i = 0; i < 10000; ++i) limit += "𠀀";
+        detailTrial.updateProjectDetails(1, {limit, std::nullopt});
+        check(detailTrial.readProjectDetails(1).notes == limit &&
+                  rejects([&] { detailTrial.updateProjectDetails(1, {limit + "𠀀", std::nullopt}); }) &&
+                  rejects([&] { detailTrial.updateProjectDetails(1, {"\xED\xA0\x80", std::nullopt}); }) &&
+                  detailTrial.readProjectDetails(1).notes == limit,
+              "The note limit counts Unicode code points and malformed UTF-8 cannot silently corrupt storage.");
+        check(detailTrial.readProjectDetails(7).notes.empty(),
+              "An exact read cannot remap a merged project.");
+        auto visible = projectIds(detailTrial.listProjects());
+        std::sort(visible.begin(), visible.end());
+        check(visible == std::vector<Id>{1, 2, 3, 4, 8} &&
+                  detailTrial.listProjects().statusCounts == store.listProjects().statusCounts,
+              "Changing a deadline may reorder rows, not change visibility or state.");
+    }
     const auto projects = store.listProjects();
     check(projectIds(projects) == std::vector<Id>{2, 3, 1, 8, 4},
           "The list must filter archive/delete/merge and keep priority ordering.");

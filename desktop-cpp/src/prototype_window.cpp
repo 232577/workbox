@@ -34,6 +34,7 @@
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPair>
+#include <QPlainTextEdit>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPersistentModelIndex>
@@ -65,6 +66,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <functional>
 #include <future>
 #include <map>
 #include <numeric>
@@ -73,6 +75,21 @@
 #include <utility>
 
 namespace {
+
+class ProjectDetailsDialog final : public QDialog {
+public:
+    using QDialog::QDialog;
+    std::function<bool()> hasUnsavedChanges;
+
+    void reject() override
+    {
+        if (hasUnsavedChanges && hasUnsavedChanges() &&
+            QMessageBox::question(this, QStringLiteral("放弃未保存的修改"),
+                QStringLiteral("备注或日期尚未保存，确定放弃这些修改？"),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        QDialog::reject();
+    }
+};
 using namespace workbox::prototype;
 
 constexpr std::array statuses{Status::pending, Status::active, Status::ready, Status::delivered};
@@ -876,6 +893,11 @@ public:
         detailMetadata_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
         detailMetadata_->hide();
         sideLayout->addWidget(detailMetadata_);
+        detailEdit_ = new QPushButton(QStringLiteral("备注与截止日期…"), side);
+        detailEdit_->setObjectName(QStringLiteral("projectDetailsAction"));
+        detailEdit_->hide();
+        sideLayout->addWidget(detailEdit_);
+        connect(detailEdit_, &QPushButton::clicked, this, [this] { editProjectDetails(); });
         materialState_ = new QLabel(side);
         materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
         materialState_->setTextFormat(Qt::PlainText);
@@ -912,6 +934,7 @@ public:
         sideLayout->addWidget(targetLabel);
         sideLayout->addWidget(target_);
         apply_ = new QPushButton(QStringLiteral("更新所选项目"));
+        apply_->setObjectName(QStringLiteral("applyProjectStatus"));
         archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
         archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
         if (boardFirst_) {
@@ -1815,6 +1838,7 @@ private:
         refreshBoardLanes();
         const auto* selectionModel = table_->selectionModel();
         const auto rows = selectionModel->selectedRows();
+        detailEdit_->setVisible(rows.size() == 1);
         selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
         target_->setEnabled(false);
         apply_->setEnabled(false);
@@ -1914,6 +1938,98 @@ private:
         }
         detailMetadata_->setText(metadata);
         detailMetadata_->show();
+    }
+
+    bool mayEditProjectDetails(const Project& project) const
+    {
+        return store_.canEdit() && !archivedView() && !project.blocked && !importTrial_ && !delivery_ &&
+            !searchTimer_.isActive() && !pendingDelivery_.contains(project.id) &&
+            !unverifiedDelivery_.contains(project.id) && project.collaboration != SyncState::pending &&
+            project.collaboration != SyncState::review;
+    }
+
+    void editProjectDetails()
+    {
+        const auto selected = table_->selectionModel()->selectedRows();
+        if (selected.size() != 1 || searchTimer_.isActive()) return;
+        const auto* row = model_->projectAt(selected.first().row());
+        if (!row) return;
+        const auto id = row->id;
+        const auto title = decode(row->name);
+        const bool editable = mayEditProjectDetails(*row);
+        try {
+            const auto original = store_.readProjectDetails(id);
+            ProjectDetailsDialog dialog(this);
+            dialog.setWindowTitle(QStringLiteral("备注与截止日期"));
+            dialog.resize(490, 320);
+            QFormLayout form(&dialog);
+            QLabel heading(title, &dialog);
+            heading.setTextFormat(Qt::PlainText);
+            heading.setWordWrap(true);
+            form.addRow(&heading);
+            QPlainTextEdit notes(&dialog);
+            notes.setObjectName(QStringLiteral("projectDetailsNotes"));
+            notes.setAccessibleName(QStringLiteral("项目备注"));
+            notes.setPlaceholderText(QStringLiteral("最多 10,000 个字符"));
+            notes.setPlainText(decode(original.notes));
+            notes.setReadOnly(!editable);
+            form.addRow(QStringLiteral("项目备注"), &notes);
+            QLineEdit due(original.dueDate ? decode(*original.dueDate) : QString{}, &dialog);
+            due.setObjectName(QStringLiteral("projectDetailsDueDate"));
+            due.setAccessibleName(QStringLiteral("截止日期"));
+            due.setPlaceholderText(QStringLiteral("YYYY-MM-DD；留空则无截止日期"));
+            due.setReadOnly(!editable);
+            form.addRow(QStringLiteral("截止日期"), &due);
+            QLabel scope(editable ? QStringLiteral("仅更新当前窗口，不写入原数据库。")
+                                  : QStringLiteral("当前项目仅可查看，不能编辑。"), &dialog);
+            scope.setWordWrap(true);
+            form.addRow(&scope);
+            QLabel error(&dialog);
+            error.setObjectName(QStringLiteral("projectDetailsError"));
+            error.setTextFormat(Qt::PlainText);
+            error.setWordWrap(true);
+            form.addRow(&error);
+            if (editable) {
+                connect(&notes, &QPlainTextEdit::textChanged, &error, &QLabel::clear);
+                connect(&due, &QLineEdit::textChanged, &error, &QLabel::clear);
+            }
+            const auto originalNotes = notes.toPlainText();
+            const auto originalDue = due.text();
+            if (editable) dialog.hasUnsavedChanges = [&] {
+                return notes.toPlainText() != originalNotes || due.text() != originalDue;
+            };
+            QDialogButtonBox actions(editable ? QDialogButtonBox::Cancel : QDialogButtonBox::Close, &dialog);
+            actions.button(editable ? QDialogButtonBox::Cancel : QDialogButtonBox::Close)
+                ->setText(editable ? QStringLiteral("取消") : QStringLiteral("关闭"));
+            connect(&actions, &QDialogButtonBox::rejected, &dialog, &ProjectDetailsDialog::reject);
+            if (editable) {
+                auto* save = actions.addButton(QStringLiteral("保存"), QDialogButtonBox::AcceptRole);
+                save->setObjectName(QStringLiteral("projectDetailsSave"));
+                connect(save, &QPushButton::clicked, &dialog, [&] {
+                    try {
+                        const auto rows = table_->selectionModel()->selectedRows();
+                        const auto* current = rows.size() == 1 ? model_->projectAt(rows.first().row()) : nullptr;
+                        if (!current || current->id != id || !mayEditProjectDetails(*current))
+                            throw std::runtime_error("项目状态已改变，请关闭后重新打开。");
+                        const auto stored = store_.readProjectDetails(id);
+                        if (stored.notes != original.notes || stored.dueDate != original.dueDate)
+                            throw std::runtime_error("备注或日期已更新，请关闭后重新打开。");
+                        const auto entered = notes.toPlainText();
+                        ProjectDetails values{entered == originalNotes ? original.notes : entered.toUtf8().toStdString(),
+                            due.text().isEmpty() ? std::nullopt : std::optional{due.text().toUtf8().toStdString()}};
+                        if (values.notes != original.notes || values.dueDate != original.dueDate)
+                            store_.updateProjectDetails(id, values);
+                        dialog.accept();
+                    } catch (const std::exception& failure) {
+                        error.setText(QString::fromUtf8(failure.what()));
+                    }
+                });
+            }
+            form.addRow(&actions);
+            if (dialog.exec() == QDialog::Accepted) reload();
+        } catch (const std::exception& failure) {
+            QMessageBox::warning(this, QStringLiteral("无法打开项目详情"), QString::fromUtf8(failure.what()));
+        }
     }
 
     void closeBoardDetails()
@@ -2091,6 +2207,7 @@ private:
     ProjectModel* model_{};
     QLabel* selected_{};
     QLabel* details_{};
+    QPushButton* detailEdit_{};
     QLabel* detailMetadata_{};
     QLabel* materialState_{};
     QTreeWidget* materialFiles_{};

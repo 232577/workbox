@@ -159,6 +159,10 @@ public:
                   connection_, "无法绑定项目编号。");
     }
 
+    void bindNull(int index) {
+        requireOk(sqlite3_bind_null(statement_.get(), index), connection_, "无法绑定空截止日期。");
+    }
+
     bool next() {
         const int result = sqlite3_step(statement_.get());
         if (result == SQLITE_ROW) {
@@ -1188,6 +1192,74 @@ std::vector<std::int64_t> ProjectStore::startCopiedProjects(std::span<const std:
     std::erase_if(selected, [&](auto id) { return !changed.contains(id); });
     transaction.commit();
     return selected;
+}
+
+ProjectDetails ProjectStore::readProjectDetails(std::int64_t id) const {
+    if (id <= 0) throw std::invalid_argument("项目编号无效。");
+    Statement row(connection_.get(), R"sql(
+        SELECT d.notes,d.due_date FROM projects p
+        LEFT JOIN project_details d ON d.project_id=p.id WHERE p.id=?
+    )sql");
+    row.bind(1, id);
+    if (!row.next()) throw std::out_of_range("项目不存在，请刷新列表。");
+    auto due = row.text(1);
+    return {row.text(0), due.empty() ? std::nullopt : std::optional{std::move(due)}};
+}
+
+static bool validDetailsNote(std::string_view value) {
+    if (value.size() > 40000) return false;
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < value.size();) {
+        if (++count > 10000) return false;
+        const auto head = static_cast<unsigned char>(value[i++]);
+        if (head <= 0x7F) continue;
+        const auto extra = head < 0xE0 ? 1u : head < 0xF0 ? 2u : 3u;
+        if (head < 0xC2 || head > 0xF4 || extra > value.size() - i) return false;
+        const auto next = static_cast<unsigned char>(value[i]);
+        if ((head == 0xE0 && next < 0xA0) || (head == 0xED && next >= 0xA0) ||
+            (head == 0xF0 && next < 0x90) || (head == 0xF4 && next >= 0x90)) return false;
+        for (std::size_t j = 0; j < extra; ++j)
+            if ((static_cast<unsigned char>(value[i++]) & 0xC0) != 0x80) return false;
+    }
+    return true;
+}
+
+void ProjectStore::updateProjectDetails(std::int64_t id, const ProjectDetails& details) {
+    if (!canEdit()) throw std::invalid_argument("未标记版本的数据库仅可浏览，不可编辑项目详情。");
+    validateProjectIds(std::span<const std::int64_t>(&id, 1));
+    if (!validDetailsNote(details.notes))
+        throw std::invalid_argument("备注需要有效文本，且不能超过 10,000 个字符。");
+    const bool hasDue = details.dueDate && !details.dueDate->empty();
+    if (hasDue && (details.dueDate->size() != 10 ||
+            projectExportBeijingDate(*details.dueDate + "T00:00Z") != *details.dueDate))
+        throw std::invalid_argument("截止日期必须是有效的 YYYY-MM-DD 日期。");
+    auto* connection = connection_.get();
+    WriteTransaction transaction(connection);
+    {
+        Statement editable(connection, R"sql(
+            SELECT EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
+                OR EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+                OR EXISTS (SELECT 1 FROM project_change_blocks b WHERE b.project_id=p.id)
+            FROM projects p WHERE p.id=?
+        )sql");
+        editable.bind(1, id);
+        if (!editable.next()) throw std::out_of_range("项目不存在，请刷新列表。");
+        if (editable.integer(0)) throw std::invalid_argument("请先恢复项目，再编辑项目详情。");
+    }
+    Statement detailsUpdate(connection, R"sql(
+        INSERT INTO project_details(project_id,notes,due_date) VALUES (?,?,?)
+        ON CONFLICT(project_id) DO UPDATE SET notes=excluded.notes,due_date=excluded.due_date
+    )sql");
+    detailsUpdate.bind(1, id);
+    detailsUpdate.bind(2, details.notes);
+    if (hasDue) detailsUpdate.bind(3, *details.dueDate);
+    else detailsUpdate.bindNull(3);
+    detailsUpdate.next();
+    Statement stamp(connection, "UPDATE projects SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?");
+    stamp.bind(1, id);
+    stamp.next();
+    transaction.commit();
 }
 
 void ProjectStore::setProjectStatus(std::span<const std::int64_t> ids, Status target,

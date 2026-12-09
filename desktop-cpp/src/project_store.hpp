@@ -153,6 +153,11 @@ struct ZipDeliverySource {
     std::optional<std::int64_t> zipId;
 };
 
+struct ProjectDetails {
+    std::string notes;
+    std::optional<std::string> dueDate;
+};
+
 // The source is opened read-only. Edits apply to this process's private snapshot.
 class ProjectStore {
 public:
@@ -162,6 +167,8 @@ public:
         const FrozenProjectExportSelection& selection, const SiteBoardScope& current) const;
     explicit ProjectStore(const std::filesystem::path& source);
     bool canEdit() const noexcept { return editable_; }
+    ProjectDetails readProjectDetails(std::int64_t id) const;
+    void updateProjectDetails(std::int64_t id, const ProjectDetails& details);
 
     // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
     std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;

@@ -22,6 +22,7 @@
 #include <QMenu>
 #include <QPair>
 #include <QPersistentModelIndex>
+#include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollBar>
@@ -389,7 +390,7 @@ void testWindow(const std::filesystem::path& source)
     auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
     auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
     auto& filter = control<QComboBox>(*window, QStringLiteral("按状态筛选"));
-    auto* apply = window->findChild<QPushButton*>();
+    auto* apply = window->findChild<QPushButton*>(QStringLiteral("applyProjectStatus"));
     check(apply && apply->text() == QStringLiteral("更新所选项目"), "Missing apply button.");
     check(table.model()->rowCount() == 700, "The window did not show all 700 active projects.");
     check(!apply->isEnabled(), "Apply must be disabled with no selection.");
@@ -500,6 +501,68 @@ int fullyVisibleFrom(const QTableView& table, int first)
         if (top >= 0 && top + table.rowHeight(row) <= table.viewport()->height()) ++count;
     }
     return count;
+}
+
+void testProjectDetailsEdit(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    auto* detail = window->findChild<QPushButton*>(QStringLiteral("projectDetailsAction"));
+    check(detail && detail->isHidden(), "Details editor must require a single selected project.");
+    search.setText(QStringLiteral("Alpha"));
+    QTest::qWait(230);
+    check(table.model()->rowCount() == 1, "The exact detail fixture was not found.");
+    clickProject(table, 0, Qt::NoModifier);
+    check(detail->isVisible(), "The selected project must expose project details.");
+    const auto title = table.currentIndex().data();
+    const auto updated = QStringLiteral("  匿名同步备注\n100%_  ");
+    const auto edit = [&](auto operation) {
+        QTimer::singleShot(0, window.get(), [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            check(dialog != nullptr, "Expected a native details dialog.");
+            auto& notes = control<QPlainTextEdit>(*dialog, QStringLiteral("项目备注"));
+            auto& due = control<QLineEdit>(*dialog, QStringLiteral("截止日期"));
+            auto* save = dialog->findChild<QPushButton*>(QStringLiteral("projectDetailsSave"));
+            operation(notes, due, save, *dialog);
+        });
+        QTest::mouseClick(detail, Qt::LeftButton);
+    };
+    edit([&](auto& notes, auto& due, auto* save, auto& dialog) {
+        check(save && notes.toPlainText() == QStringLiteral("review note") &&
+                  due.text() == QStringLiteral("2026-12-20"), "Existing exact-project fields must fill the dialogue.");
+        notes.setPlainText(updated);
+        due.setText(QStringLiteral("2026-02-30"));
+        save->click();
+        check(dialog.isVisible() && !dialog.template findChild<QLabel*>(QStringLiteral("projectDetailsError"))->text().isEmpty(),
+              "Invalid deadlines must be refused without closing the dialogue.");
+        due.setText(QStringLiteral("2028-02-29"));
+        if (const auto picture = qEnvironmentVariable("WORKBOX_CPP_DETAILS_EDIT_CAPTURE"); !picture.isEmpty())
+            check(dialog.grab().save(picture, "PNG"), "Cannot capture the native project detail editor.");
+        save->click();
+    });
+    check(table.currentIndex().data() == title, "Saving details must preserve selection.");
+    edit([&](auto& notes, auto& due, auto* save, auto&) {
+        check(save && notes.toPlainText() == updated && due.text() == QStringLiteral("2028-02-29"),
+              "Opening the same project must read back the exact saved note and date.");
+        due.clear();
+        save->click();
+    });
+    edit([&](auto& notes, auto& due, auto*, auto& dialog) {
+        check(notes.toPlainText() == updated && due.text().isEmpty(), "Clear only the due date, not the note.");
+        dialog.reject();
+    });
+    search.clear();
+    auto& archive = control<QComboBox>(*window, QStringLiteral("归档范围"));
+    archive.setCurrentIndex(1);
+    QTest::qWait(230);
+    check(table.model()->rowCount() == 1, "The read-only archive fixture is missing.");
+    clickProject(table, 0, Qt::NoModifier);
+    edit([&](auto& notes, auto& due, auto* save, auto& dialog) {
+        check(!save && notes.isReadOnly() && due.isReadOnly(), "Archived projects must be view-only.");
+        dialog.reject();
+    });
 }
 
 void testFontScale(const std::filesystem::path& source)
@@ -997,7 +1060,7 @@ void testCollaborationState(const std::filesystem::path& source, const QString& 
         check(displayed == (status == pair.first), "The collaboration detail states were not separated.");
     }
     const bool held = status == QStringLiteral("pending") || status == QStringLiteral("review");
-    const auto* statusButton = window->findChild<QPushButton*>();
+    const auto* statusButton = window->findChild<QPushButton*>(QStringLiteral("applyProjectStatus"));
     check(statusButton && statusButton->isEnabled() == !held, "Unverified collaboration must inhibit status changes.");
     if (held) {
         workbox::prototype::ProjectStore store(source);
@@ -1311,7 +1374,7 @@ void testImportedWorkspace(const std::filesystem::path& source, bool registered)
     layout.setCurrentIndex(0);
     check(table.selectionModel()->selectedRows().size() == 1 && showsState(),
           "Changing the project view lost the current task.");
-    auto* apply = window->findChild<QPushButton*>();
+    auto* apply = window->findChild<QPushButton*>(QStringLiteral("applyProjectStatus"));
     check(apply && apply->isEnabled(), "The private snapshot cannot exercise the refresh contract.");
     QTest::mouseClick(apply, Qt::LeftButton);
     check(table.model()->rowCount() == 1 && table.selectionModel()->selectedRows().size() == 1 && showsState(),
@@ -1405,12 +1468,17 @@ int main(int argc, char* argv[])
             check(font >= 0, "Unable to load the capture font.");
             QApplication::setFont(QFont(QFontDatabase::applicationFontFamilies(font).first(), 9));
         }
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--project-details-contract")) {
+            testProjectDetailsEdit(nativePath(app.arguments().at(2)));
+            return 0;
+        }
         const auto source = nativePath(app.arguments().at(1));
         testStartupIntegration(source);
         testBoardFirst(source);
         testSiteBoardScope(source);
         if (QGuiApplication::platformName() == QStringLiteral("offscreen")) testCopyStart(source);
         testWindow(source);
+        testProjectDetailsEdit(source);
         testFontScale(source);
         testBoardLanes(source);
         testLaneCompaction(source);
