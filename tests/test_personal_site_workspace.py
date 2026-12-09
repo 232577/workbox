@@ -48,7 +48,7 @@ def test_copy_start_queue_checks_exact_project_and_skips_changed_account():
     stale, permits = Event(), []
     state = {'status': '开发中', 'match': 7}
     scope = SimpleNamespace(
-        _start_queue={9: (other, unrelated, '开发中'), 7: (actor, intended, '开发中')}, _start_in_flight=None,
+        _start_queue={9: (other, unrelated), 7: (actor, intended)}, _start_in_flight=None,
         _superseded=stale, _message=lambda *_: None,
         projects=SimpleNamespace(binding_for_task=lambda *_: state['match']),
         desktop=SimpleNamespace(service=SimpleNamespace(get_project=lambda _: state)),
@@ -62,6 +62,8 @@ def test_copy_start_queue_checks_exact_project_and_skips_changed_account():
     state['match'] = 9
     assert not check()
     state['match'] = 7
+    state['status'] = '待开发'
+    assert not check()
     state['status'] = '待交付'
     assert not check()
     state['status'] = '开发中'

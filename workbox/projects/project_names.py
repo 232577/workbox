@@ -15,6 +15,9 @@ _VERSION_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 _LIST_NUMBER = re.compile(r'^(?P<number>[0-9]{1,3})(?:\. |\.(?=[^\W\d_])|[)、] ?)(?P<title>\S.*)$')
+_GLUED_LIST_NUMBER = re.compile(r'(?P<number>[1-9][0-9]{0,2})(?P<title>[\u3400-\u9fff].+)$')
+_NUMBER_WIDTHS = str.maketrans('０１２３４５６７８９．）', '0123456789.)')
+_MEANINGFUL_NUMBER_START = re.compile(r'^[号年月日台层栋期级组类型代式轴色相档轮维路线区段分秒元吨米寸度倍]|^万(?:吨|米|元|千瓦)|^键(?!盘)')
 
 
 class OriginalSiteNameMatch(IntEnum):
@@ -50,6 +53,51 @@ def numbered_project_key(title: str) -> tuple[str, str] | None:
 def numberless_project_key(title: str) -> str | None:
     numbered = numbered_project_key(title)
     return numbered[1] if numbered else None
+
+
+def possible_glued_number_key(title: str) -> str | None:
+    """Suggest a manual choice, not a confirmed alias, when batch evidence is missing."""
+    match = _GLUED_LIST_NUMBER.fullmatch(normalized_project_name(title))
+    if match and not _MEANINGFUL_NUMBER_START.match(match['title']):
+        return project_name_key(match['title'])
+    return None
+
+
+def original_batch_copy_names(rows):
+    """Return aliases only for source identities with evidence of list numbering."""
+    groups, aliases, packet_groups = {}, {}, set()
+    for row in rows:
+        full = row['title'].strip()
+        current = row['available'] and project_name_key(row['name']) == project_name_key(full)
+        normalized_prefix = full.translate(_NUMBER_WIDTHS)
+        match = _LIST_NUMBER.fullmatch(normalized_prefix)
+        if match and current:
+            aliases[row['id']] = full[match.start('title'):]
+        # A sync packet includes completed tasks that never become local cards.
+        # NULL means pre-upgrade/unknown. Empty means observed without proof.
+        if 'source_copy_alias' in row.keys() and row['source_copy_alias'] is not None:
+            packet_groups.add((row['account'], row['batch']))
+            if current and row['source_copy_alias']:
+                aliases[row['id']] = row['source_copy_alias']
+            continue
+        if row['account'] and row['batch']:
+            # A glued prefix can also be part of a name. Require a complete
+            # locally-known consecutive series in the same source batch. A
+            # punctuated ordinal is evidence too, not a gap in the series.
+            if match is None:
+                match = _GLUED_LIST_NUMBER.fullmatch(normalized_prefix)
+                if match and _MEANINGFUL_NUMBER_START.match(match['title']):
+                    match = None
+            groups.setdefault((row['account'], row['batch']), []).append(
+                (row['id'], current, int(match['number']) if match else 0,
+                 full[match.start('title'):] if match else ''))
+    for key, entries in groups.items():
+        if key in packet_groups:
+            continue  # Never infer from just the legacy subset of a migrated group.
+        if len(entries) < 3 or sorted(entry[2] for entry in entries) != list(range(1, len(entries) + 1)):
+            continue
+        aliases.update((project_id, title) for project_id, current, _, title in entries if current)
+    return aliases
 
 
 def _list_number_match(local, other):

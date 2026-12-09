@@ -79,10 +79,16 @@ def test_start_copied_project_through_desktop_only_starts_its_mock_task(site, en
         desktop.shutdown()
 
 
-def test_new_original_site_intake_starts_site_without_moving_local_card(site, tmp_path, monkeypatch):
+@pytest.mark.parametrize('numbered', [False, True], ids=['plain', 'ordinal-and-parenthesized-number'])
+def test_original_site_intake_stays_pending_until_copy_then_starts_after_local_update(site, tmp_path, monkeypatch, numbered):
     browser, _, _, _, rows, history, _ = site
     rows[0].update(id=55, name='匿名新收的项目')
     rows[1].update(name='匿名既有待开发项目')
+    copy_title = rows[0]['name']
+    if numbered:
+        copy_title = '匿名巡检系统（1）'
+        rows[0].update(name='1. ' + copy_title)
+        rows[1].update(name='2. 匿名巡检系统（2）')
     monkeypatch.setattr(application, 'LIVE_SITE_URL', browser.origin)
     service = DesktopService(tmp_path / 'data' / 'workbox.db')
     previous_id, = service.capture_message(rows[1]['name'], '匿名历史批次')['project_ids']
@@ -95,20 +101,34 @@ def test_new_original_site_intake_starts_site_without_moving_local_card(site, tm
         desktop.panel.team_page._login.click()
         until(lambda: client.current_personal_snapshot() is not None, seconds=22)
         install_completion_view(client._site_session.page)
-        until(lambda: rows[0]['matStatus'] == '进行中', seconds=22)
-        until(lambda: '这是家已确认进行中' in desktop.panel.notice.toolTip())
+        until(lambda: desktop.personal_site._imported is not None and len(service.list_projects()) == 2
+              and not desktop.busy, seconds=22)
         project = next(p for p in service.list_projects() if p['original_task_id'] == '55')
         assert service.get_project(project['id'])['status'] == '待开发'
         assert service.get_project(previous_id)['status'] == '待开发' and rows[1]['matStatus'] == '待制作'
         assert service.db.delivery_history()['event_count'] == 0
-        assert writes(history) == [('/api/start-material', {'ids':[55]})]
+        assert rows[0]['matStatus'] == '待制作'
+        assert not writes(history)
+        assert not desktop.personal_site._start_queue and desktop.personal_site._start_in_flight is None
+        states = []
+        original_start = client.start_personal_task
+
+        def observe_start(actor, task, check_local):
+            states.append((task.id, service.get_project(project['id'])['status']))
+            return original_start(actor, task, check_local)
+
+        monkeypatch.setattr(client, 'start_personal_task', observe_start)
         desktop.panel.nav_projects.click()
         desktop.panel.show_project_board()
         card = desktop.panel.project_board.lanes['待开发'].rows[project['id']]
         QTest.mouseClick(card, Qt.LeftButton)
         QTest.keyClick(card, Qt.Key_C, Qt.ControlModifier)
-        assert QApplication.clipboard().text() == rows[0]['name']
-        until(lambda: service.get_project(project['id'])['status'] == '开发中' and not desktop.busy)
+        assert QApplication.clipboard().text() == copy_title
+        until(lambda: service.get_project(project['id'])['status'] == '开发中')
+        until(lambda: rows[0]['matStatus'] == '进行中', seconds=22)
+        until(lambda: '这是家已确认进行中' in desktop.panel.notice.toolTip())
+        assert states == [('55', '开发中')]
+        assert rows[1]['matStatus'] == '待制作'
         desktop.personal_site.wake()
         until(lambda: not desktop.busy)
         assert writes(history) == [('/api/start-material', {'ids':[55]})]

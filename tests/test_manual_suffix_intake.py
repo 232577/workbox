@@ -1,0 +1,144 @@
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from zipfile import ZipFile
+from unittest.mock import patch
+
+import pytest
+
+from workbox.desktop.desktop_service import DesktopService
+from workbox.projects.original_site import OriginalSiteProjects
+from workbox.team_delivery.contracts import Account, Stage, Task
+
+
+@pytest.fixture
+def batch(tmp_path):
+    service = DesktopService(tmp_path / 'data' / 'anonymous.db')
+    site = OriginalSiteProjects(service.db, service.workspaces)
+    owner = Account('anonymous', 'Anonymous', 'material', 'unused', 'fixture')
+    tasks = [Task(str(700 + i), f'{i}工段设备核查系统{i}', owner.id,
+                  Stage.COMPLETED if i <= 3 else Stage.READY, 'r1',
+                  original_batch_id='fixture-batch') for i in range(1, 21)]
+    return service, site, owner, tasks
+
+
+def material(tmp_path, name):
+    path = tmp_path / name
+    with ZipFile(path, 'w') as z:
+        if path.suffix == '.docx':
+            z.writestr('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+            z.writestr('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+            z.writestr('word/document.xml', f'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:body></w:document>')
+        else:
+            z.writestr('material.txt', name)
+    return path
+
+
+SUFFIXES = ['_操作手册.docx', '_备注.zip']
+
+
+@pytest.mark.parametrize('suffix', SUFFIXES)
+def test_decorated_receive_and_redrag_keep_all_original_ids(batch, tmp_path, suffix):
+    service, site, owner, tasks = batch
+    site.sync(owner, tasks)
+    ids = {p['id'] for p in service.list_projects()}
+    assert len(ids) == 17
+    for i, task in enumerate(tasks[3:], 4):
+        target = site.binding_for_task(owner, task)
+        path = material(tmp_path, f'工段设备核查系统{i}' + suffix)
+        initial = sha256(path.read_bytes()).digest()
+        destinations = []
+        for _ in range(2):
+            with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as network:
+                r = service.receive_path(path, personal_account=owner.username)
+            network.assert_not_called()
+            assert not r.get('created_project_ids') and not r.get('intake_choice'), r
+            if path.suffix == '.docx':
+                assert r['file']['project_id'] == target
+                stored = Path(r['file']['path'])
+            else:
+                assert r['project_id'] == target
+                stored = Path(r['working_zip_path'])
+            assert stored.name == path.name and stored != path
+            assert sha256(stored.read_bytes()).digest() == sha256(path.read_bytes()).digest() == initial
+            destinations.append(stored)
+        assert destinations[0] == destinations[1]
+    assert {p['id'] for p in service.list_projects()} == ids
+    assert all(site.binding_for_task(owner, t) is None for t in tasks[:3])
+    assert not site.pending(owner)
+    assert not list(tmp_path.rglob('个人开工.sqlite'))
+
+
+@pytest.mark.parametrize('suffix', SUFFIXES)
+@pytest.mark.parametrize('case', ['unknown-owner', 'wrong-owner', 'partial', 'unavailable', 'same-owner-collision', 'two-owners'])
+def test_uncertain_decorated_receive_does_not_create_or_write(batch, tmp_path, suffix, case):
+    service, site, owner, tasks = batch
+    if case == 'same-owner-collision':
+        tasks[-2] = replace(tasks[-2], title='19工段设备核查系统20')
+    site.sync(owner, tasks)
+    username = owner.username
+    if case == 'unknown-owner':
+        username = None
+    elif case == 'wrong-owner':
+        username = 'a-different-account'
+    elif case == 'partial':
+        site.sync(owner, tasks[3:])
+    elif case == 'unavailable':
+        site.sync(owner, tasks[:-1])
+    elif case == 'two-owners':
+        other = Account('other', 'DifferentAnonymous', 'material', 'unused', 'fixture2')
+        # Distinct task IDs and different raw titles, same numberless alias.
+        other_tasks = [replace(t, owner_id=other.id, id=str(1000 + i),
+                               title=f'{i}不同工段设备系统{i}') for i, t in enumerate(tasks, 1)]
+        other_tasks[-2] = replace(other_tasks[-2], title='19工段设备核查系统20')
+        site.sync(other, other_tasks)
+    before = {p['id']:p['status'] for p in service.list_projects()}
+    path = material(tmp_path, '工段设备核查系统20' + suffix)
+    result = service.receive_path(path, personal_account=username)
+    assert result.get('intake_choice') and result['routing']['requires_choice'], result
+    if case == 'same-owner-collision':
+        assert {p['id'] for p in result['routing']['candidates']} == {
+            site.binding_for_task(owner, t) for t in tasks[-2:]}
+    assert {p['id']:p['status'] for p in service.list_projects()} == before
+    assert not site.pending(owner)
+
+
+@pytest.mark.parametrize('suffix', SUFFIXES)
+@pytest.mark.parametrize('numbered_literal', [False, True])
+def test_literal_project_name_precedes_interpreting_suffix(batch, tmp_path, suffix, numbered_literal):
+    service, site, owner, tasks = batch
+    literal = '工段设备核查系统20' + Path('x' + suffix).stem[1:]
+    if numbered_literal:
+        tasks[-2] = replace(tasks[-2], title='19' + literal)
+        winner = tasks[-2]
+    else:
+        winner = replace(tasks[-2], title=literal, original_batch_id='other-batch', id='901')
+        tasks.append(winner)
+    site.sync(owner, tasks)
+    ids = {p['id'] for p in service.list_projects()}
+    r = service.receive_path(material(tmp_path, literal + Path(suffix).suffix), personal_account=owner.username)
+    target = r.get('project_id') if suffix.endswith('.zip') else r.get('file', {}).get('project_id')
+    assert not r.get('intake_choice') and target == site.binding_for_task(owner, winner), r
+    assert {p['id'] for p in service.list_projects()} == ids
+    assert not site.pending(owner)
+
+
+@pytest.mark.parametrize('suffix', SUFFIXES)
+def test_significant_parenthesized_suffixes_do_not_collapse(batch, tmp_path, suffix):
+    service, site, owner, tasks = batch
+    name = '自动标注检测系统'
+    tasks[-2] = replace(tasks[-2], title='19' + name + '（1）')
+    tasks[-1] = replace(tasks[-1], title='20' + name + '（2）')
+    site.sync(owner, tasks)
+    ids = {p['id'] for p in service.list_projects()}
+    targets = [site.binding_for_task(owner, t) for t in tasks[-2:]]
+    assert len(set(targets)) == 2 and None not in targets
+    for n, target in enumerate(targets, 1):
+        path = material(tmp_path, f'{name}（{n}）' + suffix)
+        r = service.receive_path(path, personal_account=owner.username)
+        assert (r.get('project_id') if path.suffix == '.zip' else r.get('file', {}).get('project_id')) == target, r
+        assert not r.get('intake_choice') and not r.get('created_project_ids')
+    r = service.receive_path(material(tmp_path, name + suffix), personal_account=owner.username)
+    assert r.get('intake_choice') and r['routing']['requires_choice'], r
+    assert {p['id'] for p in service.list_projects()} == ids
+    assert not site.pending(owner)

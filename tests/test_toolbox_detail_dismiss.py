@@ -4,7 +4,7 @@ from time import sleep
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtWidgets import QAbstractSlider, QApplication, QMenu
 
 from workbox.desktop.compact_ui import CompactPanel
 from workbox.desktop.desktop_service import DesktopService
@@ -132,7 +132,8 @@ def test_drag_or_right_click_on_blank_space_keeps_detail_open(detail_panel):
     assert panel.document_side.isVisible()
 
 
-def test_return_keeps_the_active_lanes_reading_position(detail_panel):
+@pytest.mark.parametrize('scroll_after_dismiss', [False, True])
+def test_return_keeps_the_active_lanes_reading_position(detail_panel, scroll_after_dismiss):
     panel, lane, _, _ = detail_panel
     receipt = panel.service.receive_text('\n'.join(f'{index}. 匿名待交付项目{index}' for index in range(1, 19)))
     panel.service.bulk_update_projects(receipt['project_ids'], status='待交付')
@@ -149,6 +150,11 @@ def test_return_keeps_the_active_lanes_reading_position(detail_panel):
     QTest.mouseDClick(card, Qt.LeftButton)
     assert panel.document_side.isVisible()
     QTest.mouseClick(panel.document_side, Qt.LeftButton, pos=QPoint(2, 2))
+    if scroll_after_dismiss:
+        bar.triggerAction(QAbstractSlider.SliderSingleStepAdd)
+        previous = pos
+        pos = bar.value()
+        assert pos > previous
     QApplication.processEvents()
     assert not panel.document_side.isVisible() and card.hasFocus()
     assert bar.value() == pos

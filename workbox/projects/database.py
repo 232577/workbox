@@ -256,6 +256,7 @@ CREATE TABLE IF NOT EXISTS original_site_bindings (
     source_batch_id TEXT NOT NULL DEFAULT '',
     source_batch_name TEXT NOT NULL DEFAULT '',
     source_urgency TEXT NOT NULL DEFAULT '',
+    source_copy_alias TEXT,
     PRIMARY KEY (account_username,task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_original_site_bindings_task ON original_site_bindings(task_id);
@@ -308,6 +309,8 @@ class Database:
             for column in ('source_batch_id', 'source_batch_name', 'source_urgency'):
                 if column not in binding_columns:
                     connection.execute(f"ALTER TABLE original_site_bindings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if 'source_copy_alias' not in binding_columns:
+                connection.execute("ALTER TABLE original_site_bindings ADD COLUMN source_copy_alias TEXT")
             self._migrate_delivery_events(connection)
             self._migrate_project_type_presets(connection)
             self._migrate_default_project_type(connection)

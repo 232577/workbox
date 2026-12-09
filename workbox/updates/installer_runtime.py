@@ -31,6 +31,9 @@ MAX_FULL_PAYLOAD_SIZE = 640 * 1024 * 1024
 # Keep this catalog append-only: older completed recovery plans must stay readable
 # after future releases add their own explicitly verified obsolete path/hash pairs.
 KNOWN_OBSOLETE = {
+    # Official WorkBox v1.0.0.20261207.1 Qt TLS pair; retain exact bytes if absent from the new manifest.
+    '_internal/libcrypto-3-x64.dll': frozenset({'d51f2b081e5ac0f94c2bf15650a6b55cf48da1de8c313c9f90003d9ed08ccc9e'}),
+    '_internal/libssl-3-x64.dll': frozenset({'a2cb46897a5365a740c8f898bf1b9119ba23f01807ad0ba1efb69a9997b43ba0'}),
     '_internal/_asyncio.pyd': frozenset({'04ce6c65ce6cb77e671111aabc4c63c69f4b7ec538e2a704e734619b08d671ea'}),
     '_internal/_overlapped.pyd': frozenset({'ace56b8216339f1b7f1080b49dc0b233c56dead8a170fd2600a62e69d1d5974d'}),
     '_internal/libcrypto-3.dll': frozenset({'05fe080eab7fc535c51e10c1bd76a2f3e6217f9c91a25034774588881c3f99de'}),

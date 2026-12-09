@@ -228,7 +228,7 @@ def populate(widget, rows, caption, *, clear_selection=False):
 
     def project_metadata(item, pid, text):
         row = row_by_id[pid]
-        raw_name = row.get('name')
+        raw_name = row.get('copy_name', row.get('name'))
         if item.data(PROJECT_COPY_NAME_ROLE) != raw_name:
             item.setData(PROJECT_COPY_NAME_ROLE, raw_name)
         markers = row.get('batch_markers') or []
@@ -1425,7 +1425,7 @@ class CompactPanel(DropSurface, QWidget):
     def copy_board_project_names(self):
         rows = [self._project_rows[pid] for pid in self.project_board.selected_ids
                 if pid in self._project_rows]
-        names = [row['name'] for row in rows]
+        names = [row.get('copy_name', row['name']) for row in rows]
         if names:
             QApplication.clipboard().setText('\n'.join(names))
             pending = tuple(row['id'] for row in rows if row['status'] == '待开发')
@@ -2891,10 +2891,13 @@ class CompactPanel(DropSurface, QWidget):
             self.project_back_button.setFocus(Qt.OtherFocusReason)
 
     def show_project_queue(self):
+        was_detail_open = self._project_detail_open
         self._project_detail_open = False
         if self._project_board_mode:
             self._board_blank_press = None
             self._sync_project_layout()
+            if was_detail_open:
+                self.project_board.keep_detail_dismiss_scroll()
             if not self.project_board.focus_project(self.document_pane.project_id, select=False):
                 self.search.setFocus(Qt.OtherFocusReason)
             return

@@ -34,6 +34,14 @@ def _label(text, name):
     return label
 
 
+def _board_project_name(project):
+    # Pending and developing cards share the verified clipboard alias. The
+    # source title and project ID still drive all matching and actions.
+    if project["status"] in _LANES[0][1]:
+        return project.get("copy_name") or project["name"]
+    return project["name"]
+
+
 def _project_batch(project, original_progress, *, batch_key):
     local = project.get('batch_markers') or ()
     selected = next((marker for marker in local if marker['key'] == batch_key), None) if batch_key else None
@@ -415,11 +423,17 @@ class ProjectLane(QFrame):
             # Qt reflows the scroll area's rows before delivering the frame's resize event.
             self._resize_anchor = self._reading_anchor
             if self._resize_anchor is not None:
-                QTimer.singleShot(0, self, self._restore_resized_scroll)
+                anchor = self._resize_anchor
+                QTimer.singleShot(0, self, lambda: self._restore_resized_scroll(anchor))
         super().resizeEvent(event)
 
-    def _restore_resized_scroll(self):
-        self._restore_scroll(self._resize_anchor, self.scroll.verticalScrollBar().value())
+    def _restore_resized_scroll(self, anchor):
+        if self._resize_anchor is not anchor:
+            return
+        self._resize_anchor = None
+        self._restore_scroll(anchor, self.scroll.verticalScrollBar().value())
+
+    def cancel_resize_anchor(self):
         self._resize_anchor = None
 
     @staticmethod
@@ -498,7 +512,7 @@ class ProjectLane(QFrame):
         for project in projects:
             archived = bool(project.get('archived_at') or project.get('deleted_at'))
             pid = project['id']
-            name = project['name']
+            name = _board_project_name(project)
             if duplicates[name] > 1:
                 label = f"原站 #{project['original_task_id']}" if project.get('original_task_id') else f'工作箱 #{pid}'
                 name = f'{name} · {label}'
@@ -779,7 +793,7 @@ class ProjectBoard(QWidget):
 
     def update_projects(self, projects, *, single_selection=False, original_batch_progress=None, batch_key=None):
         self._single_selection = single_selection
-        duplicates = Counter(project['name'] for project in projects)
+        duplicates = Counter(_board_project_name(project) for project in projects)
         original_progress = original_batch_progress or {}
         for name, states in _LANES:
             rows = [project for project in projects if project['status'] in states]
@@ -880,6 +894,12 @@ class ProjectBoard(QWidget):
     def clear_selection(self):
         self._selection_anchor = None
         self._set_selection(())
+
+    def keep_detail_dismiss_scroll(self):
+        # Closing details expands each lane; keep its actual scrollbar position
+        # rather than applying a stale card offset on the next event-loop turn.
+        for lane in self.lanes.values():
+            lane.cancel_resize_anchor()
 
     def focus_project(self, project_id, *, select=True):
         for lane in self._displayed_lanes():
