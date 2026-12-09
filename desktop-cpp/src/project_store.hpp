@@ -107,6 +107,11 @@ struct ProjectListing {
     std::vector<IntakeReceiptBatch> receiptOptions;
 };
 
+struct ProjectCreatedDateRange {
+    std::string first;
+    std::string last;
+};
+
 // Only a caller with an independently verified account and work-list snapshot may provide this.
 struct SiteBoardScope {
     std::string_view account;
@@ -164,7 +169,8 @@ public:
                                 std::optional<Status> status = std::nullopt,
                                 bool archivedOnly = false,
                                 std::optional<std::int64_t> receiptId = std::nullopt,
-                                const SiteBoardScope* scope = nullptr) const;
+                                const SiteBoardScope* scope = nullptr,
+                                const ProjectCreatedDateRange* created = nullptr) const;
     // Read-only preflight. Filtered and selected modes require the caller's frozen
     // visible IDs. Only the explicit all-pending command can omit them.
     std::optional<std::vector<std::int64_t>> scopedProjectExportIds(

@@ -616,10 +616,17 @@ RegisteredMaterials ProjectStore::listRegisteredMaterials(std::int64_t projectId
 
 ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
                                          bool archivedOnly, std::optional<std::int64_t> receiptId,
-                                         const SiteBoardScope* scope) const {
+                                         const SiteBoardScope* scope, const ProjectCreatedDateRange* created) const {
     search = trimSearch(search);
     if (search.size() > 4000) {
         throw std::invalid_argument("搜索文字过长。");
+    }
+    if (created) {
+        const auto validDay = [](const std::string& day) {
+            return day.size() == 10 && projectExportBeijingDate(day + "T00:00Z") == day;
+        };
+        if (!validDay(created->first) || !validDay(created->last) || created->first > created->last)
+            throw std::invalid_argument("新增日期必须按 YYYY-MM-DD 提供，开始日期不能晚于结束日期。");
     }
     if (scope && receiptId) return {};
     const auto eligible = scope
@@ -695,6 +702,10 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
     while (statement.next()) {
         const auto id = statement.integer(0);
         if (!admitted(id)) continue;
+        if (created) {
+            const auto day = projectExportBeijingDate(statement.text(9));
+            if (!day || *day < created->first || *day > created->last) continue;
+        }
         const auto state = parseStatus(statement.text(2));
         auto receipt = receipts.byProject.find(id);
         if (receiptId && (receipt == receipts.byProject.end() ||

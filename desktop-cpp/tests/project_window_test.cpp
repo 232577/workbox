@@ -6,6 +6,8 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QDateEdit>
+#include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -31,6 +33,7 @@
 #include <QTableView>
 #include <QTest>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -646,6 +649,76 @@ void testBoardLanes(const std::filesystem::path& source)
               table.model()->rowCount() > 1 && table.currentIndex().isValid() &&
               table.currentIndex().data().toString() == QStringLiteral("匿名测试待交件"),
           "Reset must show all current projects without losing the selected project.");
+}
+
+void testCreatedDateRange(const std::filesystem::path& source)
+{
+    const auto window = workbox::prototype::createPrototypeWindow(source);
+    window->show();
+    auto& filter = control<QToolButton>(*window, QStringLiteral("新增日期筛选"));
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    const auto before = table.model()->rowCount();
+    const auto enterRange = [&](const QDate& first, const QDate& last) {
+        QTimer::singleShot(0, window.get(), [&] {
+            auto& from = control<QDateEdit>(*window, QStringLiteral("新增开始日期"));
+            auto& to = control<QDateEdit>(*window, QStringLiteral("新增结束日期"));
+            from.setDate(first);
+            to.setDate(last);
+            control<QPushButton>(*window, QStringLiteral("应用新增日期")).click();
+        });
+        QTest::mouseClick(&filter, Qt::LeftButton);
+    };
+    enterRange(QDate(2026, 11, 8), QDate(2026, 11, 9));
+    check(table.model()->rowCount() == 2, "Both Beijing calendar endpoints are inclusive; unknown dates are excluded.");
+    const QString count = QStringLiteral("共 2 项  ·  待开发 0  ·  开发中 1  ·  待交付 1  ·  已交付 0");
+    check(containsLabel(*window, count), "The date range must constrain exactly the visible scope counts.");
+    if (const auto screenshot = qEnvironmentVariable("WORKBOX_CPP_DATE_QA_CAPTURE"); !screenshot.isEmpty())
+        check(window->grab().save(screenshot, "PNG"), "Unable to save the actual filtered Qt window.");
+    auto& status = control<QComboBox>(*window, QStringLiteral("按状态筛选"));
+    status.setCurrentIndex(status.findText(QStringLiteral("待交付")));
+    check(table.model()->rowCount() == 1 && containsLabel(*window, count),
+          "A status filter must not narrow all-range status totals.");
+    status.setCurrentIndex(0);
+    auto& search = control<QLineEdit>(*window, QStringLiteral("搜索项目"));
+    search.setText(QStringLiteral("待交件"));
+    QTest::qWait(220);
+    check(table.model()->rowCount() == 1 && table.model()->index(0, 0).data().toString().contains(QStringLiteral("待交件")),
+          "Date range must compose with the user's search.");
+    search.clear();
+    QTest::qWait(220);
+    enterRange(QDate(2026, 11, 8), QDate(2026, 11, 8));
+    check(table.model()->rowCount() == 1, "A single Beijing calendar day counts only that day.");
+    enterRange(QDate(2026, 11, 11), QDate(2026, 11, 12));
+    check(table.model()->rowCount() == 0 && containsLabel(*window,
+          QStringLiteral("共 0 项  ·  待开发 0  ·  开发中 0  ·  待交付 0  ·  已交付 0")),
+          "An empty date interval leaves no visible projects or counts.");
+    enterRange(QDate(2026, 11, 8), QDate(2026, 11, 9));
+    table.selectRow(0);
+    const auto selected = table.currentIndex().data();
+    QTest::mouseClick(&control<QToolButton>(*window, QStringLiteral("重置筛选")), Qt::LeftButton);
+    check(table.model()->rowCount() == before && table.currentIndex().data() == selected,
+          "Clearing the date filter must preserve a surviving selection.");
+    using namespace workbox::prototype;
+    const ProjectStore store(source);
+    const std::array<std::string_view, 2> taskIds{"202", "205"};
+    const SiteBoardScope scope{"fixture-material", true, taskIds};
+    const ProjectCreatedDateRange range{"2026-11-08", "2026-11-09"};
+    const auto scoped = store.listProjects({}, {}, false, {}, &scope, &range);
+    check(scoped.projects.size() == 1 && scoped.projects.front().id == 3 &&
+              scoped.statusCounts == std::array{0, 0, 1, 0},
+          "A date match must not expand the account's verified project scope or counts.");
+    const std::array invalidRanges{
+        ProjectCreatedDateRange{"2026-11-09", "2026-11-08"}, ProjectCreatedDateRange{"2026-02-30", "2026-11-08"},
+        ProjectCreatedDateRange{"", "2026-11-08"}, ProjectCreatedDateRange{"2026-11-8", "2026-11-09"}};
+    for (const auto& invalid : invalidRanges) {
+        bool rejected = false;
+        try {
+            (void)store.listProjects({}, {}, false, {}, nullptr, &invalid);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "Invalid, reversed, or partial date ranges must be rejected.");
+    }
 }
 
 void testLaneCompaction(const std::filesystem::path& source, bool scrolled = false)
@@ -1288,6 +1361,10 @@ int main(int argc, char* argv[])
         }
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--scrolled-lane-contract")) {
             testLaneCompaction(nativePath(app.arguments().at(2)), true);
+            return 0;
+        }
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--created-date-contract")) {
+            testCreatedDateRange(nativePath(app.arguments().at(2)));
             return 0;
         }
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--receipt-lane-contract")) {

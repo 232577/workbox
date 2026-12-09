@@ -183,6 +183,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
         if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
         if verify_original_groups:
+            exercise_created_date_range(executable, source.parent)
             exercise_site_board_scope(executable, source.parent)
             exercise_site_board_refresh(executable, source.parent)
             exercise_urgency_contract(executable, source.parent)
@@ -195,6 +196,22 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             stress_before = sha256(stress.read_bytes()).digest()
             subprocess.run([str(executable), "--render-timing-contract", str(stress)], check=True)
             assert sha256(stress.read_bytes()).digest() == stress_before
+
+
+def exercise_created_date_range(executable: Path, folder: Path) -> None:
+    source = folder / "added-dates.db"
+    create_fixture(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executemany("UPDATE projects SET created_at=? WHERE id=?", [
+            ('2026-11-07T15:59:59Z', 1), ('2026-11-07T16:00:00Z', 2),
+            ('2026-11-09T15:59:59Z', 3), ('invalid', 4), ('2026-11-09T16:00:00Z', 8),
+        ])
+        db.execute("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage)
+            SELECT 'fixture-other','205',id,name,'fixture-r5','进行中' FROM projects WHERE id=2""")
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--created-date-contract", str(source)], check=True)
+    assert sha256(source.read_bytes()).digest() == before
 
 
 def exercise_site_board_scope(executable: Path, folder: Path) -> None:

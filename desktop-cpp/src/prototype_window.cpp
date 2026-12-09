@@ -13,6 +13,10 @@
 #include <QCoreApplication>
 #include <QColor>
 #include <QDateTime>
+#include <QDateEdit>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHeaderView>
@@ -718,6 +722,12 @@ public:
         receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
         receiptFilter_->hide();
         filters->addWidget(receiptFilter_);
+        createdFilter_ = new QToolButton;
+        createdFilter_->setAccessibleName(QStringLiteral("新增日期筛选"));
+        createdFilter_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        updateCreatedFilter();
+        filters->addWidget(createdFilter_);
+        connect(createdFilter_, &QToolButton::clicked, this, [this] { selectCreatedDates(); });
         auto* resetFilters = new QToolButton;
         resetFilters->setText(QStringLiteral("重置筛选"));
         resetFilters->setToolButtonStyle(Qt::ToolButtonTextOnly);
@@ -725,7 +735,7 @@ public:
         filters->addWidget(resetFilters);
         connect(resetFilters, &QToolButton::clicked, this, [this] {
             if (search_->text().isEmpty() && filter_->currentIndex() == 0 &&
-                    archiveFilter_->currentIndex() == 0 && receiptFilter_->currentIndex() == 0) return;
+                    archiveFilter_->currentIndex() == 0 && receiptFilter_->currentIndex() == 0 && !createdRange_) return;
             searchTimer_.stop();
             {
                 const QSignalBlocker searchSignals(search_);
@@ -736,6 +746,8 @@ public:
                 filter_->setCurrentIndex(0);
                 archiveFilter_->setCurrentIndex(0);
                 receiptFilter_->setCurrentIndex(0);
+                createdRange_.reset();
+                updateCreatedFilter();
             }
             reload();
         });
@@ -1618,6 +1630,60 @@ private:
         receiptFilter_->setVisible(!entries.empty());
     }
 
+    void updateCreatedFilter()
+    {
+        createdFilter_->setText(createdRange_ ? QStringLiteral("新增日期已筛选") : QStringLiteral("新增日期"));
+        createdFilter_->setToolTip(createdRange_
+            ? QStringLiteral("北京时间：%1 至 %2（含首尾）").arg(decode(createdRange_->first), decode(createdRange_->last))
+            : QStringLiteral("按北京时间的项目新增日期筛选"));
+    }
+
+    void selectCreatedDates()
+    {
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("按新增日期筛选"));
+        QFormLayout form(&dialog);
+        QDateEdit first(&dialog), last(&dialog);
+        first.setAccessibleName(QStringLiteral("新增开始日期"));
+        last.setAccessibleName(QStringLiteral("新增结束日期"));
+        const auto today = QDateTime::currentDateTimeUtc().addSecs(8 * 3600).date();
+        for (auto* date : {&first, &last}) {
+            date->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+            date->setDateRange(QDate(1, 1, 1), QDate(9999, 12, 31));
+            date->setCalendarPopup(true);
+        }
+        first.setDate(createdRange_ ? QDate::fromString(decode(createdRange_->first), Qt::ISODate) : today);
+        last.setDate(createdRange_ ? QDate::fromString(decode(createdRange_->last), Qt::ISODate) : today);
+        form.addRow(QStringLiteral("开始日期"), &first);
+        form.addRow(QStringLiteral("结束日期"), &last);
+        QLabel explanation(QStringLiteral("按北京时间计算，包含首尾日期；不显示日期未知的项目。"), &dialog);
+        form.addRow(&explanation);
+        QDialogButtonBox actions(QDialogButtonBox::Cancel, &dialog);
+        auto* apply = actions.addButton(QStringLiteral("应用"), QDialogButtonBox::AcceptRole);
+        apply->setAccessibleName(QStringLiteral("应用新增日期"));
+        auto* clear = actions.addButton(QStringLiteral("清除日期"), QDialogButtonBox::ResetRole);
+        clear->setEnabled(createdRange_.has_value());
+        form.addRow(&actions);
+        const auto validate = [&] { apply->setEnabled(first.date() <= last.date()); };
+        connect(&first, &QDateEdit::dateChanged, &dialog, validate);
+        connect(&last, &QDateEdit::dateChanged, &dialog, validate);
+        connect(&actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(clear, &QPushButton::clicked, &dialog, [&] { dialog.done(2); });
+        validate();
+        const int decision = dialog.exec();
+        if (decision == QDialog::Accepted)
+            createdRange_ = ProjectCreatedDateRange{first.date().toString(Qt::ISODate).toStdString(),
+                                                     last.date().toString(Qt::ISODate).toStdString()};
+        else if (decision == 2)
+            createdRange_.reset();
+        else
+            return;
+        searchTimer_.stop();
+        updateCreatedFilter();
+        reload();
+    }
+
     bool reload()
     {
         const int selectedFilter = filter_->currentIndex();
@@ -1636,14 +1702,15 @@ private:
             const SiteBoardScope scope{siteBoardTrial_ ? std::string_view(siteBoardTrial_->account) : std::string_view{},
                                        siteBoardTrial_ && siteBoardTrial_->complete, taskIds};
             const auto* verifiedScope = siteBoardTrial_ ? &scope : nullptr;
+            const auto* created = createdRange_ ? &*createdRange_ : nullptr;
             if (pendingDelivery_.empty() && unverifiedDelivery_.empty()) {
-                render(store_.listProjects(search, status, archive, receipt, verifiedScope));
+                render(store_.listProjects(search, status, archive, receipt, verifiedScope, created));
                 return true;
             }
             // A fresh snapshot can contain a later commit whose result this window
             // has not verified. Keep its display state (and status-filter counts)
             // pending until its own proof succeeds. Do not alter the snapshot.
-            auto listing = store_.listProjects(search, std::nullopt, archive, receipt, verifiedScope);
+            auto listing = store_.listProjects(search, std::nullopt, archive, receipt, verifiedScope, created);
             for (auto& project : listing.projects) {
                 if (project.status != Status::delivered ||
                     (!pendingDelivery_.contains(project.id) && !unverifiedDelivery_.contains(project.id))) continue;
@@ -1987,6 +2054,8 @@ private:
     QSlider* scale_{};
     QLabel* scalePreview_{};
     QLineEdit* search_{};
+    QToolButton* createdFilter_{};
+    std::optional<ProjectCreatedDateRange> createdRange_;
     QComboBox* filter_{};
     QComboBox* archiveFilter_{};
     QComboBox* receiptFilter_{};
