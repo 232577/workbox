@@ -248,6 +248,12 @@ def test_read_only_website_completion_reaches_the_linked_project(site, tmp_path)
     without_timestamp = execute(worker, gateway.snapshot)
     service.sync_personal_site_snapshot(without_timestamp)
     assert not service.get_project(pid)['website_completed']
+    for invalid in ('not-a-timestamp', '2026-11-26T06:00:00', '2026-02-31T06:00:00Z'):
+        rows[0]['lastOperatedAt'] = invalid
+        invalid_snapshot = execute(worker, gateway.snapshot)
+        assert not invalid_snapshot.tasks[0].website_verified_revision
+        service.sync_personal_site_snapshot(invalid_snapshot)
+        assert not service.get_project(pid)['website_completed']
     rows[0]['lastOperatedAt'] = '2026-11-26T06:00:00Z'
     rows[2].update(matStatus='已完成', lastOperatedAt='2026-11-26T06:01:00Z')
     completed = execute(worker, gateway.snapshot)

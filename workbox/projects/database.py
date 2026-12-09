@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS original_site_bindings (
     source_urgency TEXT NOT NULL DEFAULT '',
     source_copy_alias TEXT,
     website_completed_revision TEXT NOT NULL DEFAULT '',
+    website_observed_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (account_username,task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_original_site_bindings_task ON original_site_bindings(task_id);
@@ -314,6 +315,8 @@ class Database:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN source_copy_alias TEXT")
             if 'website_completed_revision' not in binding_columns:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN website_completed_revision TEXT NOT NULL DEFAULT ''")
+            if 'website_observed_at' not in binding_columns:
+                connection.execute("ALTER TABLE original_site_bindings ADD COLUMN website_observed_at TEXT NOT NULL DEFAULT ''")
             self._migrate_delivery_events(connection)
             self._migrate_project_type_presets(connection)
             self._migrate_default_project_type(connection)

@@ -21,6 +21,8 @@ def linked(tmp_path):
 
 
 def observed(task, stage=Stage.COMPLETED, **changes):
+    changes.setdefault('website_observed_at', '2026-12-09T06:00:00.000000+00:00'
+                       if stage is Stage.COMPLETED else '2026-12-09T07:00:00.000000+00:00')
     return replace(task, stage=stage, website_verified_revision=task.revision, **changes)
 
 
@@ -95,5 +97,36 @@ def test_completed_blocks_copy_start_and_delivery_until_authoritative_reopen(lin
         svc.confirm_delivery(pid, confirmed=True)
     with pytest.raises(ValueError, match='原站已完成'):
         svc.confirm_project_deliveries([pid], confirmed=True)
+    with pytest.raises(ValueError, match='原站已完成'):
+        svc.confirm_project_deliveries({pid}, confirmed=True)
     svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.READY),)))
     assert svc.db.start_copied_projects((pid,)) == (pid,)
+
+
+def test_delayed_or_same_time_conflict_cannot_invert_verified_transitions(linked):
+    svc, account, task, pid = linked
+    completed = observed(task)
+    active = observed(task, Stage.READY)
+    earlier_active = replace(active, website_observed_at='2026-12-09T05:00:00.000000+00:00')
+    same_time_active = replace(active, website_observed_at=completed.website_observed_at)
+    for item, expected in (
+        (completed, True), (earlier_active, True), (same_time_active, True),
+        (active, False), (completed, False),
+        (replace(completed, website_observed_at=active.website_observed_at), False),
+    ):
+        svc.sync_personal_site_snapshot(Snapshot(account, (item,)))
+        assert rows(svc)[pid]['website_completed'] is expected
+
+
+def test_first_verified_import_orders_late_completion_even_across_restart(tmp_path):
+    path = tmp_path / 'workbox.db'
+    svc = DesktopService(path)
+    account = Account('session-a', '匿名材料员', 'material', 'browser-a', 'anonymous-a')
+    task = Task('55', '匿名先行项目', account.id, Stage.READY, 'rev-55')
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.READY),)))
+    initial = rows(svc)
+    assert len(initial) == 1
+    recovered = DesktopService(path)
+    recovered.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
+    assert rows(recovered).keys() == initial.keys()
+    assert not next(iter(rows(recovered).values()))['website_completed']

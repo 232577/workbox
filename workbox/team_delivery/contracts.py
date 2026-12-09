@@ -53,19 +53,20 @@ class Task:
     original_batch_name: str = field(default='', compare=False)
     original_urgency: str = field(default='', compare=False)
     website_verified_revision: str = field(default='', compare=False)
+    website_observed_at: str = field(default='', compare=False)
 
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
     account: Account | None
     tasks: tuple[Task, ...] = ()
-    _display_metadata: tuple[tuple[str, str, str, str], ...] = field(init=False, repr=False)
+    _display_metadata: tuple[tuple[str, ...], ...] = field(init=False, repr=False)
 
     def __post_init__(self):
         # Display-only changes must still reach listeners that compare snapshots.
         object.__setattr__(self, '_display_metadata', tuple(
             (task.original_batch_id, task.original_batch_name, task.original_urgency,
-             task.website_verified_revision) for task in self.tasks
+             task.website_verified_revision, task.website_observed_at) for task in self.tasks
         ))
 
 

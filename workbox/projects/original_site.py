@@ -304,10 +304,15 @@ class OriginalSiteProjects:
                 project_id = row['project_id'] if row else new_projects.get(task_id)
                 if project_id is None:
                     continue
-                verified = (row is not None and row['active_project_id'] is not None
-                            and row['title'] == task.title
-                            and task.website_verified_revision == task.revision)
-                if row and row['website_completed_revision'] and not (verified and (
+                verified = (task.website_verified_revision == task.revision and task.website_observed_at
+                            and (row is None or (row['active_project_id'] is not None
+                                                and row['title'] == task.title)))
+                if (row and verified and row['website_observed_at'] and
+                        (task.website_observed_at < row['website_observed_at'] or
+                         (task.website_observed_at == row['website_observed_at'] and
+                          (task.stage.value, task.revision) != (row['stage'], row['revision'])))):
+                    continue  # A delayed observation cannot invert a newer verified transition.
+                if row and row['website_observed_at'] and not (verified and (
                         task.stage is Stage.COMPLETED or task.stage in MATERIAL_PREPARATION_STAGES)):
                     # An omitted, unchecked or renamed record cannot retract verified completion.
                     continue
@@ -320,8 +325,9 @@ class OriginalSiteProjects:
                 if verified:
                     marker = task.revision if task.stage is Stage.COMPLETED else ''
                     marker_change = connection.execute('''UPDATE original_site_bindings
-                        SET website_completed_revision=? WHERE project_id=? AND website_completed_revision != ?''',
-                        (marker, project_id, marker)).rowcount
+                        SET website_completed_revision=?, website_observed_at=? WHERE project_id=?
+                        AND (website_completed_revision,website_observed_at) IS NOT (?,?)''',
+                        (marker, task.website_observed_at, project_id, marker, task.website_observed_at)).rowcount
                     observed_change = max(observed_change, marker_change)
                 changes += observed_change
                 workspace_id = row['active_project_id'] if row else project_id

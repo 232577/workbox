@@ -979,8 +979,8 @@ class DesktopService(WorkBox):
     @_serialized_storage
     def confirm_project_deliveries(self, project_ids, *, confirmed=False, cancel_event=None, progress=None) -> dict:
         """Copy and verify each project's work files before recording all deliveries."""
-        if isinstance(project_ids, (tuple, list)):
-            self._guard_website_completed(project_ids)
+        project_ids = self.db._validated_project_ids(project_ids)
+        self._guard_website_completed(project_ids)
         from workbox.storage.delivery_archive import ProjectDeliveryArchive
         return ProjectDeliveryArchive(self, self.workspaces).confirm_many(project_ids, confirmed=confirmed,
             cancel_event=cancel_event, progress=progress)
