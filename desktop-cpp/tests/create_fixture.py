@@ -175,6 +175,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             verify_round_trip(source)
             verify_archive_round_trip(source)
             exercise_receipt_contract(executable, source.parent)
+            exercise_export_codes(executable, source.parent)
             exercise_zip_preflight_contract(executable, source.parent)
         if verify_native_save or verify_original_groups:
             exercise_original_batch_contract(executable, source.parent)
@@ -422,6 +423,42 @@ def exercise_receipt_lane_contract(executable: Path, folder: Path) -> None:
     before = sha256(source.read_bytes()).digest()
     subprocess.run([str(executable), "--receipt-lane-contract", str(source)], check=True)
     assert sha256(source.read_bytes()).digest() == before
+
+
+def exercise_export_codes(executable: Path, folder: Path) -> None:
+    from workbox.projects.project_batches import read_project_batch_index
+    from workbox.projects.task_schema import SCHEMA
+    src = folder / 'export-code-parity.db'
+    create_fixture(src)
+    with closing(sqlite3.connect(src)) as db, db:
+        db.row_factory = sqlite3.Row
+        create_receipt_table(db)
+        db.executescript(SCHEMA)
+        moment = '2026-12-09T16:10:01.120000Z'
+        db.execute("UPDATE batches SET created_at='2026-12-09T16:10:01.120001Z' WHERE id=1")
+        for g in (9, 10, 11):
+            db.execute('INSERT INTO task_groups(id,code,received_day,day_sequence,color,created_at) VALUES (?,?,?,?,?,?)',
+                       (g, f'G20261210-{g}', '20261210', g, '#ababab', moment))
+        db.execute("INSERT INTO task_items(id,code,original_group_id,sequence,project_id,project_name,created_at,delivery_floor) VALUES (1,'T',9,1,7,'fixture',?,0)", (moment,))
+        db.executemany("INSERT INTO task_actions(task_id,kind,target_group_id,created_at) VALUES (1,'move',?,?)", [(10,moment), (11,moment)])
+        original = db.execute('SELECT raw_text FROM messages WHERE id=1').fetchone()[0]
+        for rid, raw, members, state, stamp in [
+                (20,'direct','[2]','committed',moment), (21,original,'[2]','committed',moment),
+                (22,'new','[7,7]','committed','2026-12-10T01:10:01.12+09:00'),
+                (23,'bad','[2,true]','committed',moment), (24,'draft','[2]','draft',moment),
+                (26,'unknown','[8]','committed','invalid'),
+                (27,'other-account-only','[3]','committed',moment)]:
+            db.execute("INSERT INTO intake_receipts(id,fingerprint,raw_text,candidates,state,batch_name,project_ids,batch_id,created_at) VALUES (?,?,?,'[]',?,'fixture',?,1,?)",
+                       (rid,str(rid),raw,state,members,stamp))
+        db.execute("INSERT INTO task_group_messages(group_id,receipt_id,raw_text,fingerprint,received_at,sequence,history_message_id) VALUES (11,20,'link','f',?,1,1)",(moment,))
+        db.commit()
+        db.execute('BEGIN')
+        index = read_project_batch_index(db)['by_project']
+        expected = ['|'.join(m['code'] for m in index[i]) for i in (1,2,8)]
+        assert expected == ['B20261210-1|R20261210-22|G20261210-11','B20261210-1','R未知-26']
+    before = sha256(src.read_bytes()).digest()
+    subprocess.run([str(executable),'--export-batch-contract',str(src),*expected], check=True)
+    assert sha256(src.read_bytes()).digest() == before
 
 
 def exercise_receipt_contract(executable: Path, folder: Path) -> None:

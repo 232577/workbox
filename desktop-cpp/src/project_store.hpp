@@ -34,6 +34,9 @@ struct ProjectExportSourceRow {
     std::string dueDate;
     std::string notes;
     std::optional<std::string> createdOnBeijing;
+    // Read-only export snapshot, canonical projects in the verified scope only.
+    // Ordered full receipt, task-group and creation-batch codes (not display labels).
+    std::vector<std::string> batchCodes;
 };
 
 std::optional<std::string> projectExportBeijingDate(std::string_view timestamp);

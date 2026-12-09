@@ -793,7 +793,7 @@ std::optional<std::vector<std::int64_t>> ProjectStore::scopedProjectExportIds(
     return ids;
 }
 
-std::optional<std::string> projectExportBeijingDate(std::string_view timestamp) {
+static std::optional<std::string> exportBeijingDateAndRank(std::string_view timestamp, std::int64_t* rank) {
     using namespace std::chrono;
     if (timestamp.size() < 16 || timestamp.size() > 48 || timestamp[4] != '-' ||
         timestamp[7] != '-' || (timestamp[10] != 'T' && timestamp[10] != ' ') ||
@@ -820,10 +820,13 @@ std::optional<std::string> projectExportBeijingDate(std::string_view timestamp) 
         if (second < 0 || second > 59) return std::nullopt;
         at += 3;
     }
+    int micros = 0;
     if (at < timestamp.size() && (timestamp[at] == '.' || timestamp[at] == ',')) {
         const auto first = ++at;
         while (at < timestamp.size() && timestamp[at] >= '0' && timestamp[at] <= '9') ++at;
         if (first == at) return std::nullopt;
+        for (std::size_t i = 0; i < 6; ++i)
+            micros = micros * 10 + (first + i < at ? timestamp[first + i] - '0' : 0);
     }
     int offset = 0; // Legacy SQLite values without an offset are UTC.
     if (at < timestamp.size()) {
@@ -855,7 +858,100 @@ std::optional<std::string> projectExportBeijingDate(std::string_view timestamp) 
     if (std::snprintf(date.data(), date.size(), "%04d-%02u-%02u", resultYear,
                      static_cast<unsigned>(result.month()), static_cast<unsigned>(result.day())) != 10)
         return std::nullopt;
+    if (rank) {
+        const auto epochDays = sys_days{dayAtSource}.time_since_epoch().count();
+        *rank = ((static_cast<std::int64_t>(epochDays) * 86400 + h * 3600 +
+                  (minute - offset) * 60 + second) * 1000000) + micros;
+    }
     return date.data();
+}
+
+std::optional<std::string> projectExportBeijingDate(std::string_view timestamp) {
+    return exportBeijingDateAndRank(timestamp, nullptr);
+}
+
+// Project canonical membership is resolved only for the verified export
+// selection. A covered member must not suppress an uncovered sibling's batch.
+static void fillExportBatchCodes(sqlite3* db, std::vector<ProjectExportSourceRow>& rows) {
+    using Id = std::int64_t;
+    std::unordered_set<Id> selected, covered, skippedReceipts;
+    for (const auto& row : rows) selected.insert(row.id);
+    std::unordered_set<std::string> tables;
+    Statement schema(db, "SELECT name FROM sqlite_master WHERE type IN ('table','view')");
+    while (schema.next()) tables.insert(schema.text(0));
+    if (!tables.contains("project_canonical") || !tables.contains("batches")) return;
+    struct Member { Id target, batch; };
+    std::unordered_map<Id, Member> members;
+    Statement links(db, "SELECT p.id,c.canonical_id,p.batch_id FROM projects p JOIN project_canonical c ON c.project_id=p.id");
+    while (links.next())
+        if (selected.contains(links.integer(1)))
+            members.emplace(links.integer(0), Member{links.integer(1), links.integer(2)});
+    struct Marker { std::optional<Id> rank; Id id; char kind; std::string code; };
+    std::unordered_map<Id, std::vector<Marker>> markers;
+    auto marker = [](char kind, Id id, std::string stamp, std::string code = {}) {
+        Id rank{};
+        auto day = exportBeijingDateAndRank(stamp, &rank);
+        if (code.empty()) {
+            std::string date = day.value_or("未知");
+            std::erase(date, '-');
+            code = kind + date + "-" + std::to_string(id);
+        }
+        return Marker{day ? std::optional<Id>(rank) : std::nullopt, id, kind, std::move(code)};
+    };
+    auto attach = [&](Id raw, const Marker& value) {
+        const auto it = members.find(raw);
+        if (it == members.end()) return;
+        covered.insert(raw);
+        markers[it->second.target].push_back(value);
+    };
+    if (tables.contains("task_groups") && tables.contains("task_items") && tables.contains("task_actions")) {
+        Statement groups(db, R"sql(
+            WITH latest AS (SELECT task_id,MAX(id) AS action_id FROM task_actions WHERE kind='move' GROUP BY task_id)
+            SELECT i.project_id,g.id,g.created_at,g.code FROM task_items i
+            LEFT JOIN latest l ON l.task_id=i.id LEFT JOIN task_actions a ON a.id=l.action_id
+            JOIN task_groups g ON g.id=CASE WHEN l.action_id IS NULL THEN i.original_group_id ELSE a.target_group_id END
+            WHERE typeof(g.code)='text' AND length(g.code)>0)sql");
+        while (groups.next()) attach(groups.integer(0), marker('G',groups.integer(1),groups.text(2),groups.text(3)));
+    }
+    if (tables.contains("intake_receipts")) {
+        if (tables.contains("task_group_messages")) {
+            Statement claims(db, "SELECT DISTINCT receipt_id FROM task_group_messages WHERE receipt_id IS NOT NULL");
+            while (claims.next()) skippedReceipts.insert(claims.integer(0));
+            if (tables.contains("messages")) {
+                Statement legacy(db, R"sql(SELECT DISTINCT r.id FROM task_group_messages gm
+                    JOIN messages m ON m.id=gm.history_message_id
+                    JOIN intake_receipts r ON r.batch_id=m.batch_id AND r.raw_text=m.raw_text
+                    WHERE r.state='committed')sql");
+                while (legacy.next()) skippedReceipts.insert(legacy.integer(0));
+            }
+        }
+        Statement receipts(db, "SELECT id,project_ids,created_at FROM intake_receipts WHERE state='committed'");
+        while (receipts.next()) {
+            if (skippedReceipts.contains(receipts.integer(0))) continue;
+            const auto ids = parseReceiptProjectIds(receipts.text(1));
+            if (!ids) continue;
+            const auto value = marker('R', receipts.integer(0), receipts.text(2));
+            for (Id raw : *ids) attach(raw, value);
+        }
+    }
+    std::unordered_map<Id, Marker> batches;
+    Statement batch(db, "SELECT id,created_at FROM batches");
+    while (batch.next()) batches.emplace(batch.integer(0), marker('B',batch.integer(0),batch.text(1)));
+    for (const auto& [raw, member] : members) {
+        const auto it = batches.find(member.batch);
+        if (!covered.contains(raw) && it != batches.end()) attach(raw,it->second);
+    }
+    for (auto& row : rows) {
+        auto& values = markers[row.id];
+        // B, G, R sort in the same order as batch:, group:, receipt:.
+        std::sort(values.begin(), values.end(), [](const Marker& a, const Marker& b) {
+            return std::tie(a.rank,a.id,a.kind) > std::tie(b.rank,b.id,b.kind);
+        });
+        values.erase(std::unique(values.begin(),values.end(),[](const Marker& a,const Marker& b) {
+            return a.kind==b.kind && a.id==b.id;
+        }),values.end());
+        for (auto& value : values) row.batchCodes.push_back(std::move(value.code));
+    }
 }
 
 std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectExportSourceRows(
@@ -889,7 +985,7 @@ std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectEx
                 const auto added = query.text(4);
                 if (!rows.emplace(id, ProjectExportSourceRow{id, query.text(1), parseStatus(query.text(2)),
                                   query.text(3), added, query.integer(5) != 0,
-                                  query.text(6), query.text(7), projectExportBeijingDate(added)}).second)
+                                  query.text(6), query.text(7), projectExportBeijingDate(added), {}}).second)
                     return std::nullopt;
             }
             for (std::size_t i = 0; i < count; ++i) {
@@ -898,6 +994,7 @@ std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectEx
                 result.push_back(std::move(found->second));
             }
         }
+        fillExportBatchCodes(db, result);
         return result;
     } catch (const std::runtime_error&) {
         return std::nullopt;

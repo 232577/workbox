@@ -521,6 +521,27 @@ int main(int argc, char* argv[]) {
             checkIntakeReceipts(argv[2]);
             return 0;
         }
+        if (argc == 6 && std::filesystem::path(argv[1]) == "--export-batch-contract") {
+            using namespace workbox::prototype;
+            const ProjectStore store(argv[2]);
+            const std::array<std::string_view,1> tasks{"207"};
+            const SiteBoardScope scope{"fixture-merged",true,tasks};
+            const std::array<Id,3> ids{1,2,8};
+            const auto rows = store.scopedProjectExportSourceRows(scope,ProjectExportMode::selectedRows,ids);
+            check(rows && rows->size()==ids.size(),"Missing scoped export rows");
+            const std::array<Id,2> mixed{1,3}; // 3 belongs to the other account.
+            const std::array<Id,1> rawAlias{7}; // Canonical 1 is visible; raw alias 7 is not selectable.
+            check(!store.scopedProjectExportSourceRows(scope,ProjectExportMode::selectedRows,mixed) &&
+                  !store.scopedProjectExportSourceRows(scope,ProjectExportMode::selectedRows,rawAlias),
+                  "A hidden canonical or raw alias must never expand an export selection");
+            for (std::size_t i=0; i<ids.size(); ++i) {
+                std::string joined;
+                for (const auto& code: rows->at(i).batchCodes) { if (!joined.empty()) joined += '|'; joined += code; }
+                check(rows->at(i).id==ids[i] && std::filesystem::u8path(joined)==std::filesystem::path(argv[3+i]),
+                      "Batch source or order differs from Python");
+            }
+            return 0;
+        }
         if (argc == 5 && std::filesystem::path(argv[1]) == "--original-site-batch-contract") {
             checkOriginalBatch(argv[2], argv[3], argv[4]);
             return 0;
