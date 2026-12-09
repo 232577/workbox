@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -100,13 +101,14 @@ def scenario(probe, config, mode, alternate_port):
         return 404, media, {}
 
     with serve(source) as (port, history):
-        result = subprocess.run([probe, str(config), str(port)], capture_output=True, timeout=20)
+        env = dict(os.environ, WORKBOX_ANONYMOUS_RELOAD_RACE="1" if mode == "reload-race" else "0")
+        result = subprocess.run([probe, str(config), str(port)], capture_output=True, timeout=20, env=env)
     observed = [path for method, path in history if method == "GET"]
     assert all(method == "GET" for method, _ in history), (mode, history)
-    if mode in {"matching", "default", "ambiguous"}:
+    if mode in {"matching", "default", "ambiguous", "reload-race"}:
         assert result.returncode == 0, (mode, result, history)
         assert result.stdout.startswith(b"{"), (mode, result, history)
-        expected = {"account": "fixture-a", "tasks": ["201"], "listed": mode == "matching",
+        expected = {"account": "fixture-a", "tasks": ["201"], "listed": mode in {"matching", "reload-race"},
                     "snapshot": {"account": {"username": "fixture-a", "name": "Alias",
                                              "role": MATERIAL, "version": 1},
                                  "rows": [{"id": "201", "title": "Shared title", "owner": "Alias",
@@ -120,7 +122,7 @@ def scenario(probe, config, mode, alternate_port):
         expected.append("/api/me")
     if mode not in {"redirect", "signed-out", "wrong-label"}:
         expected += ["/api/state", "/api/me"]
-    assert observed == expected, (mode, history)
+    assert observed == expected * (2 if mode == "reload-race" else 1), (mode, history)
     print(mode)
 
 
@@ -130,10 +132,10 @@ def run(probe):
         valid = Path(scratch) / "profile.json"
         valid.write_text('{"version":1,"locators":{"materialList":"work-items-v2"}}', encoding="utf-8")
         for mode in ("matching", "default", "ambiguous", "signed-out", "wrong-label",
-                     "switched", "expired", "generation", "duplicate", "redirect"):
+                     "switched", "expired", "generation", "duplicate", "redirect", "reload-race"):
             scenario(probe, valid.with_name("missing.json") if mode == "default" else valid, mode, other_port)
         assert other_requests == [], other_requests
-    print("10 native loopback cases; only expected GETs; no cross-origin requests")
+    print("11 native loopback cases; only expected GETs; no cross-origin requests")
 
 
 if __name__ == "__main__":

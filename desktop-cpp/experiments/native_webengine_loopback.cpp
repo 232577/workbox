@@ -207,6 +207,15 @@ int main(int argc, char** argv) {
     })())JS").arg(encoded);
     QTimer poll;
     bool printed = false;
+    // Anonymous fixture only: hold the first WebEngine callback until the
+    // same page has really reloaded and supplied a second verified response.
+    const bool reloadRace = qEnvironmentVariableIntValue("WORKBOX_ANONYMOUS_RELOAD_RACE") == 1;
+    struct HeldRead {
+        workbox::experiment::VerifiedLoginLifecycle::Ticket ticket;
+        std::string account;
+        std::uint64_t generation;
+    };
+    std::optional<HeldRead> held;
     poll.setSingleShot(true);
     QObject::connect(&poll, &QTimer::timeout, &app, [&] {
         const auto ticket = login.beginRead();
@@ -223,8 +232,31 @@ int main(int argc, char** argv) {
                     if (packet == QStringLiteral("!") || page.url() != entry)
                         throw std::invalid_argument("unverified page");
                     const auto verified = verifiedReply(packet);
-                    if (!login.accept(ticket, verified.value("account").toString().toStdString()))
+                    const auto account = verified.value("account").toString().toStdString();
+                    const auto generation = login.accept(ticket, account);
+                    if (!generation)
                         throw std::invalid_argument("unverified authentication lifecycle");
+                    if (reloadRace && !held) {
+                        const auto pending = login.beginRead();
+                        page.runJavaScript(QStringLiteral("globalThis.fixturePacket"), QWebEngineScript::ApplicationWorld,
+                            [&, pending, generation](const QVariant& delayed) {
+                                if (!delayed.isValid() || !login.isCurrent(pending))
+                                    return;
+                                try {
+                                    const auto packet = verifiedReply(delayed.toString());
+                                    held = HeldRead{pending, packet.value("account").toString().toStdString(), *generation};
+                                    page.triggerAction(QWebEnginePage::Reload);
+                                } catch (const std::invalid_argument&) {
+                                    login.invalidate();
+                                    app.exit(5);
+                                }
+                            });
+                        return;
+                    }
+                    if (held && (held->account != account || held->generation == *generation ||
+                                 login.isCurrent(held->ticket) || login.accept(held->ticket, held->account))) {
+                        throw std::invalid_argument("stale WebEngine result survived reload");
+                    }
                     std::cout << QJsonDocument(verified).toJson(QJsonDocument::Compact).constData() << std::endl;
                     printed = true;
                     app.exit(0);
