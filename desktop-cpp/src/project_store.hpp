@@ -163,6 +163,18 @@ struct ExactProjectNameCandidate {
     bool blocked;
 };
 
+struct NormalizedProjectNameCandidate {
+    std::int64_t id;
+    bool blocked;
+    std::string name;
+};
+
+struct ProjectNamePreview {
+    // False means one or more visible names could not be compared. Not a uniqueness check.
+    bool complete{};
+    std::vector<NormalizedProjectNameCandidate> candidates;
+};
+
 // The source is opened read-only. Edits apply to this process's private snapshot.
 class ProjectStore {
 public:
@@ -177,6 +189,9 @@ public:
     // Read-only first stage: exact stored spelling and verified scope only.
     // No match does not imply uniqueness, and a candidate never authorizes a change.
     std::optional<std::vector<ExactProjectNameCandidate>> listExactProjectNameCandidates(
+        std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope = nullptr) const;
+    // Read-only; names and aliases are not changed, and candidates are never merged here.
+    std::optional<ProjectNamePreview> previewNormalizedProjectName(
         std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope = nullptr) const;
 
     // Opt-in checkpoint of the prototype state; never updates or overwrites the source.

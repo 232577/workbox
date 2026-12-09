@@ -1,4 +1,5 @@
 #include "project_store.hpp"
+#include "project_name_comparison.hpp"
 #include "../experiments/verified_login_lifecycle.hpp"
 #include "zip_source_integrity.hpp"
 
@@ -81,6 +82,38 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
         check(hidden && hidden->empty() && remote && remote->size() == 1 && remote->front().id == 3 &&
                   self && self->empty(),
               "Lookup must exclude self, hide other accounts, and resolve only verified remote IDs.");
+        const auto paddedRemote = "  " + nameFor(3) + "  ";
+        const auto normalized = store.previewNormalizedProjectName(2, paddedRemote, &visible);
+        const auto hiddenNormalized = store.previewNormalizedProjectName(2, paddedRemote);
+        const auto invalid = store.previewNormalizedProjectName(2, "\xf0\x80\x80\x80", &visible);
+        const auto archived = store.previewNormalizedProjectName(2, "  " + nameFor(5) + "  ");
+        check(normalized && hiddenNormalized && invalid && archived,
+              "Visible editable sources need a preview, including an explicit unknown result.");
+#ifdef _WIN32
+        using workbox::prototype::comparisonProjectName;
+        check(comparisonProjectName("ＡＩ 资料系统") == std::optional<std::string>("ai 资料系统") &&
+                  comparisonProjectName("ai   资料系统") == comparisonProjectName("ＡＩ 资料系统") &&
+                  comparisonProjectName("Straße") == std::optional<std::string>("strasse"),
+              "Match full-width and case-folded names using the released Python spelling rules.");
+        check(comparisonProjectName("设备（1）") != comparisonProjectName("设备（2）") &&
+                  !comparisonProjectName("设备\U0001e030"),
+              "Retain semantic numbers and stop on unsupported newer characters.");
+        check(normalized->complete && normalized->candidates.size() == 1 &&
+                  normalized->candidates.front().id == 3 && normalized->candidates.front().name == nameFor(3),
+              "Normalized candidate uses the original account, ID and display spelling.");
+        check(hiddenNormalized->complete && hiddenNormalized->candidates.empty() &&
+                  !invalid->complete && invalid->candidates.empty(),
+              "Never treat malformed input or a hidden account as an actionable match.");
+        check(archived->complete && archived->candidates.size() == 1 && archived->candidates.front().blocked,
+              "Matching an archived project remains blocked.");
+        const auto uncertain = ProjectStore(readySite).previewNormalizedProjectName(2, nameFor(5));
+        check(uncertain && !uncertain->complete && uncertain->candidates.size() == 1 &&
+                  uncertain->candidates.front().id == 5 && uncertain->candidates.front().blocked,
+              "An unsupported visible stored title makes the scan incomplete even with a known match.");
+#else
+        check(!normalized->complete && normalized->candidates.empty(),
+              "Missing normalization backend must not imply a unique name.");
+#endif
     }
     {
         ProjectStore detailTrial(source);

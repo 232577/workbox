@@ -1,4 +1,5 @@
 #include "project_store.hpp"
+#include "project_name_comparison.hpp"
 #include "zip_source_integrity.hpp"
 
 #ifdef _WIN32
@@ -1135,6 +1136,43 @@ std::optional<std::vector<ExactProjectNameCandidate>> ProjectStore::listExactPro
     }
     if (!sourceFound) return std::nullopt;
     return candidates;
+}
+
+std::optional<ProjectNamePreview> ProjectStore::previewNormalizedProjectName(
+    std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope) const {
+    if (!canEdit() || sourceId <= 0) return std::nullopt;
+    const auto visible = scope
+        ? siteBoardEligibleProjectIds(scope->account, scope->complete, scope->taskIds)
+        : siteBoardEligibleProjectIds({}, false, {});
+    if (!std::binary_search(visible.begin(), visible.end(), sourceId)) return std::nullopt;
+    const auto key = comparisonProjectName(name);
+    ProjectNamePreview preview{key.has_value(), {}};
+    Statement rows(connection_.get(), R"sql(
+        SELECT p.id, p.name,
+            EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id=p.id),
+            EXISTS(SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+            OR EXISTS(SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
+            OR EXISTS(SELECT 1 FROM project_change_blocks b WHERE b.project_id=p.id)
+        FROM projects p ORDER BY p.id
+    )sql");
+    bool sourceFound = false;
+    while (rows.next()) {
+        const auto id = rows.integer(0);
+        if (!std::binary_search(visible.begin(), visible.end(), id)) continue;
+        const bool merged = rows.integer(2) != 0;
+        const bool blocked = rows.integer(3) != 0;
+        if (id == sourceId) {
+            if (merged || blocked) return std::nullopt;
+            sourceFound = true;
+        } else if (key && !merged) {
+            auto stored = rows.text(1);
+            const auto candidateKey = comparisonProjectName(stored);
+            if (!candidateKey) preview.complete = false;
+            else if (*candidateKey == *key) preview.candidates.push_back({id, blocked, std::move(stored)});
+        }
+    }
+    if (!sourceFound) return std::nullopt;
+    return preview;
 }
 
 ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,

@@ -166,6 +166,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
                 original.backup(copy)
                 with copy:
                     copy.execute("UPDATE original_site_bindings SET stage='待制作' WHERE task_id='202'")
+                    copy.execute("UPDATE projects SET name=? WHERE id=8", ("新版字符\U0001e030",))
             arguments.extend(map(str, (broken, v0, future, ready_site)))
         before = sha256(source.read_bytes()).digest()
         guarded = {path: sha256(path.read_bytes()).digest() for path in (v0, future, ready_site)} if verify_native_save else {}
