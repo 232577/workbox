@@ -16,6 +16,7 @@ import time
 from create_fixture import create_fixture
 
 ROWS = 700
+TRIALS = 5
 
 
 def python_child(database: Path, result: Path) -> int:
@@ -96,7 +97,7 @@ def compare(executable: Path):
                 if os.path.normcase(os.path.normpath(p)) != sdk_bin
             )
         samples = {"cpp": [], "python": []}
-        for index in range(5):
+        for index in range(TRIALS):
             order = ("cpp", "python") if index % 2 == 0 else ("python", "cpp")
             for variant in order:
                 storage = root / f"{index}-{variant}"
@@ -110,7 +111,15 @@ def compare(executable: Path):
                 else:
                     args = [sys.executable, __file__, "--python-child", str(fixture), str(marker)]
                     selected_env = python_env
-                samples[variant].append(measure(args, marker, selected_env))
+                started = time.perf_counter_ns()
+                try:
+                    samples[variant].append(measure(args, marker, selected_env))
+                except TimeoutError as error:
+                    elapsed_ms = (time.perf_counter_ns() - started) / 1e6
+                    raise TimeoutError(
+                        f"{variant} trial {index + 1}/{TRIALS}, elapsed={elapsed_ms:.0f} ms, "
+                        f"completed samples: cpp={len(samples['cpp'])}, python={len(samples['python'])}: {error}"
+                    ) from error
         if hashlib.sha256(neutral.read_bytes()).digest() != digest:
             raise RuntimeError("Shared test fixture changed")
         return {
