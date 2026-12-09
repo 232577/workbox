@@ -180,6 +180,18 @@ void testBoardFirst(const std::filesystem::path& source)
     check(details->isVisible() && table.selectionModel()->selectedRows().size() == 1 &&
         table.selectionModel()->selectedRows().first().data().toString() == firstDone.data().toString(),
         "A single click must switch details after the panel is open.");
+    auto* close = window->findChild<QToolButton*>(QStringLiteral("closeProjectDetails"));
+    check(close != nullptr, "Board details must expose a closing control.");
+    close->setFocus();
+    QTest::keyClick(close, Qt::Key_Escape);
+    check(!details->isVisible() && done.hasFocus() &&
+        table.selectionModel()->selectedRows().first().data().toString() == firstDone.data().toString(),
+        "Escape must close details, return focus to the current project lane and preserve selection.");
+    QTest::mouseDClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(firstReady).center());
+    check(details->isVisible(), "Another lane must be able to reopen details.");
+    QTest::mouseClick(close, Qt::LeftButton);
+    check(!details->isVisible() && ready.hasFocus(),
+          "The close button must restore focus to the lane of the selected project.");
     view.setCurrentIndex(0);
     check(table.isVisible() && !left.isVisible(), "The project list must still be available.");
 }

@@ -792,13 +792,14 @@ public:
             headingFont.setWeight(QFont::DemiBold);
             title->setFont(headingFont);
             auto* closeDetails = new QToolButton(side);
+            closeDetails->setObjectName(QStringLiteral("closeProjectDetails"));
             closeDetails->setText(QStringLiteral("收起详情"));
             closeDetails->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
             closeDetails->setIcon(style()->standardIcon(QStyle::SP_ArrowRight));
-            connect(closeDetails, &QToolButton::clicked, this, [this] {
-                detailOpen_ = false;
-                updateDetailsPaneVisibility();
-            });
+            connect(closeDetails, &QToolButton::clicked, this, [this] { closeBoardDetails(); });
+            auto* closeWithEscape = new QShortcut(QKeySequence(Qt::Key_Escape), side);
+            closeWithEscape->setContext(Qt::WidgetWithChildrenShortcut);
+            connect(closeWithEscape, &QShortcut::activated, this, [this] { closeBoardDetails(); });
             header->addWidget(title);
             header->addStretch();
             header->addWidget(selected_);
@@ -1765,6 +1766,22 @@ private:
             archiveAction_->setEnabled(!importTrial_ && store_.canEdit());
         }
         details_->setText(details.join(u'\n'));
+    }
+
+    void closeBoardDetails()
+    {
+        if (!detailOpen_ || view_->currentIndex() == 0) return;
+        const auto current = table_->currentIndex().siblingAtColumn(0);
+        detailOpen_ = false;
+        updateDetailsPaneVisibility();
+        for (std::size_t i = 0; current.isValid() && i < laneViews_.size(); ++i) {
+            auto* lane = laneViews_[i];
+            if (!lane || !lane->isVisible() || !laneModels_[i] ||
+                !laneModels_[i]->mapFromSource(current).isValid()) continue;
+            lane->setFocus(Qt::OtherFocusReason);
+            return;
+        }
+        search_->setFocus(Qt::OtherFocusReason);
     }
 
     void copyProjectNames(QModelIndexList selected, bool startFromBoard)
