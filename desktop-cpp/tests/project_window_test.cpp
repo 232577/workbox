@@ -611,6 +611,11 @@ void testBoardLanes(const std::filesystem::path& source)
           "Switching back to the table did not preserve the selected record.");
     auto& statusFilter = control<QComboBox>(*window, QStringLiteral("按状态筛选"));
     statusFilter.setCurrentIndex(statusFilter.findText(QStringLiteral("待交付")));
+    table.setFocus();
+    QTest::keyClick(&table, Qt::Key_F, Qt::ControlModifier);
+    check(search.hasFocus() && search.selectedText() == QStringLiteral("匿名测试待交件") &&
+              table.model()->rowCount() == 1,
+          "Find should focus and select the current query without reloading or clearing the filter.");
     auto& resetFilters = control<QToolButton>(*window, QStringLiteral("重置筛选"));
     QTest::mouseClick(&resetFilters, Qt::LeftButton);
     check(search.text().isEmpty() && statusFilter.currentIndex() == 0 &&

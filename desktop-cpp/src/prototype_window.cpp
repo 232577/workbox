@@ -664,6 +664,14 @@ public:
         search_->setAccessibleName(QStringLiteral("搜索项目"));
         search_->setMaxLength(1000);
         search_->setClearButtonEnabled(true);
+        const auto findShortcut = QKeySequence(QKeySequence::Find);
+        search_->setToolTip(QStringLiteral("搜索项目（%1）").arg(findShortcut.toString(QKeySequence::NativeText)));
+        auto* findProjects = new QShortcut(findShortcut, this);
+        findProjects->setContext(Qt::WindowShortcut);
+        connect(findProjects, &QShortcut::activated, search_, [this] {
+            search_->setFocus(Qt::ShortcutFocusReason);
+            search_->selectAll();
+        });
         if (boardFirst_) {
             const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
             search_->setMinimumHeight(32);
