@@ -42,8 +42,11 @@ def create_fixture(path: Path, extra_projects: int = 0) -> None:
         )
         connection.execute("""INSERT INTO project_details(project_id,notes,due_date,archived_at) VALUES
             (1,'review note','2026-12-20',NULL),
-            (3,'','2026-12-10',NULL),
+            (3,'<b>fixture note</b>','2026-12-10',NULL),
             (5,'',NULL,'2026-11-01T00:00:00Z')""")
+        connection.execute("""UPDATE projects SET created_at = CASE id
+            WHEN 3 THEN '2026-11-08 16:00:00'
+            WHEN 4 THEN '2026-02-30T01:00:00Z' END WHERE id IN (3, 4)""")
         connection.execute("INSERT INTO project_deletions(project_id) VALUES (6)")
         connection.execute("""INSERT INTO project_merges(source_id,target_id,operation_id,snapshot_json)
             VALUES (7,1,'prototype-merge','{}')""")

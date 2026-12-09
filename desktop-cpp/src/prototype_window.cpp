@@ -12,6 +12,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QColor>
+#include <QDateTime>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHeaderView>
@@ -32,6 +33,7 @@
 #include <QPainter>
 #include <QPersistentModelIndex>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QSettings>
@@ -47,6 +49,7 @@
 #include <QTableView>
 #include <QThreadPool>
 #include <QTimer>
+#include <QTimeZone>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -74,6 +77,21 @@ constexpr int maxFontScale = 110;
 constexpr int defaultFontScale = 100;
 constexpr auto fontScaleKey = "appearance/fontScale";
 constexpr int urgencyCaptionRole = Qt::UserRole + 1;
+
+QString projectAddedDay(QString timestamp)
+{
+    static const QRegularExpression format(QStringLiteral(
+        R"(\A[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(Z|[+-][0-9]{2}:[0-9]{2})?\z)"));
+    const auto match = format.match(timestamp);
+    if (!match.hasMatch()) return QStringLiteral("日期未知");
+    timestamp[10] = u'T';
+    if (match.captured(1).isEmpty()) timestamp += u'Z';
+    static const QTimeZone shanghai(QByteArrayLiteral("Asia/Shanghai"));
+    const auto instant = QDateTime::fromString(timestamp, Qt::ISODateWithMs);
+    return instant.isValid() && shanghai.isValid()
+        ? instant.toTimeZone(shanghai).date().toString(Qt::ISODate)
+        : QStringLiteral("日期未知");
+}
 
 QFont scaledFont(QFont font, int percent)
 {
@@ -839,6 +857,12 @@ public:
         details_->setWordWrap(true);
         details_->setTextFormat(Qt::PlainText);
         sideLayout->addWidget(details_);
+        detailMetadata_ = new QLabel(side);
+        detailMetadata_->setWordWrap(true);
+        detailMetadata_->setTextFormat(Qt::PlainText);
+        detailMetadata_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        detailMetadata_->hide();
+        sideLayout->addWidget(detailMetadata_);
         materialState_ = new QLabel(side);
         materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
         materialState_->setTextFormat(Qt::PlainText);
@@ -1723,6 +1747,8 @@ private:
             detailsProject_.reset();
             updateMaterials();
             details_->setText(QStringLiteral("选择项目查看摘要。按 Ctrl 或 Shift 可选择多项。"));
+            detailMetadata_->clear();
+            detailMetadata_->hide();
             return;
         }
 
@@ -1795,6 +1821,15 @@ private:
             archiveAction_->setEnabled(!importTrial_ && store_.canEdit());
         }
         details_->setText(details.join(u'\n'));
+        QString metadata = QStringLiteral("新增  %1").arg(projectAddedDay(decode(project.createdAt)));
+        const auto note = decode(project.notePreview);
+        if (!note.isEmpty()) {
+            const auto preview = note.toUcs4();
+            const auto bounded = preview.size() > 120 ? QString::fromUcs4(preview.constData(), 120) + u'…' : note;
+            metadata += QStringLiteral("\n备注  %1").arg(bounded.simplified());
+        }
+        detailMetadata_->setText(metadata);
+        detailMetadata_->show();
     }
 
     void closeBoardDetails()
@@ -1970,6 +2005,7 @@ private:
     ProjectModel* model_{};
     QLabel* selected_{};
     QLabel* details_{};
+    QLabel* detailMetadata_{};
     QLabel* materialState_{};
     QTreeWidget* materialFiles_{};
     std::optional<std::int64_t> detailsProject_;

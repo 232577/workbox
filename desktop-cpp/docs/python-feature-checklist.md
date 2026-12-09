@@ -25,7 +25,7 @@
 | PJ02 | 进入详情及单击切换 | 详细面板打开后单击别的项目即可切换，紧凑窗口同样验证 | tests/test_project_context_menu.py | 隔离：真实 Windows 窗口 |
 | PJ03 | 多选、全选和键盘操作 | Ctrl、Shift、键盘导航、上下文操作符合现用版 | workbox/desktop/toolbox_board.py | 待验收 |
 | PJ04 | 搜索及筛选 | 名称、批次、备注、材料；状态／类型／日期筛选可见且可清除 | tests/test_project_date_filter.py、tests/test_project_management_ui.py | 隔离：部分搜索与筛选 |
-| PJ05 | 项目新增日期、截止日期和备注 | 日期边界、取消编辑、旧库缺字段可正确显示 | tests/test_project_added_dates.py、workbox/desktop/project_date_filter.py | 待验收 |
+| PJ05 | 项目新增日期、截止日期和备注 | 日期边界、取消编辑、旧库缺字段可正确显示 | tests/test_project_added_dates.py、workbox/desktop/project_date_filter.py | 隔离：详情只读显示上海新增日期、原截止日期和纯文本备注摘要；验证跨日与未知日期。日期筛选和编辑待验收。 |
 | PJ06 | 单项及批量改状态 | 只改选中项目；阻塞状态和有效历史不能被绕过 | tests/test_bulk_project_status_refresh.py | 隔离：内存副本状态修改 |
 | PJ06a | 复制项目名后开工 | 只处理复制所选的待开发项目；本机成功不等于网页已确认，网页结果不明不重发 | tests/test_toolbox_project_board.py、tests/team_delivery/test_personal_desktop_flow.py（草稿 #180） | 隔离：看板复制、本地绑定及 Windows 本机 HTTP 模拟站独立读回已验，响应丢失或进程重启不重复发送，错账号或旧绑定不提交。产品浏览器和正式原站未接 |
 | PJ07 | 紧急程度及批量加急 | 原站紧急级别与本地加急分别展现；批量操作不漏项 | tests/test_bulk_urgency.py | 隔离：颜色与可访问性 |

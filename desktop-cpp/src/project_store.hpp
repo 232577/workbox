@@ -96,6 +96,8 @@ struct Project {
     std::vector<IntakeReceiptBatch> receiptBatches;
     SyncState collaboration{SyncState::absent};
     std::string originalUrgency{};
+    std::string createdAt{};
+    std::string notePreview{};
 };
 
 struct ProjectListing {

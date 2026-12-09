@@ -105,7 +105,7 @@ constexpr const char* listingSql = R"sql(
         GROUP BY im.batch_id
     )
     SELECT p.id, p.name, p.status, p.urgent, d.due_date, b.name, pb.project_id IS NOT NULL,
-           COALESCE(bt.total, 0), b.id
+           COALESCE(bt.total, 0), b.id, p.created_at, substr(d.notes,1,121)
     FROM projects p JOIN batches b ON b.id=p.batch_id
     LEFT JOIN intake_totals bt ON bt.batch_id=b.id
     LEFT JOIN project_details d ON d.project_id=p.id
@@ -719,7 +719,8 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                                            ? std::vector<IntakeReceiptBatch>{} : std::move(receipt->second),
                                        state == Status::delivered && collaboration != collaborationByProject_.end()
                                            ? collaboration->second : SyncState::absent,
-                                     urgency == originalUrgencyByProject_.end() ? std::string{} : urgency->second});
+                                       urgency == originalUrgencyByProject_.end() ? std::string{} : urgency->second,
+                                       statement.text(9), statement.text(10)});
         }
     }
     return result;

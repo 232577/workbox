@@ -175,11 +175,28 @@ void testBoardFirst(const std::filesystem::path& source)
     check(!details->isVisible(), "Single selection should not open a panel.");
     QTest::mouseDClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(firstReady).center());
     check(details->isVisible(), "Double-click must open the selected project.");
+    QCoreApplication::processEvents();
+    waitForCards();
+    const auto hasDetail = [details](const QString& phrase) {
+        for (const auto* label : details->findChildren<QLabel*>()) {
+            if (label->textFormat() == Qt::PlainText && label->text().contains(phrase)) return true;
+        }
+        return false;
+    };
+    check(hasDetail(QStringLiteral("新增  2026-11-09")) &&
+        hasDetail(QStringLiteral("截止  2026-12-10")) &&
+        hasDetail(QStringLiteral("备注  <b>fixture note</b>")),
+        "Read registered details as plain text and use the Shanghai day for a legacy UTC timestamp.");
+    if (!proof.isEmpty()) {
+        check(window->grab().save(proof + QStringLiteral("-details.png")), "Cannot capture details.");
+    }
     const auto firstDone = done.model()->index(0, 0);
     QTest::mouseClick(done.viewport(), Qt::LeftButton, Qt::NoModifier, done.visualRect(firstDone).center());
     check(details->isVisible() && table.selectionModel()->selectedRows().size() == 1 &&
         table.selectionModel()->selectedRows().first().data().toString() == firstDone.data().toString(),
         "A single click must switch details after the panel is open.");
+    check(!hasDetail(QStringLiteral("fixture note")) && !hasDetail(QStringLiteral("截止  2026-12-10")),
+        "Details must not leak from the previously selected project.");
     auto* close = window->findChild<QToolButton*>(QStringLiteral("closeProjectDetails"));
     check(close != nullptr, "Board details must expose a closing control.");
     close->setFocus();
@@ -187,6 +204,8 @@ void testBoardFirst(const std::filesystem::path& source)
     check(!details->isVisible() && done.hasFocus() &&
         table.selectionModel()->selectedRows().first().data().toString() == firstDone.data().toString(),
         "Escape must close details, return focus to the current project lane and preserve selection.");
+    QCoreApplication::processEvents();
+    waitForCards();
     QTest::mouseDClick(ready.viewport(), Qt::LeftButton, Qt::NoModifier, ready.visualRect(firstReady).center());
     check(details->isVisible(), "Another lane must be able to reopen details.");
     QTest::mouseClick(close, Qt::LeftButton);
@@ -194,6 +213,11 @@ void testBoardFirst(const std::filesystem::path& source)
           "The close button must restore focus to the lane of the selected project.");
     view.setCurrentIndex(0);
     check(table.isVisible() && !left.isVisible(), "The project list must still be available.");
+    control<QLineEdit>(*window, QStringLiteral("搜索项目")).setText(QStringLiteral("匿名测试已交件"));
+    QTest::qWait(250);
+    check(table.model()->rowCount() == 1, "The invalid-date fixture must still be searchable.");
+    clickProject(table, 0, Qt::NoModifier);
+    check(hasDetail(QStringLiteral("新增  日期未知")), "An invalid date must be shown as unknown.");
 }
 
 void testCopyStart(const std::filesystem::path& source)
