@@ -2891,11 +2891,13 @@ class CompactPanel(DropSurface, QWidget):
             self.project_back_button.setFocus(Qt.OtherFocusReason)
 
     def show_project_queue(self):
+        was_detail_open = self._project_detail_open
         self._project_detail_open = False
         if self._project_board_mode:
             self._board_blank_press = None
             self._sync_project_layout()
-            self.project_board.keep_detail_dismiss_scroll()
+            if was_detail_open:
+                self.project_board.keep_detail_dismiss_scroll()
             if not self.project_board.focus_project(self.document_pane.project_id, select=False):
                 self.search.setFocus(Qt.OtherFocusReason)
             return
