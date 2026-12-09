@@ -27,7 +27,7 @@ from workbox.projects.parser import (
 from workbox.storage.workspace_manager import MAX_PROJECTS_PER_WORKSPACE_CALL, WorkspaceManager, _path, _zip_structure
 from workbox.storage.snapshot_manager import SnapshotManager
 from workbox.storage.native_files import ZipLease, cancelled, plain_path, path_is_within
-from workbox.storage.zip_manager import match_projects
+from workbox.storage.zip_manager import CODE as ZIP_PROJECT_CODE, match_projects
 from workbox.storage.file_matcher import match_work_file_projects, new_file_project_name
 from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
@@ -118,6 +118,53 @@ def _original_copy_names(connection):
                o.source_copy_alias, o.source_batch_id AS batch
         FROM original_site_active_projects o JOIN projects p ON p.id=o.active_project_id
     '''))
+
+
+def _annotated_original_route(db, source, rows, inside, account):
+    """A documented material label is not part of the source project's identity."""
+    ext = source.suffix.casefold()
+    suffix = {'.docx': '_操作手册', '.zip': '_备注'}.get(ext)
+    if not suffix or not source.stem.endswith(suffix):
+        return None
+    if ext == '.zip' and ZIP_PROJECT_CODE.search(source.stem):
+        return None  # Explicit project codes have their own routing contract.
+    with db.connect() as conn:
+        bindings = {}
+        for item in conn.execute('''SELECT c.canonical_id, b.title, b.available, b.account_username
+                FROM original_site_bindings b JOIN project_canonical c ON c.project_id=b.project_id'''):
+            bindings.setdefault(item['canonical_id'], []).append(item)
+    if not account and not bindings:
+        return None  # Purely local intake retains its normal provisioning policy.
+
+    for key in (project_name_key(source.stem), project_name_key(source.stem[:-len(suffix)])):
+        if not key:
+            continue
+        named, uncertain = {}, False
+        for row in rows:
+            known = [row['name'], row.get('copy_name'), *row.get('name_aliases', [])]
+            exact = any(value and project_name_key(value) == key for value in known)
+            # Source/local names may have diverged, or a batch observation may
+            # have expired. Neither is sufficient evidence for automatic intake.
+            sources = bindings.get(row['id'], [])
+            suspect = any(value and (possible_glued_number_key(value) == key or
+                          original_site_name_match(key, value) in (
+                              OriginalSiteNameMatch.FULL, OriginalSiteNameMatch.OMITTED_NUMBER))
+                          for value in (row['name'], *(s['title'] for s in sources)))
+            if not (exact or suspect):
+                continue
+            named[row['id']] = row
+            uncertain |= not exact or (bool(sources) and
+                (len(sources) != 1 or not row.get('original_task_id') or not sources[0]['available']
+                 or sources[0]['account_username'] != account))
+        if named:
+            named.update((r['id'], r) for r in inside)
+            visible = [r for r in named.values() if not r.get('archived_at') and not r.get('deleted_at')
+                       and (not account or not r.get('original_account_username')
+                            or r['original_account_username'] == account)]
+            choice = uncertain or len(named) != 1 or len(visible) != 1
+            return dict(candidates=visible, requires_choice=choice,
+                        basis='材料归属需要选择原项目' if choice else '材料文件名匹配已核实项目')
+    return dict(candidates=inside, requires_choice=True, basis='材料文件名未对应到已核实项目，请选择原项目')
 
 
 def _read_original_board_metadata(connection):
@@ -558,6 +605,9 @@ class DesktopService(WorkBox):
         active = self.list_projects()
         by_id = {row['id']: row for row in active}
         inside = [by_id[row['project_id']] for row in registered if row['project_id'] in by_id]
+        annotated = _annotated_original_route(self.db, source, all_projects.values(), inside, personal_account)
+        if annotated is not None:
+            return annotated
         plain = project_name_key(source.stem)
         alternates = [row for row in all_projects.values() if row.get('copy_name')
                       and project_name_key(row['copy_name']) == plain]
