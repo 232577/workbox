@@ -21,12 +21,12 @@ WorkBox 是 Windows 上的项目工作箱。个人项目、材料和交付记录
 <details>
 <summary>2026-12-05 r1 安装包与校验信息</summary>
 
-[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261207.1)
+[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261208.1)
 
-- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261207-r1.exe`，135,503,092 字节。
+- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261208-r1.exe`，135,520,449 字节。
 - 本次更新提供完整安装包，不提供增量包。 原站页面加载失败或显示异常时，可在 WorkBox 窗口重新加载，不必退出工作箱。
-- SHA-256 `a4c8fa8eff2cd5ceeee5c48d6ae6d9da3dc8fc0a6aa3cdd82a5488fc8155210d`
-- 来源提交 `4a3cf27d64c202679a41e0f903607465826e4295`
+- SHA-256 `ca9dd74f191aa03f6d37a096a1ec17421771836579416b09b0b613a48c18c348`
+- 来源提交 `23567488ea9d979924286a038af344202f52f453`
 - 来源及载荷校验信息见该 Release 的 `BUILD_PROVENANCE.json` 与 `PACKAGE_CONTENTS.sha256`。构建验证范围见发布说明。
 
 </details>
