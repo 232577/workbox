@@ -54,6 +54,35 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
         const std::filesystem::path& readySite) {
     ProjectStore store(source);
     {
+        using workbox::prototype::SiteBoardScope;
+        const auto exact = store.listExactProjectNameCandidates(2, "不存在的项目");
+        check(exact && exact->empty(), "No exact spelling is not a rename approval.");
+        check(!store.listExactProjectNameCandidates(5, "不存在的项目") &&
+                  !store.listExactProjectNameCandidates(999, "不存在的项目") &&
+                  !store.listExactProjectNameCandidates(3, "不存在的项目"),
+              "Archived, missing, and unverified remote sources cannot be previewed.");
+        const std::array<std::string_view, 1> tasks{"202"};
+        const SiteBoardScope visible{"fixture-material", true, tasks};
+        check(store.listExactProjectNameCandidates(3, "不存在的项目", &visible).has_value(),
+              "A verified current account exposes its own source.");
+        const auto nameFor = [&](Id id) {
+            const auto listing = store.listProjects({}, std::nullopt, id == 5);
+            const auto it = std::find_if(listing.projects.begin(), listing.projects.end(),
+                [id](const auto& row) { return row.id == id; });
+            if (it == listing.projects.end()) throw std::runtime_error("Missing fixture name.");
+            return it->name;
+        };
+        const auto matches = store.listExactProjectNameCandidates(2, nameFor(5));
+        check(matches && matches->size() == 1 && matches->front().id == 5 && matches->front().blocked,
+              "An archived same-name candidate must not be reported as actionable.");
+        const auto hidden = store.listExactProjectNameCandidates(2, nameFor(3));
+        const auto remote = store.listExactProjectNameCandidates(2, nameFor(3), &visible);
+        const auto self = store.listExactProjectNameCandidates(2, nameFor(2));
+        check(hidden && hidden->empty() && remote && remote->size() == 1 && remote->front().id == 3 &&
+                  self && self->empty(),
+              "Lookup must exclude self, hide other accounts, and resolve only verified remote IDs.");
+    }
+    {
         ProjectStore detailTrial(source);
         const auto before = detailTrial.readProjectDetails(1);
         check(before.notes == "review note" && before.dueDate == "2026-12-20",

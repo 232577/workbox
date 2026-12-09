@@ -158,6 +158,11 @@ struct ProjectDetails {
     std::optional<std::string> dueDate;
 };
 
+struct ExactProjectNameCandidate {
+    std::int64_t id;
+    bool blocked;
+};
+
 // The source is opened read-only. Edits apply to this process's private snapshot.
 class ProjectStore {
 public:
@@ -169,6 +174,10 @@ public:
     bool canEdit() const noexcept { return editable_; }
     ProjectDetails readProjectDetails(std::int64_t id) const;
     void updateProjectDetails(std::int64_t id, const ProjectDetails& details);
+    // Read-only first stage: exact stored spelling and verified scope only.
+    // No match does not imply uniqueness, and a candidate never authorizes a change.
+    std::optional<std::vector<ExactProjectNameCandidate>> listExactProjectNameCandidates(
+        std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope = nullptr) const;
 
     // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
     std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;

@@ -1102,6 +1102,41 @@ std::vector<std::int64_t> ProjectStore::siteBoardEligibleProjectIds(
     }
 }
 
+std::optional<std::vector<ExactProjectNameCandidate>> ProjectStore::listExactProjectNameCandidates(
+    std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope) const {
+    if (!canEdit() || sourceId <= 0 || name.empty() || name.size() > 800 ||
+        name.find('\0') != std::string_view::npos) return std::nullopt;
+    const auto visible = scope
+        ? siteBoardEligibleProjectIds(scope->account, scope->complete, scope->taskIds)
+        : siteBoardEligibleProjectIds({}, false, {});
+    if (!std::binary_search(visible.begin(), visible.end(), sourceId)) return std::nullopt;
+    Statement rows(connection_.get(), R"sql(
+        SELECT p.id,
+            EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id=p.id),
+            EXISTS(SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+            OR EXISTS(SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
+            OR EXISTS(SELECT 1 FROM project_change_blocks b WHERE b.project_id=p.id)
+        FROM projects p WHERE p.id=? OR p.name COLLATE BINARY = ? ORDER BY p.id
+    )sql");
+    rows.bind(1, sourceId);
+    rows.bind(2, name);
+    bool sourceFound = false;
+    std::vector<ExactProjectNameCandidate> candidates;
+    while (rows.next()) {
+        const auto id = rows.integer(0);
+        const bool merged = rows.integer(1) != 0;
+        const bool blocked = rows.integer(2) != 0;
+        if (id == sourceId) {
+            if (merged || blocked) return std::nullopt;
+            sourceFound = true;
+        } else if (!merged && std::binary_search(visible.begin(), visible.end(), id)) {
+            candidates.push_back({id, blocked});
+        }
+    }
+    if (!sourceFound) return std::nullopt;
+    return candidates;
+}
+
 ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,
                                                     const std::filesystem::path& allowedRoot) const {
     using State = ZipDeliverySourceState;
