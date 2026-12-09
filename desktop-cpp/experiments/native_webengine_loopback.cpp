@@ -179,6 +179,7 @@ int main(int argc, char** argv) {
     page.settings()->setAttribute(QWebEngineSettings::ErrorPageEnabled, false);
     const auto read = QStringLiteral(R"JS((() => {
         const [requestedId] = %1;
+        const holdOldRequest = %2;
         const label = () => document.getElementById('who')?.textContent?.trim() ?? '';
         const get = async path => {
             const reply = await fetch(path, {method: 'GET', mode: 'same-origin',
@@ -196,6 +197,14 @@ int main(int argc, char** argv) {
                 const {user: first} = await get('/api/me');
                 if (!first || first.mustChange !== false || first.role !== '材料' ||
                     originalLabel !== first.name + ' · 材料') throw Error('account');
+                if (holdOldRequest) {
+                    // The fixture answers this second identity request only
+                    // after observing the older state request waiting on its barrier.
+                    void get('/api/state').catch(() => {});
+                    await get('/api/me');
+                    globalThis.fixturePacket = 'reload-after-network-barrier';
+                    return;
+                }
                 const {projects} = await get('/api/state');
                 const {user: last} = await get('/api/me');
                 if (originalLabel !== label()) throw Error('changed label');
@@ -204,12 +213,14 @@ int main(int argc, char** argv) {
                 globalThis.fixturePacket = JSON.stringify({first, last, projects, listed, label: originalLabel});
             } catch (_) { globalThis.fixturePacket = '!'; }
         })();
-    })())JS").arg(encoded);
+    })())JS");
     QTimer poll;
     bool printed = false;
     // Anonymous fixture only: hold the first WebEngine callback until the
     // same page has really reloaded and supplied a second verified response.
     const bool reloadRace = qEnvironmentVariableIntValue("WORKBOX_ANONYMOUS_RELOAD_RACE") == 1;
+    const bool lateNetwork = qEnvironmentVariableIntValue("WORKBOX_ANONYMOUS_LATE_NETWORK") == 1;
+    bool networkReloaded = false;
     struct HeldRead {
         workbox::experiment::VerifiedLoginLifecycle::Ticket ticket;
         std::string account;
@@ -226,6 +237,11 @@ int main(int argc, char** argv) {
                 const auto packet = reply.toString();
                 if (packet.isEmpty()) {
                     poll.start(20);
+                    return;
+                }
+                if (lateNetwork && !networkReloaded && packet == QStringLiteral("reload-after-network-barrier")) {
+                    networkReloaded = true;
+                    page.triggerAction(QWebEnginePage::Reload);
                     return;
                 }
                 try {
@@ -275,7 +291,9 @@ int main(int argc, char** argv) {
             app.exit(4);
             return;
         }
-        page.runJavaScript(read, QWebEngineScript::ApplicationWorld);
+        page.runJavaScript(read.arg(encoded, lateNetwork && !networkReloaded ? QStringLiteral("true")
+                                                                           : QStringLiteral("false")),
+                           QWebEngineScript::ApplicationWorld);
         poll.start(20);
     });
     QTimer::singleShot(12000, &app, [&] { app.exit(7); });

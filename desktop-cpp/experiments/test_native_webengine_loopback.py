@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 
 
 MATERIAL = "\u6750\u6599"
@@ -68,10 +68,12 @@ def serve(respond, observe=None):
 
 def scenario(probe, config, mode, alternate_port):
     me_reads = 0
+    state_reads = 0
+    old_entered, new_entered, old_released = Event(), Event(), Event()
     media = "application/json"
 
     def source(method, path):
-        nonlocal me_reads
+        nonlocal me_reads, state_reads
         if method != "GET":
             return 405, media, {}
         if path == "/material-fixture":
@@ -90,25 +92,37 @@ def scenario(probe, config, mode, alternate_port):
             ).encode()
         if path == "/api/me":
             me_reads += 1
+            if mode == "late-network" and me_reads == 2:
+                assert old_entered.wait(7), "older request never reached the fixture"
             if mode == "signed-out" or (mode == "expired" and me_reads == 2):
                 return 200, media, {"user": None}
             changes = ({"account": "fixture-b"} if mode == "switched" and me_reads == 2 else
                        {"version": 2} if mode == "generation" and me_reads == 2 else {})
             return 200, media, {"user": {**ORIGINAL, **changes}}
         if path == "/api/state":
+            if mode == "late-network":
+                state_reads += 1
+                if state_reads == 1:
+                    old_entered.set()
+                    assert new_entered.wait(7), "reload's request never reached the fixture"
+                    old_released.set()
+                    return 200, media, {"projects": [{**TASKS[0], "id": "999"}]}
+                new_entered.set()
+                assert old_released.wait(7), "old request never reached its release point"
             projects = TASKS + TASKS[:1] if mode == "duplicate" else TASKS
             return 200, media, {"projects": projects}
         return 404, media, {}
 
     with serve(source) as (port, history):
-        env = dict(os.environ, WORKBOX_ANONYMOUS_RELOAD_RACE="1" if mode == "reload-race" else "0")
+        env = dict(os.environ, WORKBOX_ANONYMOUS_RELOAD_RACE="1" if mode == "reload-race" else "0",
+                   WORKBOX_ANONYMOUS_LATE_NETWORK="1" if mode == "late-network" else "0")
         result = subprocess.run([probe, str(config), str(port)], capture_output=True, timeout=20, env=env)
     observed = [path for method, path in history if method == "GET"]
     assert all(method == "GET" for method, _ in history), (mode, history)
-    if mode in {"matching", "default", "ambiguous", "reload-race"}:
+    if mode in {"matching", "default", "ambiguous", "reload-race", "late-network"}:
         assert result.returncode == 0, (mode, result, history)
         assert result.stdout.startswith(b"{"), (mode, result, history)
-        expected = {"account": "fixture-a", "tasks": ["201"], "listed": mode in {"matching", "reload-race"},
+        expected = {"account": "fixture-a", "tasks": ["201"], "listed": mode in {"matching", "reload-race", "late-network"},
                     "snapshot": {"account": {"username": "fixture-a", "name": "Alias",
                                              "role": MATERIAL, "version": 1},
                                  "rows": [{"id": "201", "title": "Shared title", "owner": "Alias",
@@ -122,7 +136,12 @@ def scenario(probe, config, mode, alternate_port):
         expected.append("/api/me")
     if mode not in {"redirect", "signed-out", "wrong-label"}:
         expected += ["/api/state", "/api/me"]
-    assert observed == expected * (2 if mode == "reload-race" else 1), (mode, history)
+    if mode == "late-network":
+        assert old_released.is_set() and observed.count("/material-fixture") == 2
+        boundary = observed.index("/material-fixture", 1)
+        assert sorted(observed[:boundary]) == sorted(expected) and observed[boundary:] == expected, history
+    else:
+        assert observed == expected * (2 if mode == "reload-race" else 1), (mode, history)
     print(mode)
 
 
@@ -132,10 +151,10 @@ def run(probe):
         valid = Path(scratch) / "profile.json"
         valid.write_text('{"version":1,"locators":{"materialList":"work-items-v2"}}', encoding="utf-8")
         for mode in ("matching", "default", "ambiguous", "signed-out", "wrong-label",
-                     "switched", "expired", "generation", "duplicate", "redirect", "reload-race"):
+                     "switched", "expired", "generation", "duplicate", "redirect", "reload-race", "late-network"):
             scenario(probe, valid.with_name("missing.json") if mode == "default" else valid, mode, other_port)
         assert other_requests == [], other_requests
-    print("11 native loopback cases; only expected GETs; no cross-origin requests")
+    print("12 native loopback cases; only expected GETs; no cross-origin requests")
 
 
 if __name__ == "__main__":
