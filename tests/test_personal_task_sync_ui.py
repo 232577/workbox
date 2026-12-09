@@ -1,7 +1,6 @@
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from workbox.desktop.desktop_controller import FloatingController
@@ -13,7 +12,8 @@ from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
 def wait_for(predicate):
     deadline = monotonic() + 5
     while not predicate() and monotonic() < deadline:
-        QTest.qWait(10)
+        QApplication.processEvents()
+        sleep(0.01)  # Let Python storage workers run between Qt event pumps.
     assert predicate()
 
 
