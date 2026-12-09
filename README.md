@@ -19,7 +19,7 @@ WorkBox 是 Windows 上的项目工作箱。个人项目、材料和交付记录
 升级前备份 data、工作目录、归档目录及已登记的历史文稿目录。可在「高级设置 → 检查更新」获取新版；无法内置更新时，参照[安装指南](https://workbox.ltxiangzi.dpdns.org/guide.html#installation)使用完整安装包。[更新恢复](docs/UPDATE-RECOVERY.md)
 
 <details>
-<summary>2026-12-05 r1 安装包与校验信息</summary>
+<summary>2026-12-08 r1 安装包与校验信息</summary>
 
 [GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261208.1)
 

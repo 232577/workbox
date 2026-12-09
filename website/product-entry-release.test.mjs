@@ -89,6 +89,8 @@ test('首页、指南及发布说明的下载入口和校验值绑定同一个�
   }
   assert.ok(documents['/guide.html'].includes(`https://github.com/232577/workbox/releases/download/${tag}/${filename}`));
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  const revision = tag.split('.').at(-1);
+  assert.equal(readme.match(/<summary>([^<]+) 安装包与校验信息<\/summary>/)?.[1], `${release.date} r${revision}`);
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const currentNotes = notes.replaceAll('\r\n', '\n').split('\n---\n')[0];
   assert.ok(currentNotes.includes('3ebfb581818f485f59d341827caebd1b709fba37c1398ff4ee7d0587accb8f84'));
