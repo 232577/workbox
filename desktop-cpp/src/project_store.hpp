@@ -110,6 +110,9 @@ struct SiteBoardScope {
     std::string_view account;
     bool complete;
     std::span<const std::string_view> taskIds;
+    // A verified login lifecycle ID, not a user ID or schema version.
+    // Trial board scopes and unverified transports leave this absent.
+    std::optional<std::uint64_t> sessionGeneration{};
 };
 
 // Owned values, not string_views into the web worker's replaceable snapshot.
@@ -117,6 +120,7 @@ class FrozenProjectExportSelection {
     friend class ProjectStore;
     FrozenProjectExportSelection() = default;
     std::string account_;
+    std::uint64_t sessionGeneration_{};
     std::vector<std::string> taskIds_;
     ProjectExportMode mode_{};
     std::vector<std::int64_t> projectIds_;

@@ -774,12 +774,13 @@ static std::vector<std::string> exportScopeTasks(const SiteBoardScope& scope) {
 
 std::optional<FrozenProjectExportSelection> ProjectStore::freezeProjectExportSelection(
         const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> visibleIds) const {
-    if (!scope.complete || scope.account.empty() ||
+    if (!scope.complete || scope.account.empty() || !scope.sessionGeneration.value_or(0) ||
         (mode != ProjectExportMode::selectedRows && mode != ProjectExportMode::filteredRows)) return std::nullopt;
     const auto ids = scopedProjectExportIds(scope, mode, visibleIds);
     if (!ids || ids->empty()) return std::nullopt;
     FrozenProjectExportSelection selection;
     selection.account_ = scope.account;
+    selection.sessionGeneration_ = *scope.sessionGeneration;
     selection.taskIds_ = exportScopeTasks(scope);
     selection.mode_ = mode;
     selection.projectIds_ = *ids;
@@ -788,7 +789,8 @@ std::optional<FrozenProjectExportSelection> ProjectStore::freezeProjectExportSel
 
 std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::readFrozenProjectExportSelection(
         const FrozenProjectExportSelection& selection, const SiteBoardScope& current) const {
-    if (!current.complete || current.account != selection.account_ ||
+    if (!current.complete || !current.sessionGeneration ||
+        *current.sessionGeneration != selection.sessionGeneration_ || current.account != selection.account_ ||
         exportScopeTasks(current) != selection.taskIds_) return std::nullopt;
     return scopedProjectExportSourceRows(current, selection.mode_, selection.projectIds_);
 }

@@ -118,9 +118,9 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
     validateBatch(ProjectStore(legacy), "fixture-material", true, currentTasks);
     using workbox::prototype::SiteBoardScope;
     using workbox::prototype::ProjectExportMode;
-    const SiteBoardScope exportScope{"fixture-material", true, currentTasks};
+    const SiteBoardScope exportScope{"fixture-material", true, currentTasks, 41};
     const std::array<std::string_view, 1> switchedTasks{"207"};
-    const SiteBoardScope switchedExportScope{"fixture-merged", true, switchedTasks};
+    const SiteBoardScope switchedExportScope{"fixture-merged", true, switchedTasks, 42};
     const SiteBoardScope offlineExportScope{"fixture-material", false, currentTasks};
     check(store.scopedProjectExportIds(exportScope, ProjectExportMode::allPending) == std::vector<Id>{8} &&
           store.scopedProjectExportIds(switchedExportScope, ProjectExportMode::allPending) == std::vector<Id>{1, 8},
@@ -152,12 +152,19 @@ int run(const std::filesystem::path& source, const std::filesystem::path& incomp
         check(frozenRows && frozenRows->size() == 2 && (*frozenRows)[0].id == 3 && (*frozenRows)[1].id == 2,
               "Preflight and execution must use the captured ordered selection.");
         check(!store.readFrozenProjectExportSelection(*frozen, switchedExportScope) &&
-              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, false, exportScope.taskIds}) &&
-              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, true, {}}),
+              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, false, exportScope.taskIds, 41}) &&
+              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, true, {}, 41}) &&
+              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, true, exportScope.taskIds}) &&
+              !store.readFrozenProjectExportSelection(*frozen, SiteBoardScope{exportScope.account, true, exportScope.taskIds, 43}),
               "A switch, incomplete refresh or changed task set must invalidate frozen selection.");
     }
     check(!store.freezeProjectExportSelection(exportScope, ProjectExportMode::allPending, {}),
           "All pending must stay an explicit command, not a fallback for a stale selection.");
+    check(!store.freezeProjectExportSelection({exportScope.account, true, exportScope.taskIds},
+              ProjectExportMode::selectedRows, orderedSelection) &&
+          !store.freezeProjectExportSelection({exportScope.account, true, exportScope.taskIds, 0},
+              ProjectExportMode::selectedRows, orderedSelection),
+          "A missing or invalid session generation must not mint a selection.");
     check(exportRows && exportRows->size() == 2 &&
           (*exportRows)[0].id == 3 && (*exportRows)[0].status == Status::ready &&
           (*exportRows)[0].dueDate == "2026-12-10" && !(*exportRows)[0].createdAt.empty() &&
