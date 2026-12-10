@@ -968,6 +968,7 @@ class DesktopService(WorkBox):
 
     @_serialized_storage
     def confirm_delivery(self, project_id, zip_id=None, *, confirmed=False, cancel_event=None, progress=None):
+        self._guard_website_completed((project_id,))
         if zip_id is not None:
             return super().confirm_delivery(project_id, zip_id, confirmed=confirmed,
                 cancel_event=cancel_event, progress=progress)
@@ -978,9 +979,21 @@ class DesktopService(WorkBox):
     @_serialized_storage
     def confirm_project_deliveries(self, project_ids, *, confirmed=False, cancel_event=None, progress=None) -> dict:
         """Copy and verify each project's work files before recording all deliveries."""
+        project_ids = self.db._validated_project_ids(project_ids)
+        self._guard_website_completed(project_ids)
         from workbox.storage.delivery_archive import ProjectDeliveryArchive
         return ProjectDeliveryArchive(self, self.workspaces).confirm_many(project_ids, confirmed=confirmed,
             cancel_event=cancel_event, progress=progress)
+
+    def _guard_website_completed(self, project_ids):
+        selection = tuple(pid for pid in project_ids if type(pid) is int and pid > 0)
+        if selection:
+            with self.db.connect() as connection:
+                if any(connection.execute('''SELECT 1 FROM original_site_active_projects o
+                        JOIN projects p ON p.id=o.active_project_id WHERE o.active_project_id=?
+                        AND o.website_completed_revision != '' AND o.website_completed_revision=o.revision
+                        AND p.status!='已交付' ''', (pid,)).fetchone() for pid in selection):
+                    raise ValueError('原站已完成；不能作为新的本机交付重复办理。')
 
     def preview_project_rename(self, project_id, name, merge_target_id=None, *, cancel_event=None, progress=None):
         return self.project_changes.preview(project_id, name, merge_target_id,

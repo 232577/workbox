@@ -84,8 +84,11 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         return {
             id: String(project.id), title: project.name, status: project.matStatus,
             owner: project.matOwnerName || project.matOwner,
+            ownerAccount: key(project.matOwner),
             updated: typeof project.lastOperatedAt === 'string' ? project.lastOperatedAt :
                 (typeof project.updatedAt === 'string' ? project.updatedAt : ''),
+            timestampUnavailable: [project.lastOperatedAt, project.updatedAt].every(
+                value => value == null || value === ''),
             batchId,
             batchName: text(batch?.namedProject?.batchName) || text(project.batchName),
             urgency: batch ? batch.urgency || batch.defaultUrgency :
@@ -204,7 +207,8 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         const rows = await projects(account);
         const batchById = batches(rows);
         if (operation === 'snapshot')
-            return {account, rows: rows.filter(row => owned(row, account)).map(row => data(row, batchById))};
+            return {account, completeRead: rows.length === new Set(rows.map(row => String(row.id))).size,
+                rows: rows.filter(row => owned(row, account)).map(row => data(row, batchById))};
         const before = target(rows, account, batchById);
         if (operation === 'target') return {account, target: before};
         if (before.status !== expected.status || before.owner !== expected.owner || before.updated !== expected.updated)

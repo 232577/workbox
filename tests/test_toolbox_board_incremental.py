@@ -1,5 +1,7 @@
 """Completed lane should keep unaffected project widgets during small changes."""
 
+import pytest
+
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
@@ -8,13 +10,14 @@ from workbox.desktop.theme import current_font_scale, set_font_scale
 from workbox.desktop.toolbox_board import ProjectBoard, _LANES
 
 
-def test_one_completed_project_keeps_the_other_cards_and_scroll():
+@pytest.mark.parametrize('new_status', ('已交付', '网页已完成'))
+def test_one_completed_project_keeps_the_other_cards_and_scroll(new_status):
     app = QApplication.instance() or QApplication([])
     board = ProjectBoard()
     board.resize(900, 500)
-    lane_name, (complete,) = _LANES[-1]
+    lane_name, _ = _LANES[-1]
     _, (ready,) = _LANES[1]
-    rows = [dict(id=i, name=f'Anonymous project {i:03}', status=complete)
+    rows = [dict(id=i, name=f'Anonymous project {i:03}', status='已交付' if i % 2 else '网页已完成')
             for i in range(1, 121)]
     rows.insert(0, dict(id=121, name='Newly completed', status=ready))
     try:
@@ -27,7 +30,7 @@ def test_one_completed_project_keeps_the_other_cards_and_scroll():
         assert anchor is not None
         original = lane.rows.copy()
         board.select(anchor[0], Qt.NoModifier)
-        rows[0]['status'] = complete
+        rows[0]['status'] = new_status
         board.update_projects(rows)
         app.processEvents()
         assert list(lane.rows) == [121, *original]
@@ -51,7 +54,7 @@ def test_ready_lane_delivery_keeps_previous_cards_and_compacts_only_the_gap():
     board = ProjectBoard()
     board.resize(1050, 520)
     _, (ready,) = _LANES[1]
-    _, (complete,) = _LANES[2]
+    complete = '已交付'
     rows = [dict(id=pid, name=f'Anonymous {pid}', status=ready,
                  original_batch_id=batch, original_batch_name=batch)
             for pid, batch in ((1, 'A'), (2, 'B'), (3, 'A'), (4, 'A'))]

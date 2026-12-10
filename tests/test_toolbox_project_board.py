@@ -40,6 +40,19 @@ def board_panel(tmp_path):
     app.processEvents()
 
 
+def test_website_completed_has_own_badge_and_no_delivery_button(board_panel):
+    panel, _ = board_panel
+    board = panel.project_board
+    project = dict(id=9999, name='网页完成的匿名项目', status='待交付', website_completed=True,
+                   batch_name='匿名批次')
+    board.update_projects([project])
+    assert 9999 not in board.lanes['待交付'].rows
+    lane = board.lanes['已完成']
+    assert 9999 not in lane.actions
+    assert '网页已完成' in lane.rows[9999].accessibleName()
+    assert not lane.rows[9999]._drag_enabled
+
+
 @pytest.mark.parametrize('width', [660, 904])
 @pytest.mark.parametrize('existing_notice', ['', '这是家已确认提交。匿名项目'])
 def test_delivery_queue_indicator_does_not_move_board(board_panel, monkeypatch, width, existing_notice):
