@@ -190,6 +190,7 @@ class FrozenProjectMergePair {
     std::uint64_t generation_{};
     std::vector<std::string> taskIds_;
     std::vector<NormalizedProjectNameCandidate> candidates_;
+    std::string registeredEvidence_; // Private, bounded snapshot; never written to a receipt or log.
 };
 
 // The source is opened read-only. Edits apply to this process's private snapshot.

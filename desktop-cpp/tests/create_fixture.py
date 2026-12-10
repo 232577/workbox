@@ -138,6 +138,10 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
     with TemporaryDirectory(prefix="workbox-cpp-") as folder:
         source = Path(folder) / "匿名项目.db"
         create_fixture(source, extra_projects)
+        if verify_native_save:
+            from workbox.storage.workspace_manager import SCHEMA as material_schema
+            with closing(sqlite3.connect(source)) as db, db:
+                db.executescript(material_schema)
         incompatible = Path(folder) / "incompatible.db"
         with closing(sqlite3.connect(incompatible)) as db:
             db.execute("PRAGMA user_version=1")
@@ -179,6 +183,8 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             verify_round_trip(source)
             verify_archive_round_trip(source)
             exercise_receipt_contract(executable, source.parent)
+            if sys.platform == "win32":
+                exercise_merge_evidence(executable, source)
             exercise_export_codes(executable, source.parent)
             exercise_zip_preflight_contract(executable, source.parent)
         if verify_native_save or verify_original_groups:
@@ -248,6 +254,50 @@ def exercise_site_board_refresh(executable: Path, folder: Path) -> None:
     before = sha256(source.read_bytes()).digest()
     subprocess.run([str(executable), "--site-scope-refresh-probe", str(source)], check=True)
     assert sha256(source.read_bytes()).digest() == before
+
+
+def exercise_merge_evidence(executable: Path, source: Path) -> None:
+    from workbox.storage.delivery_archive import SCHEMA as archive_schema
+    baseline = source.with_name("merge-registered.db")
+    changed = source.with_name("merge-changed.db")
+    with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(baseline)) as db, db:
+        src.backup(db)
+        db.executescript(archive_schema)
+        db.execute("INSERT INTO projects(id,message_id,batch_id,name,status) VALUES(900001,1,1,'past','待开发')")
+        db.execute("""INSERT INTO project_merges(source_id,target_id,operation_id,snapshot_json)
+                      VALUES(900001,2,'qa-evidence-merge','{}')""")
+        db.execute("""INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns)
+                      VALUES(900001,'incoming','managed',?,17,?,0)""", ("anonymous.docx\x00old", "a" * 64))
+        db.execute("""INSERT INTO zips(id,project_id,path,filename,size,sha256,mtime_ns)
+                      VALUES(9,3,'anonymous','anonymous.zip',17,?,0)""", ("c"*64,))
+        db.execute("""INSERT INTO delivery_events(project_id,project_name,batch_name,kind,archive_path)
+                      VALUES(3,'anonymous','anonymous','manual-files','anon.zip')""")
+        db.execute("""INSERT INTO project_delivery_archives(project_id,path,source_root,signature,manifest)
+                      VALUES(3,'anon.zip','qa',?,'[]')""", ("f"*64,))
+    for operation, matches in [
+        ("UPDATE original_site_bindings SET revision='new-revision' WHERE account_username='fixture-material' AND task_id='202'", False),
+        ("UPDATE original_site_bindings SET available=0 WHERE account_username='fixture-material' AND task_id='202'", False),
+        ("INSERT INTO site_task_project_links(task_id,project_id) VALUES('202',3)", False),
+        ("UPDATE original_site_bindings SET revision='unrelated-revision' WHERE task_id='204'", True),
+        ("UPDATE work_files SET sha256=replace(sha256,'a','b') WHERE project_id=900001", False),
+        ("UPDATE work_files SET project_id=3 WHERE project_id=900001", False),
+        ("INSERT INTO delivery_event_actions(event_id,voided,reason) SELECT id,1,'QA' FROM delivery_events WHERE project_id=3", False),
+        ("UPDATE work_files SET filename='anonymous.docx'||char(0)||'new' WHERE project_id=900001", False),
+        ("UPDATE zips SET sha256=replace(sha256,'c','d') WHERE id=9", False),
+        ("UPDATE project_delivery_archives SET signature=replace(signature,'f','e') WHERE project_id=3", False),
+        ("UPDATE work_files SET filename=printf('%070000d',1) WHERE project_id=900001", False),
+        ("INSERT INTO project_delivery_count_actions(project_id,included) VALUES(900001,0)", False),
+        ("INSERT INTO original_site_bindings(account_username,task_id,project_id,title,revision,stage) VALUES('other','900001',900001,'anon','1','进行中')", False),
+        ("DROP TABLE work_files", False),
+        ("UPDATE zips SET sha256=replace(sha256,'a','b') WHERE project_id=4", True),
+    ]:
+        with closing(sqlite3.connect(baseline)) as src, closing(sqlite3.connect(changed)) as dst, dst:
+            src.backup(dst)
+            dst.execute(operation)
+        before = [sha256(p.read_bytes()).digest() for p in (baseline, changed)]
+        subprocess.run([str(executable), "--merge-evidence", str(baseline), str(changed),
+                        "same" if matches else "changed"], check=True)
+        assert before == [sha256(p.read_bytes()).digest() for p in (baseline, changed)]
 
 
 def exercise_registered_materials(executable: Path, folder: Path) -> None:

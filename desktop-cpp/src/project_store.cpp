@@ -188,6 +188,24 @@ public:
         return sqlite3_column_int64(statement_.get(), column);
     }
 
+    void appendEvidenceRow(std::string& out) const {
+        out += 'R';
+        for (int col=0; col<sqlite3_column_count(statement_.get()); ++col) {
+            const auto type=sqlite3_column_type(statement_.get(), col);
+            if (type==SQLITE_NULL) { out += 'N'; continue; }
+            if (type!=SQLITE_INTEGER && type!=SQLITE_TEXT)
+                throw std::runtime_error("Unsupported evidence type.");
+            const auto* p=sqlite3_column_text(statement_.get(), col);
+            const auto n=sqlite3_column_bytes(statement_.get(), col);
+            if (!p || n>65536 || out.size()+static_cast<size_t>(n)>4*1024*1024)
+                throw std::runtime_error("Evidence exceeds preview limit.");
+            out += type==SQLITE_INTEGER ? 'I' : 'T';
+            out += std::to_string(n);
+            out += ':';
+            out.append(reinterpret_cast<const char*>(p), n);
+        }
+    }
+
 private:
     struct Finalize {
         void operator()(sqlite3_stmt* statement) const noexcept { sqlite3_finalize(statement); }
@@ -1175,6 +1193,68 @@ std::optional<ProjectNamePreview> ProjectStore::previewNormalizedProjectName(
     return preview;
 }
 
+// Reverse the immutable merge links from the two verified live roots only. Keep the
+// canonical root AND physical owner, including for shared ZIPs and historical files.
+static std::string registeredMergeEvidence(sqlite3* db, std::int64_t source, std::int64_t target,
+                                           const SiteBoardScope& scope) {
+    constexpr auto family = R"sql(WITH RECURSIVE f(root,id) AS (
+        SELECT ?1,?1 UNION SELECT ?2,?2 UNION
+        SELECT f.root,m.source_id FROM f JOIN project_merges m ON m.target_id=f.id LIMIT 4097)
+        )sql";
+    std::string evidence;
+    size_t rowCount=0;
+    auto capture=[&](const char* sql) {
+        Statement rows(db,std::string(family)+sql+" LIMIT 4097");
+        rows.bind(1,source); rows.bind(2,target);
+        evidence += 'S';
+        while (rows.next()) {
+            if (++rowCount>4096) throw std::runtime_error("Too many records to confirm.");
+            rows.appendEvidenceRow(evidence);
+        }
+    };
+    capture("SELECT root,id FROM f ORDER BY root,id");
+    const auto tasks=exportScopeTasks(scope);
+    Statement bindings(db,std::string(family)+
+        "SELECT b.account_username,b.task_id,f.root,b.project_id,b.title,b.revision,b.stage,b.round,"
+        "b.return_revision,b.available,b.source_batch_id,b.source_batch_name,b.source_urgency "
+        "FROM f JOIN original_site_bindings b ON b.project_id=f.id ORDER BY f.root,b.project_id LIMIT 4097");
+    bindings.bind(1,source); bindings.bind(2,target);
+    evidence += 'S';
+    while (bindings.next()) {
+        if (++rowCount>4096 || bindings.text(0)!=scope.account ||
+            !std::binary_search(tasks.begin(),tasks.end(),bindings.text(1)))
+            throw std::runtime_error("Unverified historical project owner.");
+        bindings.appendEvidenceRow(evidence);
+    }
+    capture("SELECT f.root,l.project_id,l.task_id FROM f JOIN site_task_project_links l "
+            "ON l.project_id=f.id ORDER BY f.root,l.project_id,l.task_id");
+    capture("SELECT f.root,w.id,w.project_id,w.source_path,w.path,w.filename,w.size,w.sha256,w.mtime_ns,w.created_at "
+            "FROM f JOIN work_files w ON w.project_id=f.id ORDER BY f.root,w.id");
+    capture("SELECT f.root,f.id,z.id,z.project_id,z.path,z.filename,z.size,z.sha256,z.mtime_ns,z.created_at "
+            "FROM f JOIN zip_project_links l ON l.project_id=f.id "
+            "JOIN zips z ON z.id=l.zip_id ORDER BY f.root,f.id,z.id");
+    capture("SELECT f.root,e.id,e.project_id,e.project_name,e.batch_name,e.kind,e.zip_id,e.archive_path,"
+            "e.archive_signature,e.occurred_at,e.legacy_source_key FROM f JOIN delivery_events e "
+            "ON e.project_id=f.id ORDER BY f.root,e.id");
+    capture("SELECT f.root,a.* FROM f JOIN delivery_events e ON e.project_id=f.id "
+            "JOIN delivery_event_actions a ON a.event_id=e.id ORDER BY f.root,a.id");
+    capture("SELECT f.root,a.* FROM f JOIN project_delivery_count_actions a ON a.project_id=f.id ORDER BY f.root,a.id");
+    capture("SELECT f.root,m.* FROM f JOIN project_delivery_history_markers m ON m.project_id=f.id ORDER BY f.root,m.id");
+    // Archive and document-history tables are created lazily by the Python modules.
+    auto optional=[&](const char* name,const char* sql) {
+        Statement table(db,"SELECT type FROM sqlite_master WHERE name=?");
+        table.bind(1,name);
+        if (!table.next()) { evidence += 'A'; return; }
+        if (table.text(0)!="table") throw std::runtime_error("Unexpected evidence schema.");
+        capture(sql);
+    };
+    optional("project_delivery_archives","SELECT f.root,a.* FROM f JOIN project_delivery_archives a "
+             "ON a.project_id=f.id ORDER BY f.root,a.id");
+    optional("work_file_supersessions","SELECT f.root,s.* FROM f JOIN work_files w ON w.project_id=f.id "
+             "JOIN work_file_supersessions s ON s.old_file_id=w.id ORDER BY f.root,s.old_file_id");
+    return evidence;
+}
+
 std::optional<FrozenProjectMergePair> ProjectStore::freezeProjectMergePair(
     std::int64_t sourceId, std::int64_t targetId, std::string_view name, const SiteBoardScope& scope) const {
     if (!scope.complete || scope.account.empty() || !scope.sessionGeneration.value_or(0) ||
@@ -1205,6 +1285,7 @@ std::optional<FrozenProjectMergePair> ProjectStore::freezeProjectMergePair(
         pair.taskIds_ = exportScopeTasks(scope);
         pair.proposedName_ = name;
         pair.candidates_ = preview->candidates;
+        pair.registeredEvidence_ = registeredMergeEvidence(db,sourceId,targetId,scope);
         return pair;
     } catch (const std::runtime_error&) {
         return std::nullopt;
@@ -1217,7 +1298,7 @@ bool ProjectStore::recheckProjectMergePair(
         scope.sessionGeneration != pair.generation_ || exportScopeTasks(scope) != pair.taskIds_) return false;
     const auto current = freezeProjectMergePair(pair.source_.id, pair.target_.id, pair.proposedName_, scope);
     return current && current->source_ == pair.source_ && current->target_ == pair.target_ &&
-        current->candidates_ == pair.candidates_;
+        current->candidates_ == pair.candidates_ && current->registeredEvidence_ == pair.registeredEvidence_;
 }
 
 ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,

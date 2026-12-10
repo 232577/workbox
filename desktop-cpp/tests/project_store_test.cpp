@@ -692,6 +692,16 @@ int main(int argc, char* argv[]) {
     }
 #endif
     try {
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--merge-evidence") {
+            const ProjectStore original(argv[2]), refreshed(argv[3]);
+            const std::array<std::string_view, 1> tasks{"202"};
+            const workbox::prototype::SiteBoardScope scope{"fixture-material", true, tasks, 9};
+            const auto pair = original.freezeProjectMergePair(2, 3, "匿名测试待交件", scope);
+            check(pair && original.recheckProjectMergePair(*pair, scope), "Baseline must be ready.");
+            check(refreshed.recheckProjectMergePair(*pair, scope) == (std::filesystem::path(argv[4]) == "same"),
+                  "Canonical registered material or delivery evidence changed without invalidating preview.");
+            return 0;
+        }
         if (argc == 5 && std::filesystem::path(argv[1]) == "--zip-preflight-contract") {
             checkZipPreflight(argv[2], argv[3], std::filesystem::path(argv[4]).string());
             return 0;
