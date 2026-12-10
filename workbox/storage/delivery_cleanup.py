@@ -43,11 +43,16 @@ def release_verified_working_copy(source, archived, expected_identity, row, *, c
             expected = row["sha256"], row["size"]
             if hash_stream(backup.stream) != expected or hash_stream(working.stream) != expected:
                 return "retained"
+            def remove_checked():
+                if (identity(source.stat()) != expected_identity or identity(os.fstat(working.stream.fileno())) != expected_identity
+                        or identity(archived.stat()) != identity(saved)):
+                    raise ValueError("Material identity changed before releasing working copy")
+                working.remove_after_verified_commit()
             if commit_removal is not None:
-                if not commit_removal(working.remove_after_verified_commit):
+                if not commit_removal(remove_checked):
                     return "retained"
             else:
-                working.remove_after_verified_commit()
+                remove_checked()
         return "released"
     except (OSError, ValueError, RuntimeError):
         return "retained"

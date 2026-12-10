@@ -137,3 +137,45 @@ DesktopService(sys.argv[1]).confirm_delivery(int(sys.argv[2]), confirmed=True)
     assert retried["duplicate"] and retried["working_copy_cleanup"]["absent"] == 1
     assert (Path(retried["archive"]["path"]) / source.name).read_bytes() == source.read_bytes()
     assert len(fresh.db.delivery_events_for_project(entry["project_id"])) == 1
+
+def test_operator_undo_restores_cleaned_copy_but_never_overwrites_replacement(tmp_path):
+    from workbox.desktop.desktop_service import DesktopService
+    service = DesktopService(tmp_path / "data" / "workbox.db")
+    incoming = tmp_path / "Anonymous.docx"
+    incoming.write_bytes(b"undo")
+    doc = service.receive_path(incoming)["file"]
+    result = service.confirm_delivery(doc["project_id"], confirmed=True)
+    working = Path(doc["path"])
+    assert not working.exists()
+    undone = service.set_delivery_events_voided([result["event_id"]], voided=True, confirmed=True)
+    assert undone["reset_project_ids"] == [doc["project_id"]]
+    assert working.read_bytes() == b"undo"
+    again = service.confirm_delivery(doc["project_id"], confirmed=True)
+    working.write_bytes(b"new unregistered draft")
+    service.set_delivery_events_voided([again["event_id"]], voided=True, confirmed=True)
+    assert working.read_bytes() == b"new unregistered draft"
+
+
+def test_unavailable_compression_and_postcommit_errors_keep_delivery_successful(tmp_path, monkeypatch):
+    from workbox.desktop.desktop_controller import FloatingController
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.storage.delivery_archive import ProjectDeliveryArchive
+    import workbox.storage.delivery_cleanup as cleanup
+    service = DesktopService(tmp_path / "data" / "workbox.db")
+    source = tmp_path / "Anonymous.docx"
+    source.write_bytes(b"retained")
+    doc = service.receive_path(source)["file"]
+    with monkeypatch.context() as m:
+        def unsupported(unused):
+            raise OSError("compression is not supported on this volume")
+        m.setattr(cleanup, "_compress_once", unsupported)
+        first = service.confirm_delivery(doc["project_id"], confirmed=True)
+    assert first["working_copy_cleanup"]["retained"] == 1 and FloatingController._cleanup_warning(first)
+    with monkeypatch.context() as m:
+        def unavailable(self, archive_id):
+            raise RuntimeError("journal temporarily unavailable")
+        m.setattr(ProjectDeliveryArchive, "retry_cleanup", unavailable)
+        second = service.confirm_delivery(doc["project_id"], confirmed=True)
+    assert second["event_id"] == first["event_id"] and second["working_copy_cleanup"]["deferred"]
+    assert FloatingController._cleanup_warning(second) and Path(doc["path"]).read_bytes() == b"retained"
+    assert len(service.db.delivery_events_for_project(doc["project_id"])) == 1

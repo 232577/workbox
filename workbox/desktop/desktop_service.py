@@ -987,6 +987,19 @@ class DesktopService(WorkBox):
         result['working_copy_cleanup'] = [archive.cleanup_after_commit(i) for i in result.pop('archive_ids')]
         return result
 
+    @_serialized_storage
+    def set_delivery_events_voided(self, event_ids, *, voided, confirmed=False, reason=''):
+        if voided and confirmed:
+            from workbox.storage.delivery_archive import ProjectDeliveryArchive
+            self.db.set_delivery_events_voided(event_ids, voided=voided, confirmed=False, reason=reason)
+            with self.db.connect() as connection:
+                marks = ','.join('?' for _ in set(event_ids))
+                if connection.execute(f'SELECT COUNT(*) FROM delivery_events WHERE id IN ({marks})',
+                                      tuple(set(event_ids))).fetchone()[0] != len(set(event_ids)):
+                    raise ValueError("Unknown delivery event")
+            ProjectDeliveryArchive(self, self.workspaces).restore_before_event_undo(event_ids)
+        return self.db.set_delivery_events_voided(event_ids, voided=voided, confirmed=confirmed, reason=reason)
+
     def preview_project_rename(self, project_id, name, merge_target_id=None, *, cancel_event=None, progress=None):
         return self.project_changes.preview(project_id, name, merge_target_id,
                                             cancel_event=cancel_event, progress=progress)

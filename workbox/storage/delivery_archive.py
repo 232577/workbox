@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS project_delivery_archives (
 );
 CREATE INDEX IF NOT EXISTS idx_material_archive_project_signature
     ON project_delivery_archives(project_id,signature);
+CREATE TABLE IF NOT EXISTS project_delivery_cleanup_origins (
+    archive_id INTEGER PRIMARY KEY REFERENCES project_delivery_archives(id)
+);
 CREATE TABLE IF NOT EXISTS project_delivery_cleanup (
     archive_id INTEGER PRIMARY KEY REFERENCES project_delivery_archives(id),
     identities TEXT NOT NULL
@@ -344,6 +347,7 @@ class ProjectDeliveryArchive:
                         reused=prepared.existing_id is not None)
         event_id = self.db._complete_file_delivery(connection, project_id, verified)
         if self.release_working_copies:
+            connection.execute('INSERT OR IGNORE INTO project_delivery_cleanup_origins VALUES (?)', (archive_id,))
             connection.execute('INSERT OR REPLACE INTO project_delivery_cleanup VALUES (?,?)',
                                (archive_id, _serialized(prepared.original[1])))
         cancelled(cancel_event)
@@ -501,6 +505,38 @@ class ProjectDeliveryArchive:
                     status = 'retained'
             counts[status] += 1
         return counts
+
+    def restore_before_event_undo(self, event_ids):
+        """Only a current desktop delivery with the release policy can rehydrate missing materials."""
+        with self.db.connect() as connection:
+            event_ids = sorted(set(event_ids))
+            marks = ','.join('?' for _ in event_ids)
+            rows = connection.execute(f"""SELECT DISTINCT a.* FROM projects p
+                JOIN delivery_events e ON e.project_id=p.id AND p.delivered_at=e.occurred_at
+                JOIN project_delivery_archives a ON a.project_id=p.id AND a.path=e.archive_path
+                    AND a.signature=e.archive_signature
+                JOIN project_delivery_cleanup_origins o ON o.archive_id=a.id
+                WHERE p.status=? AND p.delivered_zip_id IS NULL AND e.kind='manual-files'
+                AND e.id=(SELECT MAX(d.id) FROM delivery_events d WHERE d.project_id=p.id)
+                AND p.id IN (SELECT v.project_id FROM delivery_events v WHERE v.id IN ({marks})
+                    AND COALESCE((SELECT x.voided FROM delivery_event_actions x WHERE x.event_id=v.id
+                        ORDER BY x.id DESC LIMIT 1),0)=0)""", ('已交付', *event_ids)).fetchall()
+        for row in rows:
+            root, excluded, archive_root = self._source(self.service, self.workspaces, row['project_id'])
+            target, manifest = plain_path(row['path']), json.loads(row['manifest'])
+            if (root != plain_path(row['source_root']) or target == archive_root or not target.is_relative_to(archive_root)
+                    or material_archive_signature(manifest) != row['signature']):
+                raise ValueError("Cannot safely restore archived working files; delivery was not revoked")
+            with ExitStack() as leases:
+                self._hold_verified_archive(leases, target, manifest)
+                for item in manifest:
+                    source, destination = plain_path(target / item['path']), plain_path(root / item['path'])
+                    if (not source.is_relative_to(target) or not destination.is_relative_to(root)
+                            or any(destination.is_relative_to(other) for other in excluded)):
+                        raise ValueError("Archive member path is outside the registered project")
+                    if not destination.exists():
+                        copy_verified(source, destination, expected_named_streams=item.get('streams', {}))
+        # Successful restores are safe even if a later action fails: the immutable archive is unchanged.
 
     def cleanup_after_commit(self, archive_id):
         try:
