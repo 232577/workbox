@@ -304,9 +304,14 @@ class OriginalSiteProjects:
                 project_id = row['project_id'] if row else new_projects.get(task_id)
                 if project_id is None:
                     continue
+                # A newer, verified active rename keeps the same account/task binding.
+                # A renamed completion or reopen still cannot change completion evidence.
+                active_rename = (row is not None and not row['website_completed_revision']
+                                 and bool(task.website_observed_at)
+                                 and task.stage in MATERIAL_PREPARATION_STAGES)
                 verified = (task.website_verified_revision == task.revision
                             and (row is None or (row['active_project_id'] is not None
-                                                and row['title'] == task.title)))
+                                                and (row['title'] == task.title or active_rename))))
                 if verified and not task.website_observed_at and (
                         task.stage is not Stage.COMPLETED or (row and row['website_observed_at'])):
                     continue  # Unordered completion cannot replace an ordered website observation.
@@ -316,7 +321,7 @@ class OriginalSiteProjects:
                 if (row and verified and row['website_observed_at'] and
                         (task.website_observed_at < row['website_observed_at'] or
                          (task.website_observed_at == row['website_observed_at'] and
-                          (task.stage.value, task.revision) != (row['stage'], row['revision'])))):
+                          (task.stage.value, task.revision, task.title) != (row['stage'], row['revision'], row['title'])))):
                     continue  # A delayed observation cannot invert a newer verified transition.
                 if row and (row['website_observed_at'] or row['website_completed_revision']) and not (verified and (
                         task.stage is Stage.COMPLETED or task.stage in MATERIAL_PREPARATION_STAGES)):

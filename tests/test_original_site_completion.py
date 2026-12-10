@@ -130,3 +130,30 @@ def test_first_verified_import_orders_late_completion_even_across_restart(tmp_pa
     recovered.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
     assert rows(recovered).keys() == initial.keys()
     assert not next(iter(rows(recovered).values()))['website_completed']
+
+
+def test_ordered_active_rename_preserves_binding_and_rejects_delayed_name(linked):
+    svc, account, task, pid = linked
+    workspace = svc.workspaces.get_workspace(pid)['path']
+    original = observed(task, Stage.READY)
+    svc.sync_personal_site_snapshot(Snapshot(account, (original,)))
+
+    renamed = replace(task, title='Renamed anonymous project', revision='rev-56')
+    fresh = observed(renamed, Stage.READY, website_observed_at='2026-12-09T08:00:00.000000+00:00')
+    concurrent = replace(fresh, title='Conflicting anonymous title')
+    for item in (fresh, original, concurrent):
+        svc.sync_personal_site_snapshot(Snapshot(account, (item,)))
+        assert OriginalSiteProjects(svc.db, svc.workspaces).binding_for_task(account, fresh) == pid
+        assert rows(svc).keys() == {pid}
+        assert not rows(svc)[pid]['website_completed']
+        assert svc.workspaces.get_workspace(pid)['path'] == workspace
+
+
+def test_renamed_active_row_cannot_retract_verified_completion(linked):
+    svc, account, task, pid = linked
+    complete = observed(task)
+    svc.sync_personal_site_snapshot(Snapshot(account, (complete,)))
+    renamed = observed(replace(task, title='Unmatched anonymous title', revision='rev-56'), Stage.READY)
+    svc.sync_personal_site_snapshot(Snapshot(account, (renamed,)))
+    assert rows(svc)[pid]['website_completed']
+    assert rows(svc).keys() == {pid}
