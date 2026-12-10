@@ -185,6 +185,8 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             exercise_receipt_contract(executable, source.parent)
             if sys.platform == "win32":
                 exercise_merge_evidence(executable, source)
+                if sys.platform == "win32":
+                    exercise_merge_file_evidence(executable, source)
             exercise_export_codes(executable, source.parent)
             exercise_zip_preflight_contract(executable, source.parent)
         if verify_native_save or verify_original_groups:
@@ -254,6 +256,37 @@ def exercise_site_board_refresh(executable: Path, folder: Path) -> None:
     before = sha256(source.read_bytes()).digest()
     subprocess.run([str(executable), "--site-scope-refresh-probe", str(source)], check=True)
     assert sha256(source.read_bytes()).digest() == before
+
+
+def exercise_merge_file_evidence(executable: Path, source: Path) -> None:
+    fixture = source.with_name("merge-physical.db")
+    work = fixture.with_name("merge-material")
+    with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(fixture)) as db, db:
+        src.backup(db)
+        for owner in (2, 3, 4):
+            folder = work / str(owner)
+            folder.mkdir(parents=True)
+            path = folder / "anonymous.docx"
+            path.write_bytes(b"original")
+            db.execute("INSERT INTO project_workspaces VALUES(?,?,?,1)", (owner, str(folder), str(work)))
+            db.execute("""INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns)
+                VALUES(?,?,?,?,?,?,0)""", (owner, "anonymous-incoming", str(path), path.name, 8,
+                                          sha256(b"original").hexdigest()))
+    unchanged = sha256(fixture.read_bytes()).digest()
+
+    def expect(result, authorized_root=work):
+        subprocess.run([str(executable), "--merge-file-evidence", str(fixture), str(authorized_root), result], check=True)
+        assert sha256(fixture.read_bytes()).digest() == unchanged
+
+    expect("same")
+    expect("changed", work / "4")
+    (work / "4" / "anonymous.docx").write_bytes(b"replaced")
+    expect("same")
+    selected = work / "2" / "anonymous.docx"
+    selected.write_bytes(b"replaced")
+    expect("changed")
+    selected.unlink()
+    expect("changed")
 
 
 def exercise_merge_evidence(executable: Path, source: Path) -> None:

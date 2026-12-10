@@ -692,6 +692,17 @@ int main(int argc, char* argv[]) {
     }
 #endif
     try {
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--merge-file-evidence") {
+            const ProjectStore store(argv[2]);
+            const std::array<std::string_view, 1> tasks{"202"};
+            const workbox::prototype::SiteBoardScope scope{"fixture-material", true, tasks, 9};
+            const auto pair = store.freezeProjectMergePair(2, 3, "匿名测试待交件", scope);
+            check(pair && store.recheckProjectMergePair(*pair, scope), "Database-only evidence must be unchanged.");
+            check(store.verifyRegisteredMergeWorkFiles(*pair, scope, argv[3]) ==
+                      (std::filesystem::path(argv[4]) == "same"),
+                  "Physical file verification did not match the expected result.");
+            return 0;
+        }
         if (argc == 5 && std::filesystem::path(argv[1]) == "--merge-evidence") {
             const ProjectStore original(argv[2]), refreshed(argv[3]);
             const std::array<std::string_view, 1> tasks{"202"};

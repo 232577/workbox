@@ -50,16 +50,16 @@ bool validLocalPath(const std::filesystem::path& path)
     return true;
 }
 
-FileCheck checkCandidate(const std::filesystem::path& root, const std::filesystem::path& file, std::int64_t bytes)
+bool strictLocalChild(const std::filesystem::path& root, const std::filesystem::path& file)
 {
-    if (!validLocalPath(root) || !validLocalPath(file) || bytes <= 0) return FileCheck::unsafe;
+    if (!validLocalPath(root) || !validLocalPath(file)) return false;
     const auto [remainingRoot, remainingFile] = std::mismatch(root.begin(), root.end(), file.begin(), file.end());
-    if (remainingRoot != root.end() || remainingFile == file.end()) return FileCheck::unsafe;
-    auto suffix = file.extension().string();
-    std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](char c) {
-        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-    });
-    if (suffix != ".zip") return FileCheck::unsafe;
+    return remainingRoot == root.end() && remainingFile != file.end();
+}
+
+FileCheck checkScopedFile(const std::filesystem::path& root, const std::filesystem::path& file, std::int64_t bytes)
+{
+    if (bytes <= 0 || !strictLocalChild(root,file)) return FileCheck::unsafe;
     std::filesystem::path current = file.root_path();
     const auto parts = file.relative_path();
     for (auto i = parts.begin(); i != parts.end(); ++i) {
@@ -84,6 +84,16 @@ FileCheck checkCandidate(const std::filesystem::path& root, const std::filesyste
     std::error_code sizeError;
     const auto size = std::filesystem::file_size(file, sizeError);
     return !sizeError && size == static_cast<std::uintmax_t>(bytes) ? FileCheck::regular : FileCheck::unsafe;
+}
+
+FileCheck checkCandidate(const std::filesystem::path& root, const std::filesystem::path& file, std::int64_t bytes)
+{
+    if (!validLocalPath(file)) return FileCheck::unsafe;
+    auto suffix = file.extension().string();
+    std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    });
+    return suffix == ".zip" ? checkScopedFile(root,file,bytes) : FileCheck::unsafe;
 }
 
 // Keep local creation-batch totals separate from result filters and any original-site batch.
@@ -1250,6 +1260,8 @@ static std::string registeredMergeEvidence(sqlite3* db, std::int64_t source, std
     };
     optional("project_delivery_archives","SELECT f.root,a.* FROM f JOIN project_delivery_archives a "
              "ON a.project_id=f.id ORDER BY f.root,a.id");
+    optional("project_workspaces","SELECT f.root,w.project_id,w.path,w.group_path,w.batch_id FROM f "
+             "JOIN project_workspaces w ON w.project_id=f.id ORDER BY f.root,w.project_id");
     optional("work_file_supersessions","SELECT f.root,s.* FROM f JOIN work_files w ON w.project_id=f.id "
              "JOIN work_file_supersessions s ON s.old_file_id=w.id ORDER BY f.root,s.old_file_id");
     return evidence;
@@ -1299,6 +1311,40 @@ bool ProjectStore::recheckProjectMergePair(
     const auto current = freezeProjectMergePair(pair.source_.id, pair.target_.id, pair.proposedName_, scope);
     return current && current->source_ == pair.source_ && current->target_ == pair.target_ &&
         current->candidates_ == pair.candidates_ && current->registeredEvidence_ == pair.registeredEvidence_;
+}
+
+bool ProjectStore::verifyRegisteredMergeWorkFiles(
+    const FrozenProjectMergePair& pair, const SiteBoardScope& scope,
+    const std::filesystem::path& allowedRoot, std::stop_token stop) const {
+    if (stop.stop_requested() || !validLocalPath(allowedRoot) || !recheckProjectMergePair(pair, scope)) return false;
+    try {
+        {
+            auto* db = connection_.get();
+            const ReadSnapshot snapshot(db);
+            Statement rows(db, R"sql(
+                SELECT p.path,w.path,w.size,w.sha256 FROM work_files w
+                LEFT JOIN project_workspaces p ON p.project_id=w.project_id
+                WHERE w.project_id IN (?,?) ORDER BY w.id LIMIT 4097
+            )sql");
+            rows.bind(1,pair.source_.id);
+            rows.bind(2,pair.target_.id);
+            std::size_t count = 0;
+            while (rows.next()) {
+                if (stop.stop_requested() || ++count > 4096) return false;
+                const auto workspace = std::filesystem::u8path(rows.text(0));
+                const auto file = std::filesystem::u8path(rows.text(1));
+                const auto bytes = rows.integer(2);
+                // The existing native handle verifier checks opaque bytes; ZIP
+                // extension gating remains at the ZIP-specific caller.
+                if (!strictLocalChild(allowedRoot, workspace) ||
+                    checkScopedFile(workspace,file,bytes) != FileCheck::regular ||
+                    !matchesRecordedZipBytes(file,bytes,rows.text(3),stop)) return false;
+            }
+        }
+        return !stop.stop_requested() && recheckProjectMergePair(pair, scope);
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,

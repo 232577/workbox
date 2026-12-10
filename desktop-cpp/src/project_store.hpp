@@ -214,6 +214,10 @@ public:
     std::optional<FrozenProjectMergePair> freezeProjectMergePair(
         std::int64_t sourceId, std::int64_t targetId, std::string_view name, const SiteBoardScope& scope) const;
     bool recheckProjectMergePair(const FrozenProjectMergePair& pair, const SiteBoardScope& scope) const;
+    // Explicit read-only check of selected projects' registered working files.
+    // This does not validate histories, archives, destination conflicts, or authorize a merge.
+    bool verifyRegisteredMergeWorkFiles(const FrozenProjectMergePair& pair, const SiteBoardScope& scope,
+                                        const std::filesystem::path& allowedRoot, std::stop_token stop = {}) const;
 
     // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
     std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;
