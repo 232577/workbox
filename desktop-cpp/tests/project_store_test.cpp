@@ -701,6 +701,11 @@ int main(int argc, char* argv[]) {
             check(store.verifyRegisteredMergeWorkFiles(*pair, scope, argv[3]) ==
                       (std::filesystem::path(argv[4]) == "same"),
                   "Physical file verification did not match the expected result.");
+            if (std::filesystem::path(argv[4]) == "same") {
+                const auto volume = std::filesystem::path(argv[3]).root_path();
+                check(!store.verifyRegisteredMergeWorkFiles(*pair, scope, volume),
+                      "A whole volume is not an authorized materials directory.");
+            }
             return 0;
         }
         if (argc == 5 && std::filesystem::path(argv[1]) == "--merge-evidence") {

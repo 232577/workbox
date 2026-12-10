@@ -1337,7 +1337,8 @@ bool ProjectStore::recheckProjectMergePair(
 bool ProjectStore::verifyRegisteredMergeWorkFiles(
     const FrozenProjectMergePair& pair, const SiteBoardScope& scope,
     const std::filesystem::path& allowedRoot, std::stop_token stop) const {
-    if (stop.stop_requested() || !validLocalPath(allowedRoot) || !recheckProjectMergePair(pair, scope)) return false;
+    if (stop.stop_requested() || !validLocalPath(allowedRoot) || !allowedRoot.has_relative_path() ||
+        !recheckProjectMergePair(pair, scope)) return false;
     try {
         {
             auto* db = connection_.get();
