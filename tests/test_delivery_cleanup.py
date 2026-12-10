@@ -156,6 +156,29 @@ def test_operator_undo_restores_cleaned_copy_but_never_overwrites_replacement(tm
     assert working.read_bytes() == b"new unregistered draft"
 
 
+def test_stat_without_windows_file_attributes_retains_working_copy(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import workbox.storage.delivery_cleanup as cleanup
+
+    source = tmp_path / "working.txt"
+    archived = tmp_path / "archived.txt"
+    source.write_bytes(b"retained")
+    archived.write_bytes(source.read_bytes())
+    before = identity(source.stat())
+
+    class UnsupportedArchive:
+        def stat(self):
+            native = archived.stat()
+            return SimpleNamespace(st_nlink=1, st_ino=native.st_ino, st_dev=native.st_dev)
+
+        def __fspath__(self):
+            return str(archived)
+
+    monkeypatch.setattr(cleanup, "plain_path", lambda path: UnsupportedArchive() if path == archived else path)
+    assert cleanup.release_verified_working_copy(source, archived, before, {}) == "retained"
+    assert source.read_bytes() == archived.read_bytes() == b"retained"
+
+
 def test_unavailable_compression_and_postcommit_errors_keep_delivery_successful(tmp_path, monkeypatch):
     from workbox.desktop.desktop_controller import FloatingController
     from workbox.desktop.desktop_service import DesktopService

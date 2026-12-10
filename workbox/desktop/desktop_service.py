@@ -970,6 +970,7 @@ class DesktopService(WorkBox):
         from workbox.storage.delivery_archive import ProjectDeliveryArchive
         with self.archive._lock:
             self.assert_storage_ready()
+            self._guard_website_completed((project_id,))
             if zip_id is not None:
                 return super().confirm_delivery(project_id, zip_id, confirmed=confirmed,
                     cancel_event=cancel_event, progress=progress)
@@ -982,6 +983,8 @@ class DesktopService(WorkBox):
         from workbox.storage.delivery_archive import ProjectDeliveryArchive
         with self.archive._lock:
             self.assert_storage_ready()
+            project_ids = self.db._validated_project_ids(project_ids)
+            self._guard_website_completed(project_ids)
             archive = ProjectDeliveryArchive(self, self.workspaces, release_working_copies=True)
             result = archive.confirm_many(project_ids, confirmed=confirmed, cancel_event=cancel_event, progress=progress)
         result['working_copy_cleanup'] = [archive.cleanup_after_commit(i) for i in result.pop('archive_ids')]
@@ -999,6 +1002,16 @@ class DesktopService(WorkBox):
                     raise ValueError("Unknown delivery event")
             ProjectDeliveryArchive(self, self.workspaces).restore_before_event_undo(event_ids)
         return self.db.set_delivery_events_voided(event_ids, voided=voided, confirmed=confirmed, reason=reason)
+
+    def _guard_website_completed(self, project_ids):
+        selection = tuple(pid for pid in project_ids if type(pid) is int and pid > 0)
+        if selection:
+            with self.db.connect() as connection:
+                if any(connection.execute('''SELECT 1 FROM original_site_active_projects o
+                        JOIN projects p ON p.id=o.active_project_id WHERE o.active_project_id=?
+                        AND o.website_completed_revision != '' AND o.website_completed_revision=o.revision
+                        AND p.status!='已交付' ''', (pid,)).fetchone() for pid in selection):
+                    raise ValueError('原站已完成；不能作为新的本机交付重复办理。')
 
     def preview_project_rename(self, project_id, name, merge_target_id=None, *, cancel_event=None, progress=None):
         return self.project_changes.preview(project_id, name, merge_target_id,

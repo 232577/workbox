@@ -21,7 +21,7 @@ from workbox.projects.project_urgency import board_urgency
 _LANES = (
     ('待开发', ('待开发', '开发中')),
     ('待交付', ('待交付',)),
-    ('已完成', ('已交付',)),
+    ('已完成', ('已交付', '网页已完成')),
 )
 _SELECTION_MODIFIERS = Qt.ControlModifier | Qt.ShiftModifier
 _COMPLETED_WINDOW_THRESHOLD = 250
@@ -34,10 +34,16 @@ def _label(text, name):
     return label
 
 
+def _board_status(project):
+    if project.get('website_completed') and project['status'] != '已交付':
+        return '网页已完成'
+    return project['status']
+
+
 def _board_project_name(project):
     # Pending and developing cards share the verified clipboard alias. The
     # source title and project ID still drive all matching and actions.
-    if project["status"] in _LANES[0][1]:
+    if _board_status(project) in _LANES[0][1]:
         return project.get("copy_name") or project["name"]
     return project["name"]
 
@@ -439,8 +445,8 @@ class ProjectLane(QFrame):
     @staticmethod
     def _project_title(entry, board, selected_ids):
         pid, name, urgency, status, archived, _ = entry
-        title = ProjectTitle(pid, name, urgency, progress='开发中' if status == '开发中' else '',
-                             draggable=status != '待开发' and not archived)
+        title = ProjectTitle(pid, name, urgency, progress=status if status in ('开发中', '网页已完成') else '',
+                             draggable=status not in ('待开发', '网页已完成') and not archived)
         title.setChecked(pid in selected_ids)
         title.selection_requested.connect(board.select_title)
         title.detail_requested.connect(board.open_project)
@@ -516,7 +522,7 @@ class ProjectLane(QFrame):
             if duplicates[name] > 1:
                 label = f"原站 #{project['original_task_id']}" if project.get('original_task_id') else f'工作箱 #{pid}'
                 name = f'{name} · {label}'
-            entries.append((pid, name, board_urgency(project), project['status'], archived,
+            entries.append((pid, name, board_urgency(project), _board_status(project), archived,
                             batch_info[pid] if batch_info is not None else None))
         signature = tuple(entries)
         if signature == self._signature:
@@ -796,7 +802,7 @@ class ProjectBoard(QWidget):
         duplicates = Counter(_board_project_name(project) for project in projects)
         original_progress = original_batch_progress or {}
         for name, states in _LANES:
-            rows = [project for project in projects if project['status'] in states]
+            rows = [project for project in projects if _board_status(project) in states]
             batch_info = None if name == '已完成' else {
                 row['id']: _project_batch(row, original_progress, batch_key=batch_key)
                 for row in rows

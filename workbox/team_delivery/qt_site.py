@@ -1,7 +1,8 @@
 """Original-site window and worker gateway for the shared Qt browser runtime."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -62,6 +63,16 @@ def _normalized(value):
 def _metadata_text(value):
     text = value.strip() if isinstance(value, str) else ''
     return text if len(text) <= 200 and text.isprintable() else ''
+
+
+def _site_timestamp(value):
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is not None:
+            return moment.astimezone(timezone.utc).isoformat(timespec='microseconds')
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return ''
 
 
 def _origin_key(url):
@@ -741,9 +752,18 @@ class QtSiteGateway:
     def snapshot(self):
         epoch, result = self._session.request('snapshot')
         account = self._observe(epoch, result.get('account'))
-        tasks = tuple(self._task(account, row) for row in result['rows']) if account else ()
+        rows = result['rows'] if account else ()
+        tasks = tuple(self._task(account, row) for row in rows)
         if len({task.id for task in tasks}) != len(tasks):
             raise GatewayError('原站本人材料有重复编号，请在原站核对。')
+        if (result.get('completeRead') is True and all(
+                isinstance(row.get('ownerAccount'), str) and
+                _normalized(row['ownerAccount']) == _normalized(account.username) and
+                task.stage is not Stage.UNKNOWN for row, task in zip(rows, tasks))):
+            tasks = tuple(replace(task, website_verified_revision=task.revision, website_observed_at=stamp)
+                          if (stamp := _site_timestamp(row['updated'])) or (
+                              task.stage is Stage.COMPLETED and row.get('timestampUnavailable') is True)
+                          else task for row, task in zip(rows, tasks))
         return Snapshot(account, tasks)
 
     def poll_snapshot(self):

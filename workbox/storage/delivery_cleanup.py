@@ -8,7 +8,10 @@ from workbox.storage.native_files import ZipLease, _api, _windows_path, hash_str
 
 
 def _compress_once(path):
-    if path.stat().st_file_attributes & 0x800:
+    attributes = getattr(path.stat(), "st_file_attributes", None)
+    if attributes is None:
+        raise OSError("Windows file compression is not available")
+    if attributes & 0x800:
         return
     api = _api()
     handle = api.CreateFileW(_windows_path(path), 0xC0000000, 1, None, 3, 0x00200000, None)
@@ -37,7 +40,7 @@ def release_verified_working_copy(source, archived, expected_identity, row, *, c
         with ZipLease(archived, movable=False) as backup, ZipLease(source) as working:
             original, saved = os.fstat(working.stream.fileno()), os.fstat(backup.stream.fileno())
             if (identity(original) != expected_identity or original.st_nlink != 1 or saved.st_nlink != 1
-                    or not archived.stat().st_file_attributes & 0x800
+                    or not getattr(archived.stat(), "st_file_attributes", 0) & 0x800
                     or backup.named_stream_names() or working.named_stream_names()):
                 return "retained"
             expected = row["sha256"], row["size"]
