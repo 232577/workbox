@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import logging
+from math import ceil
 from pathlib import Path
 from queue import Queue
 from threading import Thread
@@ -805,6 +806,19 @@ class IntakeController(QObject):
         elif self._login_check_until:
             self._polling = True
             self._commands.put((self._worker.check_login, ()))
+        elif not immediate:
+            previous = self._last_refresh_started
+
+            def retry_at_due_time():
+                # A newer refresh supersedes this callback. Keep the normal
+                # busy/thread checks and minimum gap on the retry as well.
+                if self._last_refresh_started == previous:
+                    self._poll()
+
+            # Qt's timer and the monotonic clock can disagree by a fraction of
+            # a millisecond. Don't skip an entire refresh interval.
+            QTimer.singleShot(max(1, ceil((gap - (now - previous)) * 1000)),
+                              self, retry_at_due_time)
 
     @Slot()
     def _poll_finished(self) -> None:
