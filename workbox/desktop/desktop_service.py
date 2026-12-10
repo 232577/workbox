@@ -966,21 +966,26 @@ class DesktopService(WorkBox):
         return self.workspaces.archive_existing(project_id, work_file_id,
             confirmed=confirmed, cancel_event=cancel_event)
 
-    @_serialized_storage
     def confirm_delivery(self, project_id, zip_id=None, *, confirmed=False, cancel_event=None, progress=None):
-        if zip_id is not None:
-            return super().confirm_delivery(project_id, zip_id, confirmed=confirmed,
-                cancel_event=cancel_event, progress=progress)
         from workbox.storage.delivery_archive import ProjectDeliveryArchive
-        return ProjectDeliveryArchive(self, self.workspaces).confirm(project_id, confirmed=confirmed,
-            cancel_event=cancel_event, progress=progress)
+        with self.archive._lock:
+            self.assert_storage_ready()
+            if zip_id is not None:
+                return super().confirm_delivery(project_id, zip_id, confirmed=confirmed,
+                    cancel_event=cancel_event, progress=progress)
+            archive = ProjectDeliveryArchive(self, self.workspaces, release_working_copies=True)
+            result = archive.confirm(project_id, confirmed=confirmed, cancel_event=cancel_event, progress=progress)
+        result['working_copy_cleanup'] = archive.cleanup_after_commit(result['archive']['id'])
+        return result
 
-    @_serialized_storage
     def confirm_project_deliveries(self, project_ids, *, confirmed=False, cancel_event=None, progress=None) -> dict:
-        """Copy and verify each project's work files before recording all deliveries."""
         from workbox.storage.delivery_archive import ProjectDeliveryArchive
-        return ProjectDeliveryArchive(self, self.workspaces).confirm_many(project_ids, confirmed=confirmed,
-            cancel_event=cancel_event, progress=progress)
+        with self.archive._lock:
+            self.assert_storage_ready()
+            archive = ProjectDeliveryArchive(self, self.workspaces, release_working_copies=True)
+            result = archive.confirm_many(project_ids, confirmed=confirmed, cancel_event=cancel_event, progress=progress)
+        result['working_copy_cleanup'] = [archive.cleanup_after_commit(i) for i in result.pop('archive_ids')]
+        return result
 
     def preview_project_rename(self, project_id, name, merge_target_id=None, *, cancel_event=None, progress=None):
         return self.project_changes.preview(project_id, name, merge_target_id,

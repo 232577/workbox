@@ -525,6 +525,25 @@ class WorkspaceManager:
                 copy_material = (copy_verified if named_streams is None
                                  else partial(copy_verified, expected_named_streams=named_streams,
                                               destination_leases=stream_leases))
+                if not in_workspace and ordinary and not (parent / source.name).exists():
+                    destination = parent / source.name
+                    with self.db.connect() as recovery_db:
+                        previous = recovery_db.execute("""SELECT w.* FROM work_files w WHERE w.project_id=?
+                            AND w.path=? AND NOT EXISTS(SELECT 1 FROM work_file_supersessions h
+                                WHERE h.old_file_id=w.id) ORDER BY w.id DESC LIMIT 1""",
+                            (project_id, str(destination))).fetchone()
+                        if previous and (previous['sha256'], previous['size']) != (digest, size):
+                            archived = self._delivered_file_archive(recovery_db, project_id, directory, destination,
+                                previous['sha256'], previous['size'], {})
+                            if archived:
+                                with ZipLease(archived, movable=False) as held:
+                                    if (_hash_stream(held.stream, cancel_event=cancel_event)
+                                            != (previous['sha256'], previous['size']) or held.named_stream_names()):
+                                        raise ValueError("Archived prior revision does not match its record")
+                                    # Restore the previous validated baseline so normal history rotation can
+                                    # preserve its identity. A later intake failure leaves this valid copy in place.
+                                    copy_verified(archived, destination, cancel_event=cancel_event,
+                                                  expected_named_streams={})
                 if not in_workspace and ordinary and (parent / source.name).exists():
                     versions.prepare_history(parent / source.name, digest, size)
                 with self.db.connect() as connection:

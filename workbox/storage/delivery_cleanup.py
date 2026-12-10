@@ -25,7 +25,7 @@ def _compress_once(path):
         api.CloseHandle(handle)
 
 
-def release_verified_working_copy(source, archived, expected_identity, row):
+def release_verified_working_copy(source, archived, expected_identity, row, *, commit_removal=None):
     """Caller supplies registered, disjoint roots and a committed immutable manifest row."""
     try:
         source, archived = plain_path(source), plain_path(archived)
@@ -43,7 +43,11 @@ def release_verified_working_copy(source, archived, expected_identity, row):
             expected = row["sha256"], row["size"]
             if hash_stream(backup.stream) != expected or hash_stream(working.stream) != expected:
                 return "retained"
-            working.remove_after_verified_commit()
+            if commit_removal is not None:
+                if not commit_removal(working.remove_after_verified_commit):
+                    return "retained"
+            else:
+                working.remove_after_verified_commit()
         return "released"
     except (OSError, ValueError, RuntimeError):
         return "retained"

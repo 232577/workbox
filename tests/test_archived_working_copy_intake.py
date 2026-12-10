@@ -30,8 +30,8 @@ def test_redrop_cleaned_working_copy_reuses_delivered_record(tmp_path):
     pid = first['project_id']
     archive = Path(service.confirm_delivery(pid, confirmed=True)['archive']['path']) / source.name
     working = Path(first['path'])
-    assert archive.read_bytes() == working.read_bytes() == source.read_bytes()
-    working.unlink()
+    assert archive.read_bytes() == source.read_bytes()
+    assert not working.exists()
     before = snapshot(service, pid)
     for unused in range(2):
         result = service.receive_path(source)
@@ -58,7 +58,9 @@ def test_missing_working_file_rejects_unproven_archive(tmp_path, evidence):
             archived.write_bytes(b'corrupt'.ljust(len(source.read_bytes()), b'!'))
         else:
             service.db.void_delivery_events([delivery['event_id']], confirmed=True)
-    working.unlink()
+    if evidence == 'unarchived':
+        working.unlink()
+    assert not working.exists()
     before = service.db.get_project(pid)
     with pytest.raises(ValueError):
         service.receive_path(source)
@@ -109,7 +111,7 @@ def test_failed_intake_log_rolls_back_only_restored_copy(tmp_path, monkeypatch):
     pid = first['project_id']
     archived = Path(service.confirm_delivery(pid, confirmed=True)['archive']['path']) / source.name
     working = Path(first['path'])
-    working.unlink()
+    assert not working.exists()
     before = snapshot(service, pid)
 
     def fail_log(*args, **kwargs):

@@ -29,3 +29,111 @@ def test_unverified_archive_and_changed_source_are_retained(tmp_path):
     src.write_bytes(b"new")
     assert release_verified_working_copy(src, arc, original, row) == "retained"
     assert src.read_bytes() == b"new"
+
+def test_desktop_confirm_releases_only_the_managed_copy(tmp_path):
+    from workbox.desktop.desktop_service import DesktopService
+    service = DesktopService(tmp_path / "data" / "workbox.db")
+    source = tmp_path / "Anonymous.docx"
+    source.write_bytes(b"anonymous" * 200)
+    received = service.receive_path(source)["file"]
+    delivery = service.confirm_delivery(received["project_id"], confirmed=True)
+    assert not Path(received["path"]).exists()
+    assert source.exists()
+    assert (Path(delivery["archive"]["path"]) / source.name).read_bytes() == source.read_bytes()
+    assert delivery["working_copy_cleanup"] == {"released": 1, "retained": 0, "absent": 0}
+
+def test_failed_cleanup_retries_after_restart_without_second_delivery(tmp_path, monkeypatch):
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.storage.delivery_archive import ProjectDeliveryArchive
+    import workbox.storage.delivery_cleanup as cleanup
+    db = tmp_path / "data" / "workbox.db"
+    incoming = tmp_path / "Anonymous.docx"
+    incoming.write_bytes(b"retry")
+    first = DesktopService(db)
+    doc = first.receive_path(incoming)["file"]
+    with monkeypatch.context() as m:
+        m.setattr(cleanup, "_compress_once", lambda unused: (_ for _ in ()).throw(PermissionError("locked")))
+        delivery = first.confirm_delivery(doc["project_id"], confirmed=True)
+    assert delivery["working_copy_cleanup"]["retained"] == 1
+    assert Path(doc["path"]).read_bytes() == b"retry"
+    second = DesktopService(db)
+    archive = ProjectDeliveryArchive(second, second.workspaces)
+    repeated = second.confirm_delivery(doc["project_id"], confirmed=True)
+    assert repeated["duplicate"] and repeated["event_id"] == delivery["event_id"]
+    assert repeated["working_copy_cleanup"]["released"] == 1
+    assert not Path(doc["path"]).exists()
+    assert archive.retry_cleanup(delivery["archive"]["id"])["released"] == 0
+    assert len(second.db.delivery_events_for_project(doc["project_id"])) == 1
+
+def test_changed_revision_immediately_after_cleanup(tmp_path):
+    from workbox.desktop.desktop_service import DesktopService
+    service = DesktopService(tmp_path / "data" / "workbox.db")
+    source = tmp_path / "Anonymous.docx"
+    source.write_bytes(b"original draft")
+    doc = service.receive_path(source)["file"]
+    result = service.confirm_delivery(doc["project_id"], confirmed=True)
+    source.write_bytes(b"changed revision")
+    replace = service.receive_path(source)["file"]
+    assert replace["id"] != doc["id"] and replace["project_id"] == doc["project_id"]
+    assert Path(replace["path"]).read_bytes() == b"changed revision"
+    assert (Path(result["archive"]["path"]) / source.name).read_bytes() == b"original draft"
+
+
+def test_compression_does_not_hold_ui_storage_or_sqlite_write_locks(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import workbox.storage.delivery_cleanup as cleanup
+    from workbox.desktop.desktop_service import DesktopService
+    service = DesktopService(tmp_path / "data" / "workbox.db")
+    incoming = tmp_path / "Anonymous.docx"
+    incoming.write_bytes(b"fixture")
+    doc = service.receive_path(incoming)["file"]
+    started, resume = Event(), Event()
+    compress = cleanup._compress_once
+    def staged(path):
+        started.set()
+        if not resume.wait(8):
+            raise TimeoutError()
+        compress(path)
+    monkeypatch.setattr(cleanup, "_compress_once", staged)
+    with ThreadPoolExecutor(1) as worker:
+        result = worker.submit(service.confirm_delivery, doc["project_id"], confirmed=True)
+        try:
+            assert started.wait(5)
+            assert service.archive._lock.acquire(timeout=.5)
+            service.archive._lock.release()
+            with service.db.connect() as connection:
+                connection.execute("PRAGMA busy_timeout=200")
+                connection.execute("BEGIN IMMEDIATE")
+        finally:
+            resume.set()
+    assert result.result()["working_copy_cleanup"]["released"] == 1
+
+
+def test_crash_after_disposition_before_ack_recovers_without_duplicate(tmp_path):
+    import subprocess
+    import sys
+    from workbox.desktop.desktop_service import DesktopService
+    database = tmp_path / "data" / "workbox.db"
+    service = DesktopService(database)
+    source = tmp_path / "Anonymous.docx"
+    source.write_bytes(b"recover after crash")
+    entry = service.receive_path(source)["file"]
+    child = """
+import os, sys
+from workbox.desktop.desktop_service import DesktopService
+from workbox.storage.native_files import ZipLease
+remove = ZipLease.remove_after_verified_commit
+def terminate(self):
+    remove(self)
+    os._exit(71)
+ZipLease.remove_after_verified_commit = terminate
+DesktopService(sys.argv[1]).confirm_delivery(int(sys.argv[2]), confirmed=True)
+"""
+    ran = subprocess.run([sys.executable, "-c", child, str(database), str(entry["project_id"])], timeout=20)
+    assert ran.returncode == 71 and not Path(entry["path"]).exists()
+    fresh = DesktopService(database)
+    retried = fresh.confirm_delivery(entry["project_id"], confirmed=True)
+    assert retried["duplicate"] and retried["working_copy_cleanup"]["absent"] == 1
+    assert (Path(retried["archive"]["path"]) / source.name).read_bytes() == source.read_bytes()
+    assert len(fresh.db.delivery_events_for_project(entry["project_id"])) == 1
