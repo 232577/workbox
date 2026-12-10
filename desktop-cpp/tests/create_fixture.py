@@ -292,6 +292,16 @@ def exercise_merge_file_evidence(executable: Path, source: Path) -> None:
     expect("changed")
     selected.unlink()
     expect("changed")
+    selected.write_bytes(b"original")
+    nested = work / "2" / "nested-project"
+    nested.mkdir()
+    nested_file = (work / "3" / "anonymous.docx").rename(nested / "distinct.docx")
+    with closing(sqlite3.connect(fixture)) as db, db:
+        db.execute("UPDATE project_workspaces SET path=? WHERE project_id=3", (str(nested),))
+        db.execute("UPDATE work_files SET path=?,filename=? WHERE project_id=3",
+                   (str(nested_file), nested_file.name))
+    unchanged = sha256(fixture.read_bytes()).digest()
+    expect("changed")
 
 
 def exercise_merge_evidence(executable: Path, source: Path) -> None:

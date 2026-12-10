@@ -57,6 +57,27 @@ bool strictLocalChild(const std::filesystem::path& root, const std::filesystem::
     return remainingRoot == root.end() && remainingFile != file.end();
 }
 
+bool workspaceRootsOverlap(std::filesystem::path left, std::filesystem::path right)
+{
+    left.make_preferred();
+    right.make_preferred();
+    auto b = right.begin();
+    for (auto a = left.begin(); a != left.end() && b != right.end(); ++a, ++b) {
+#ifdef _WIN32
+        const auto& x = a->native();
+        const auto& y = b->native();
+        if (x.size() > 32767 || y.size() > 32767) return true;
+        const int compared = CompareStringOrdinal(x.data(), static_cast<int>(x.size()),
+                                                   y.data(), static_cast<int>(y.size()), TRUE);
+        if (compared == 0) return true;
+        if (compared != CSTR_EQUAL) return false;
+#else
+        if (*a != *b) return false;
+#endif
+    }
+    return true; // sharing a root or nesting it leaves ambiguous file ownership
+}
+
 FileCheck checkScopedFile(const std::filesystem::path& root, const std::filesystem::path& file, std::int64_t bytes)
 {
     if (bytes <= 0 || !strictLocalChild(root,file)) return FileCheck::unsafe;
@@ -1321,6 +1342,18 @@ bool ProjectStore::verifyRegisteredMergeWorkFiles(
         {
             auto* db = connection_.get();
             const ReadSnapshot snapshot(db);
+            Statement roots(db, R"sql(
+                SELECT path FROM project_workspaces WHERE project_id IN (?,?) ORDER BY project_id
+            )sql");
+            roots.bind(1,pair.source_.id);
+            roots.bind(2,pair.target_.id);
+            std::optional<std::filesystem::path> firstRoot;
+            while (roots.next()) {
+                auto candidate = std::filesystem::u8path(roots.text(0));
+                if (!strictLocalChild(allowedRoot, candidate) ||
+                    (firstRoot && workspaceRootsOverlap(*firstRoot, candidate))) return false;
+                firstRoot = std::move(candidate);
+            }
             Statement rows(db, R"sql(
                 SELECT p.path,w.path,w.size,w.sha256 FROM work_files w
                 LEFT JOIN project_workspaces p ON p.project_id=w.project_id
