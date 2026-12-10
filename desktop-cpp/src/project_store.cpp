@@ -1334,11 +1334,11 @@ bool ProjectStore::verifyRegisteredMergeWorkFiles(
                 const auto workspace = std::filesystem::u8path(rows.text(0));
                 const auto file = std::filesystem::u8path(rows.text(1));
                 const auto bytes = rows.integer(2);
-                // The existing native handle verifier checks opaque bytes; ZIP
-                // extension gating remains at the ZIP-specific caller.
+                // A matching hash does not prove ownership if another path is
+                // hard-linked to the same file.
                 if (!strictLocalChild(allowedRoot, workspace) ||
                     checkScopedFile(workspace,file,bytes) != FileCheck::regular ||
-                    !matchesRecordedZipBytes(file,bytes,rows.text(3),stop)) return false;
+                    !matchesUnaliasedMergeWorkFile(file,bytes,rows.text(3),stop)) return false;
             }
         }
         return !stop.stop_requested() && recheckProjectMergePair(pair, scope);

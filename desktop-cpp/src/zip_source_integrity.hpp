@@ -8,6 +8,10 @@
 
 namespace workbox::prototype {
 
+// Merge evidence rejects file identities linked at any other filesystem path.
+bool matchesUnaliasedMergeWorkFile(const std::filesystem::path& file, std::int64_t expectedSize,
+                                  std::string_view expectedSha256, std::stop_token stop);
+
 // Windows-only read verifier. The caller must first validate the authorized
 // scope and must use a retained verified handle before a future archive commit.
 bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,

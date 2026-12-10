@@ -283,6 +283,11 @@ def exercise_merge_file_evidence(executable: Path, source: Path) -> None:
     (work / "4" / "anonymous.docx").write_bytes(b"replaced")
     expect("same")
     selected = work / "2" / "anonymous.docx"
+    alias = work / "4" / "unregistered-copy.docx"
+    alias.hardlink_to(selected)
+    expect("changed")
+    alias.unlink()
+    expect("same")
     selected.write_bytes(b"replaced")
     expect("changed")
     selected.unlink()

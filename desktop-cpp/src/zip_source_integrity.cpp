@@ -65,7 +65,7 @@ bool sameLocalName(HANDLE handle, const std::filesystem::path& path)
 template<class OnChunk, class OnVerified>
 bool visitRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,
                             std::string_view expectedSha256, std::stop_token stop,
-                            OnChunk onChunk, OnVerified onVerified)
+                            OnChunk onChunk, OnVerified onVerified, bool requireSingleLink = false)
 {
     if (stop.stop_requested() || expectedSize <= 0 || expectedSha256.size() != 64 ||
             !std::all_of(expectedSha256.begin(), expectedSha256.end(), [](char c) {
@@ -79,6 +79,7 @@ bool visitRecordedZipBytes(const std::filesystem::path& file, std::int64_t expec
     LARGE_INTEGER length{};
     if (!GetFileInformationByHandle(source.value, &identity) ||
             (identity.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+            (requireSingleLink && identity.nNumberOfLinks != 1) ||
             !GetFileSizeEx(source.value, &length) || length.QuadPart != expectedSize) return false;
 
     Algorithm algorithm;
@@ -171,6 +172,18 @@ bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t exp
                              std::string_view expectedSha256, std::stop_token stop)
 {
     return withVerifiedZipSourceForTrial(file, expectedSize, expectedSha256, stop, [] { return true; });
+}
+
+bool matchesUnaliasedMergeWorkFile(const std::filesystem::path& file, std::int64_t expectedSize,
+                                  std::string_view expectedSha256, std::stop_token stop)
+{
+#ifdef _WIN32
+    return visitRecordedZipBytes(file, expectedSize, expectedSha256, stop,
+                                [](const void*, DWORD) { return true; }, [] { return true; }, true);
+#else
+    (void)file; (void)expectedSize; (void)expectedSha256; (void)stop;
+    return false;
+#endif
 }
 
 bool withVerifiedZipSourceForTrial(const std::filesystem::path& file, std::int64_t expectedSize,
