@@ -4,6 +4,7 @@
 #include "verified_login_lifecycle.hpp"
 
 #include <QApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -65,6 +66,19 @@ QJsonObject accountOf(const QJsonValue& entry) {
             {"role", user.value("role")}, {"version", user.value("version")}};
 }
 
+QString orderedObservation(const QString& value) {
+    // Match the released store's fixed-width UTC text format without rounding
+    // away sub-millisecond order. Unzoned input cannot establish an order.
+    static const QRegularExpression format(QStringLiteral(
+        R"(\A([0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])(?:\.([0-9]{1,6}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z)"));
+    const auto fields = format.match(value);
+    if (!fields.hasMatch()) return {};
+    const auto utc = QDateTime::fromString(fields.captured(1) + fields.captured(3), Qt::ISODate).toUTC();
+    if (!utc.isValid() || utc.date().year() < 1 || utc.date().year() > 9999) return {};
+    return utc.toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss")) + QLatin1Char('.') +
+           fields.captured(2).leftJustified(6, QLatin1Char('0')) + QStringLiteral("+00:00");
+}
+
 QJsonObject verifiedReply(const QString& payload) {
     const auto packet = QJsonDocument::fromJson(payload.toUtf8()).object();
     const auto first = accountOf(packet.value("first"));
@@ -106,9 +120,14 @@ QJsonObject verifiedReply(const QString& payload) {
     // An absent/unverified list is not evidence, even when the account responds.
     if (packet.value("listed").toBool()) {
         QJsonArray completed;
-        for (const auto& task : snapshot.tasks)
-            if (task.stage == Stage::completed)
-                completed.append(rowOf(task));
+        for (const auto& task : snapshot.tasks) {
+            if (task.stage != Stage::completed) continue;
+            const auto observedAt = orderedObservation(task.updated);
+            if (observedAt.isEmpty()) continue;
+            auto row = rowOf(task);
+            row.insert("observedAt", observedAt);
+            completed.append(row);
+        }
         result.insert("completionSnapshot", QJsonObject{{"account", first}, {"rows", completed}});
     }
     return result;
