@@ -686,11 +686,16 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
     if (scope && receiptId) return {};
     const auto eligible = scope
         ? siteBoardEligibleProjectIds(scope->account, scope->complete, scope->taskIds) : std::vector<std::int64_t>{};
+    // Python makes completed remote tasks unavailable for intake. The verified
+    // completion marker still admits the existing card for display, not intake.
+    const auto completed = scope && !archivedOnly ? websiteCompletedProjectIds(*scope) : std::vector<std::int64_t>{};
     const auto admitted = [&](std::int64_t id) {
-        return !scope || std::binary_search(eligible.begin(), eligible.end(), id);
+        return !scope || std::binary_search(eligible.begin(), eligible.end(), id) ||
+               std::binary_search(completed.begin(), completed.end(), id);
     };
     std::unordered_map<std::int64_t, OriginalSiteBatch> siteBatchByProject;
-    if (scope && originalSiteBatchColumns_ && scope->complete && !scope->account.empty() && !eligible.empty()) {
+    if (scope && originalSiteBatchColumns_ && scope->complete && !scope->account.empty() &&
+        (!eligible.empty() || !completed.empty())) {
         std::unordered_map<std::string, OriginalSiteBatch> totals;
         std::unordered_map<std::int64_t, std::string> membership;
         Statement batches(connection_.get(), R"sql(
@@ -846,7 +851,7 @@ std::vector<std::int64_t> ProjectStore::websiteCompletedProjectIds(const SiteBoa
             SELECT p.id, b.task_id
             FROM unique_bindings u JOIN original_site_active_projects b USING(active_project_id)
             JOIN projects p ON p.id=b.active_project_id AND p.id=b.project_id
-            WHERE b.account_username=? AND b.available=1 AND b.task_id<>'' AND b.stage='材料完成'
+            WHERE b.account_username=? AND b.task_id<>'' AND b.stage='材料完成'
               AND b.website_completed_revision<>'' AND b.website_completed_revision=b.revision
               AND p.id>0 AND p.status<>'已交付'
               AND NOT EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)

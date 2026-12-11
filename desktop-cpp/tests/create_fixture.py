@@ -235,6 +235,7 @@ def exercise_website_completion(executable: Path, folder: Path, *, board=False) 
             ('fixture-complete', '205', 11, '材料完成', ''),
             ('fixture-complete', '206', 12, '材料完成', 'current'),
         ])
+        db.execute("UPDATE original_site_bindings SET available=0 WHERE project_id IN (2,9)")
         db.execute("INSERT INTO site_task_project_links(task_id,project_id) VALUES('wrong-task',12)")
     before = sha256(source.read_bytes()).digest()
     for _ in range(2):

@@ -1197,8 +1197,8 @@ void testWebsiteCompletionBoard(const std::filesystem::path& source)
           "The pending filter must exclude the completed project.");
     filter.setCurrentIndex(0);
     check(refreshSiteBoardScopeTrialWindow(*window,{"fixture-complete",true,{"202","203","204","205","206"}}) &&
-          titles(completed,label)==0 && titles(pending,QStringLiteral("same title"))==4,
-          "Without a verified session generation, remote completion must not be displayed.");
+          titles(completed,label)==0 && titles(pending,QStringLiteral("same title"))==3,
+          "Without a verified session generation, completion is hidden, never restored to active intake.");
     check(refreshSiteBoardScopeTrialWindow(*window,{"fixture-other",true,{"202"},2}) &&
           titles(completed,label)==1 && titles(pending,QStringLiteral("same title"))==0 &&
           table.selectionModel()->selectedRows().isEmpty(),"Switching accounts must not retain the old project.");
