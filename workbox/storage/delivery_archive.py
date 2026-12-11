@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS project_delivery_archives (
 );
 CREATE INDEX IF NOT EXISTS idx_material_archive_project_signature
     ON project_delivery_archives(project_id,signature);
+CREATE TABLE IF NOT EXISTS project_delivery_cleanup_origins (
+    archive_id INTEGER PRIMARY KEY REFERENCES project_delivery_archives(id)
+);
+CREATE TABLE IF NOT EXISTS project_delivery_cleanup (
+    archive_id INTEGER PRIMARY KEY REFERENCES project_delivery_archives(id),
+    identities TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS project_delivery_archive_attempts (
     id TEXT PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -67,7 +74,8 @@ class _PreparedDelivery:
 
 
 class ProjectDeliveryArchive:
-    def __init__(self, service, workspaces):
+    def __init__(self, service, workspaces, *, release_working_copies=False):
+        self.release_working_copies = release_working_copies
         self.service, self.db, self.workspaces = service, service.db, workspaces
         self._lock = getattr(self.db, '_operation_lock', None) or threading.RLock()
         with self._lock, self.db.connect() as connection:
@@ -338,6 +346,10 @@ class ProjectDeliveryArchive:
                         signature=prepared.signature, manifest=manifest, file_count=len(manifest),
                         reused=prepared.existing_id is not None)
         event_id = self.db._complete_file_delivery(connection, project_id, verified)
+        if self.release_working_copies:
+            connection.execute('INSERT OR IGNORE INTO project_delivery_cleanup_origins VALUES (?)', (archive_id,))
+            connection.execute('INSERT OR REPLACE INTO project_delivery_cleanup VALUES (?,?)',
+                               (archive_id, _serialized(prepared.original[1])))
         cancelled(cancel_event)
         if prepared.operation_id:
             connection.execute('''UPDATE project_delivery_archive_attempts
@@ -429,6 +441,151 @@ class ProjectDeliveryArchive:
             raise
         return results
 
+    def _eligible_cleanup(self, connection, archive_id):
+        row = connection.execute("""SELECT a.*,c.identities FROM project_delivery_cleanup c
+            JOIN project_delivery_archives a ON a.id=c.archive_id WHERE a.id=?""", (archive_id,)).fetchone()
+        if not row:
+            return None
+        current = connection.execute("""SELECT 1 FROM projects p JOIN delivery_events e ON e.project_id=p.id
+            WHERE p.id=? AND p.status=? AND p.delivered_at=e.occurred_at AND p.delivered_zip_id IS NULL
+            AND e.kind='manual-files' AND e.archive_path=? AND e.archive_signature=?
+            AND e.id=(SELECT MAX(d.id) FROM delivery_events d WHERE d.project_id=p.id)
+            AND COALESCE((SELECT v.voided FROM delivery_event_actions v WHERE v.event_id=e.id
+                ORDER BY v.id DESC LIMIT 1),0)=0""", (row['project_id'], '已交付', row['path'], row['signature'])).fetchone()
+        return row if current else None
+
+    def retry_cleanup(self, archive_id):
+        from workbox.storage.delivery_cleanup import release_verified_working_copy
+        counts = dict(released=0, retained=0, absent=0)
+        with self.db.connect() as connection:
+            row = self._eligible_cleanup(connection, archive_id)
+        if not row:
+            return counts
+        pending = json.loads(row['identities'])
+        manifest = json.loads(row['manifest'])
+        if material_archive_signature(manifest) != row['signature']:
+            return dict(counts, retained=len(pending))
+        root, excluded, archive_root = self._source(self.service, self.workspaces, row['project_id'])
+        target = plain_path(row['path'])
+        if root != plain_path(row['source_root']) or target == archive_root or not target.is_relative_to(archive_root):
+            return dict(counts, retained=len(pending))
+        for item in manifest:
+            name = item['path']
+            if name not in pending:
+                continue
+            source, archived = plain_path(root / name), plain_path(target / name)
+            status = 'retained'
+            def finish(remove=None):
+                # Only the final identity-checked unlink and journal acknowledgement hold the write lock.
+                with self._lock, self.db.connect() as transaction:
+                    transaction.execute('BEGIN IMMEDIATE')
+                    current = self._eligible_cleanup(transaction, archive_id)
+                    if current is None:
+                        return False
+                    remaining = json.loads(current['identities'])
+                    if (current['signature'] != row['signature'] or current['path'] != row['path']
+                            or current['source_root'] != row['source_root'] or remaining.get(name) != pending[name]
+                            or self._source(self.service, self.workspaces, row['project_id']) != (root, excluded, archive_root)):
+                        return False
+                    if remove:
+                        remove()
+                    elif source.exists():
+                        return False
+                    del remaining[name]
+                    if remaining:
+                        transaction.execute('UPDATE project_delivery_cleanup SET identities=? WHERE archive_id=?',
+                                            (_serialized(remaining), archive_id))
+                    else:
+                        transaction.execute('DELETE FROM project_delivery_cleanup WHERE archive_id=?', (archive_id,))
+                    return True
+            if (source.is_relative_to(root) and archived.is_relative_to(target)
+                    and not any(source.is_relative_to(other) for other in excluded)):
+                status = release_verified_working_copy(source, archived, pending[name], item, commit_removal=finish)
+                if status == 'absent' and not finish():
+                    status = 'retained'
+            counts[status] += 1
+        return counts
+
+    def restore_before_event_undo(self, event_ids):
+        """Only a current desktop delivery with the release policy can rehydrate missing materials."""
+        with self.db.connect() as connection:
+            event_ids = sorted(set(event_ids))
+            marks = ','.join('?' for _ in event_ids)
+            rows = connection.execute(f"""SELECT DISTINCT a.* FROM projects p
+                JOIN delivery_events e ON e.project_id=p.id AND p.delivered_at=e.occurred_at
+                JOIN project_delivery_archives a ON a.project_id=p.id AND a.path=e.archive_path
+                    AND a.signature=e.archive_signature
+                JOIN project_delivery_cleanup_origins o ON o.archive_id=a.id
+                WHERE p.status=? AND p.delivered_zip_id IS NULL AND e.kind='manual-files'
+                AND e.id=(SELECT MAX(d.id) FROM delivery_events d WHERE d.project_id=p.id)
+                AND p.id IN (SELECT v.project_id FROM delivery_events v WHERE v.id IN ({marks})
+                    AND COALESCE((SELECT x.voided FROM delivery_event_actions x WHERE x.event_id=v.id
+                        ORDER BY x.id DESC LIMIT 1),0)=0)""", ('已交付', *event_ids)).fetchall()
+        for row in rows:
+            root, excluded, archive_root = self._source(self.service, self.workspaces, row['project_id'])
+            target, manifest = plain_path(row['path']), json.loads(row['manifest'])
+            if (root != plain_path(row['source_root']) or target == archive_root or not target.is_relative_to(archive_root)
+                    or material_archive_signature(manifest) != row['signature']):
+                raise ValueError("Cannot safely restore archived working files; delivery was not revoked")
+            with ExitStack() as leases:
+                self._hold_verified_archive(leases, target, manifest)
+                for item in manifest:
+                    source, destination = plain_path(target / item['path']), plain_path(root / item['path'])
+                    if (not source.is_relative_to(target) or not destination.is_relative_to(root)
+                            or any(destination.is_relative_to(other) for other in excluded)):
+                        raise ValueError("Archive member path is outside the registered project")
+                    if not destination.exists():
+                        copy_verified(source, destination, expected_named_streams=item.get('streams', {}))
+        # Successful restores are safe even if a later action fails: the immutable archive is unchanged.
+
+    def cleanup_after_commit(self, archive_id):
+        try:
+            return self.retry_cleanup(archive_id)
+        except Exception:
+            # Delivery is already durable. Keep the journal for retry; do not report a delivery failure.
+            import logging
+            logging.getLogger(__name__).exception("WorkBox: working-copy cleanup deferred for archive %s", archive_id)
+            return dict(released=0, retained=None, absent=0, deferred=True)
+
+    def _prior_cleanup_result(self, project_id, cancel_event):
+        root, excluded, archive_root = self._source(self.service, self.workspaces, project_id)
+        with ExitStack() as leases, self.db.connect() as connection:
+            connection.execute('BEGIN')
+            record = connection.execute("""SELECT a.*,e.id AS event_id FROM projects p JOIN delivery_events e
+                ON e.project_id=p.id JOIN project_delivery_archives a ON a.project_id=p.id AND a.path=e.archive_path
+                AND a.signature=e.archive_signature WHERE p.id=? AND p.status=? AND p.delivered_zip_id IS NULL
+                AND p.delivered_at=e.occurred_at AND e.kind='manual-files'
+                AND e.id=(SELECT MAX(d.id) FROM delivery_events d WHERE d.project_id=p.id)
+                AND COALESCE((SELECT v.voided FROM delivery_event_actions v WHERE v.event_id=e.id
+                    ORDER BY v.id DESC LIMIT 1),0)=0""", (project_id, '已交付')).fetchone()
+            if not record:
+                return None
+            archived = dict(record)
+            pending_row = connection.execute('SELECT identities FROM project_delivery_cleanup WHERE archive_id=?',
+                                             (archived['id'],)).fetchone()
+            pending = json.loads(pending_row[0]) if pending_row else {}
+
+            def inventory_matches():
+                return all(identity(path.stat()) == pending.get(path.relative_to(root).as_posix())
+                           for path in self._files(root, excluded, cancel_event=cancel_event))
+            if not inventory_matches():
+                return None
+            target, manifest = plain_path(archived['path']), json.loads(archived['manifest'])
+            if (plain_path(archived['source_root']) != root or target == archive_root
+                    or not target.is_relative_to(archive_root) or material_archive_signature(manifest) != archived['signature']):
+                raise ValueError("Cannot verify previous material delivery")
+            present, actual_ids = self._snapshot(root, excluded, cancel_event=cancel_event, leases=leases)
+            rows = {item['path']: item for item in manifest}
+            if any(rows.get(item['path']) != item or actual_ids[item['path']] != pending.get(item['path']) for item in present):
+                return None
+            self._verify_archive(target, manifest, cancel_event=cancel_event)
+            self._hold_verified_archive(leases, target, manifest, cancel_event=cancel_event)
+            if not inventory_matches():
+                return None
+            event_id = archived.pop('event_id')
+            archived.update(manifest=manifest, file_count=len(manifest))
+            return dict(archive=archived, event_id=event_id, duplicate=True, project=self.db.get_project(project_id))
+
     def confirm(self, project_id, *, confirmed=False, cancel_event=None, progress=None):
         """返回 archive、event_id、duplicate 和当前项目；确认失败不会改变状态。
 
@@ -441,6 +598,10 @@ class ProjectDeliveryArchive:
         if type(project_id) is not int or project_id <= 0:
             raise ValueError('项目编号无效。')
         with self._lock:
+            if self.release_working_copies:
+                prior = self._prior_cleanup_result(project_id, cancel_event)
+                if prior is not None:
+                    return prior
             result, = self._confirm_projects([project_id], cancel_event=cancel_event, progress=progress)
             return dict(result, project=self.db.get_project(project_id))
 
@@ -452,4 +613,5 @@ class ProjectDeliveryArchive:
         with self._lock:
             results = self._confirm_projects(selected, pending_only=True, cancel_event=cancel_event, progress=progress)
         return dict(kind='bulk_delivery_result', project_ids=selected,
+                    archive_ids=[result['archive']['id'] for result in results],
                     event_ids=[result['event_id'] for result in results])

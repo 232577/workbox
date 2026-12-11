@@ -33,6 +33,7 @@ from workbox.projects.workflow_policy import (
     validate as validate_policy,
 )
 from workbox.storage.document_versions import DocumentVersions
+from workbox.projects.archive_facts import material_archive_signature, valid_material_streams
 
 
 MAX_PROJECTS_PER_WORKSPACE_CALL = 500
@@ -239,6 +240,53 @@ def _folder_name(name):
 
 
 class WorkspaceManager:
+    @staticmethod
+    def _delivered_file_archive(connection, project_id, directory, saved, digest, size, streams):
+        """Resolve only the same file in this project's current valid manual delivery."""
+        if connection.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
+                AND name='project_delivery_archives'""").fetchone() is None:
+            return None
+        archived = connection.execute("""SELECT a.path, a.source_root, a.manifest, a.signature
+            FROM projects p JOIN delivery_events e ON e.project_id=p.id
+            JOIN project_delivery_archives a ON a.project_id=p.id AND a.path=e.archive_path
+                AND a.signature=e.archive_signature
+            WHERE p.id=? AND p.status='已交付' AND p.delivered_zip_id IS NULL
+                AND p.delivered_at=e.occurred_at AND e.kind='manual-files'
+                AND e.id=(SELECT MAX(d.id) FROM delivery_events d WHERE d.project_id=p.id)
+                AND COALESCE((SELECT v.voided FROM delivery_event_actions v
+                    WHERE v.event_id=e.id ORDER BY v.id DESC LIMIT 1), 0)=0""", (project_id,)).fetchone()
+        if archived is None or _path(archived['source_root']) != directory:
+            return None
+        relative = saved.relative_to(directory).as_posix()
+        try:
+            manifest = json.loads(archived['manifest'])
+            entries = [entry for entry in manifest if entry['path'].casefold() == relative.casefold()]
+            if material_archive_signature(manifest) != archived['signature'] or len(entries) > 1:
+                raise ValueError
+            if not entries:
+                return None
+            entry = entries[0]
+            expected = entry.get('streams', {})
+            if ('streams' in entry and not valid_material_streams(expected)
+                    or entry['path'] != relative):
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ValueError('原交付归档清单不完整或文件归属不唯一，未恢复。') from error
+        if (entry.get('sha256'), entry.get('size')) != (digest, size):
+            return None
+        if streams is None or streams != expected:
+            raise ValueError('无法确认文件的命名数据流与原交付相同，未恢复。')
+        root = _path(archived['path'])
+        registered_roots = [_path(row['path']) for row in connection.execute(
+            'SELECT path FROM workflow_archive_roots')]
+        if not any(root != parent and root.is_relative_to(parent) for parent in registered_roots):
+            raise ValueError('原交付归档不在已登记的归档目录内，未恢复。')
+        archived_file = _path(root / relative)
+        if (not archived_file.is_relative_to(root) or archived_file.is_relative_to(directory)
+                or not archived_file.is_file()):
+            raise ValueError('原交付归档中的文件已缺失或路径异常，未恢复。')
+        return archived_file
+
     def __init__(self, service):
         self.service, self.db = service, service.db
         if not hasattr(self.db, '_operation_lock'):
@@ -477,6 +525,25 @@ class WorkspaceManager:
                 copy_material = (copy_verified if named_streams is None
                                  else partial(copy_verified, expected_named_streams=named_streams,
                                               destination_leases=stream_leases))
+                if not in_workspace and ordinary and not (parent / source.name).exists():
+                    destination = parent / source.name
+                    with self.db.connect() as recovery_db:
+                        previous = recovery_db.execute("""SELECT w.* FROM work_files w WHERE w.project_id=?
+                            AND w.path=? AND NOT EXISTS(SELECT 1 FROM work_file_supersessions h
+                                WHERE h.old_file_id=w.id) ORDER BY w.id DESC LIMIT 1""",
+                            (project_id, str(destination))).fetchone()
+                        if previous and (previous['sha256'], previous['size']) != (digest, size):
+                            archived = self._delivered_file_archive(recovery_db, project_id, directory, destination,
+                                previous['sha256'], previous['size'], {})
+                            if archived:
+                                with ZipLease(archived, movable=False) as held:
+                                    if (_hash_stream(held.stream, cancel_event=cancel_event)
+                                            != (previous['sha256'], previous['size']) or held.named_stream_names()):
+                                        raise ValueError("Archived prior revision does not match its record")
+                                    # Restore the previous validated baseline so normal history rotation can
+                                    # preserve its identity. A later intake failure leaves this valid copy in place.
+                                    copy_verified(archived, destination, cancel_event=cancel_event,
+                                                  expected_named_streams={})
                 if not in_workspace and ordinary and (parent / source.name).exists():
                     versions.prepare_history(parent / source.name, digest, size)
                 with self.db.connect() as connection:
@@ -502,11 +569,34 @@ class WorkspaceManager:
                             continue
                         if relative is not None and saved.parent != parent:
                             continue
+                        exact = ordinary and saved.is_relative_to(directory) and saved == parent / source.name
+                        archived = (self._delivered_file_archive(connection, project_id, directory, saved,
+                            digest, size, named_streams) if exact else None)
+                        if archived is not None:
+                            archive_lease = stream_leases.enter_context(ZipLease(archived, movable=False))
+                            if (_hash_stream(archive_lease.stream, cancel_event=cancel_event) != (digest, size)
+                                    or _hash_named_streams(archive_lease, stream_leases,
+                                                           cancel_event=cancel_event) != named_streams):
+                                raise ValueError('原交付归档的文件或数据流校验不一致，未恢复。')
                         if not saved.is_file():
-                            continue
+                            if not ordinary:
+                                continue
+                            if archived is None:
+                                raise ValueError('登记的工作副本已缺失，无法核实为原交付归档，不会新建版本。')
+                            own_copy = copy_material(archived, saved, cancel_event=cancel_event, progress=progress)
+                            if (own_copy['sha256'], own_copy['size']) != (digest, size):
+                                raise ValueError('恢复的工作副本未通过内容核对。')
+                            cancelled(cancel_event)
+                            _assert_intake_stream_set(lease, named_streams)
+                            _assert_intake_stream_set(archive_lease, named_streams)
+                            _assert_intake_stream_set(own_copy['_verified_copy_lease'], named_streams)
+                            record(row, 'duplicate')
+                            return dict(file=dict(row), duplicate=True, source_preserved=True, restored_from_archive=True)
                         with ExitStack() as candidate_leases:
                             saved_lease = candidate_leases.enter_context(ZipLease(saved, movable=False))
                             if _hash_stream(saved_lease.stream, cancel_event=cancel_event) != (digest, size):
+                                if archived is not None:
+                                    raise ValueError('同名工作文件已有不同内容，未覆盖现有文件。')
                                 continue
                             if named_streams is not None and saved != source:
                                 saved_streams = _hash_named_streams(saved_lease, candidate_leases,
@@ -516,7 +606,8 @@ class WorkspaceManager:
                                         continue
                                     raise ValueError('同名文档正文相同但命名数据流不同，原件和现有文档均已保留。')
                             record(row, 'duplicate')
-                            self.db._mark_work_file_pending(connection, project_id, row['id'], duplicate=True)
+                            if archived is None:
+                                self.db._mark_work_file_pending(connection, project_id, row['id'], duplicate=True)
                             _assert_intake_stream_set(lease, named_streams)
                             _assert_intake_stream_set(saved_lease, named_streams)
                             stream_leases.enter_context(candidate_leases.pop_all())

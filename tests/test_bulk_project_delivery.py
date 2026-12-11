@@ -34,7 +34,10 @@ def archive_rows(service, table):
 
 def test_selected_projects_deliver_verified_original_names_and_count_once(projects):
     service, (first, unselected, last), sources = projects
+    expected = {pid: path.read_bytes() for pid, path in sources.items()}
     prior = service.confirm_delivery(first, confirmed=True)
+    assert not sources[first].exists()
+    sources[first].write_bytes(expected[first])
     service.set_status(first, '待交付')
 
     result = service.confirm_project_deliveries([first, last], confirmed=True)
@@ -51,7 +54,8 @@ def test_selected_projects_deliver_verified_original_names_and_count_once(projec
         event = events[event_id]
         assert event['project_id'] == pid and event['kind'] == 'manual-files'
         source = sources[pid]
-        assert (Path(event['archive_path']) / source.name).read_bytes() == source.read_bytes()
+        assert (Path(event['archive_path']) / source.name).read_bytes() == expected[pid]
+        assert not source.exists()
         assert service.get_project(pid)['status'] == '已交付'
     assert service.get_project(unselected)['status'] == '待交付'
 
@@ -198,10 +202,10 @@ def test_earlier_source_stays_read_only_during_later_registration(projects, monk
     service.confirm_project_deliveries([first, last], confirmed=True)
 
     assert denied == [True]
-    assert sources[first].read_bytes() == b'anonymous material 1'
+    assert not sources[first].exists()
     assert service.db.delivery_history()['event_count'] == 2
-    with sources[first].open('r+b') as stream:
-        assert stream.read() == b'anonymous material 1'
+    first_archive = next(row for row in archive_rows(service, 'project_delivery_archives') if row['project_id'] == first)
+    assert (Path(first_archive['path']) / sources[first].name).read_bytes() == b'anonymous material 1'
 
 
 def test_batch_rejects_source_change_after_first_copy(projects, monkeypatch):
@@ -274,9 +278,11 @@ def test_batch_detects_a_new_named_stream_before_commit(projects, monkeypatch, l
 
 @pytest.mark.parametrize('reused', [False, True], ids=['staged', 'reused'])
 def test_batch_detects_an_extra_archive_file_before_commit(projects, monkeypatch, reused):
-    service, (first, last, _), _ = projects
+    service, (first, last, _), sources = projects
     if reused:
+        first_bytes = sources[first].read_bytes()
         service.confirm_delivery(first, confirmed=True)
+        sources[first].write_bytes(first_bytes)
         service.set_status(first, '待交付')
     original = service.db._complete_file_delivery
     added = None

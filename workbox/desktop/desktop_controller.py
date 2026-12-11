@@ -617,6 +617,14 @@ class FloatingController(QObject):
         else:
             self.refresh()
 
+    @staticmethod
+    def _cleanup_warning(result):
+        cleanup = result.get('working_copy_cleanup', [])
+        rows = [cleanup] if isinstance(cleanup, dict) else cleanup
+        if any(row.get('deferred') or row.get('retained') for row in rows):
+            return '\n部分工作文件仍保留，交付已成功，无需重新提交。'
+        return ''
+
     def _complete_project_delivery(self, worker):
         self._refresh_after_delivery()
         if worker.cancelled:
@@ -645,7 +653,7 @@ class FloatingController(QObject):
         else:
             counting = '交付记录已保存。'
         self.notify(
-            '项目工作文件已按原名归档，已设为已交付。' + counting + '\n' + result['archive']['path'],
+            '项目工作文件已按原名归档，已设为已交付。' + counting + '\n' + result['archive']['path'] + self._cleanup_warning(result),
             target=self._result_target(result),
         )
         self._start_delivery_linkage(worker)
@@ -658,7 +666,7 @@ class FloatingController(QObject):
             self.notify('批量交付未完成。\n' + worker.error)
         else:
             ids = worker.result['project_ids']
-            self.notify(f'已归档并确认交付 {len(ids)} 个项目。', kind='page-success')
+            self.notify(f'已归档并确认交付 {len(ids)} 个项目。' + self._cleanup_warning(worker.result), kind='page-success')
             self._wake_confirmed_site_delivery()
             self._start_delivery_linkage(worker)
 

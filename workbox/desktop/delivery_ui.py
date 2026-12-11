@@ -908,7 +908,7 @@ class TodayDeliveryDialog(QDialog):
         reason = self._confirm_correction(verb+'交付记录',text,draft_key)
         if reason is None:
             return
-        self.worker = FileJob(lambda **_:self.service.db.set_delivery_events_voided(
+        self.worker = FileJob(lambda **_:self.service.set_delivery_events_voided(
             ids,voided=voided,confirmed=True,reason=reason),self)
         self.worker.correction_draft_key = draft_key
         self.worker.managed_project_id = events[0]['project_id']

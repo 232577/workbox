@@ -196,7 +196,7 @@ def test_history_follows_project_ownership_without_moving_old_drafts_into_materi
     assert {row['work_file_id'] for row in history} == set(history_before)
     if target_id:
         assert not [row for row in documents(service, source_id, history=True) if row['kind'] == '历史文稿']
-    expected = {source.name: b'source current'}
+    expected = {}  # Original source revision is in the immutable first delivery, not the workspace.
     if target_id:
         expected[target_source.name] = b'target current'
     assert working_files(service, retained_id) == expected

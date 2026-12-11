@@ -71,7 +71,7 @@ service.confirm_delivery(int(sys.argv[2]), confirmed=True, progress=interrupted)
         target = Path(delivered['archive']['path'])
         assert target != old_target
         assert contents(target) == before
-        assert contents(root) == before
+        assert contents(root) == {}
         assert contents(old_target) == old_contents
         records = attempts(restarted)
         assert len(records) == 2
@@ -155,7 +155,8 @@ def test_manifest_member_with_legacy_temporary_name_still_resumes_same_attempt(m
     before = contents(target)
     delivered = service.confirm_delivery(pid, confirmed=True)
     assert Path(delivered['archive']['path']) == target
-    assert contents(target) == before == contents(root)
+    assert contents(target) == before
+    assert contents(root) == {}
     assert len(attempts(service)) == 1
     assert name in [row['path'] for row in delivered['archive']['manifest']]
 
