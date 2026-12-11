@@ -82,6 +82,66 @@ def run(board, restored=False):
         print("new task appeared after one retry in the restarted board; restored homepage issued no cookie")
 
 
+def run_completion(board, *, switch_account=False):
+    account_reads = 0
+
+    def respond(method, path):
+        nonlocal account_reads
+        if method != "GET":
+            return 405, "application/json", {}
+        if path == "/material-fixture":
+            return 200, "text/html; charset=utf-8", (
+                f'<meta charset="utf-8"><header id="who">Alias · {MATERIAL}</header>'
+                '<section id="work-items-v2">Tasks</section>').encode()
+        if path == "/api/me":
+            account_reads += 1
+            actor = {**ORIGINAL, "account": "fixture-b"} if switch_account and account_reads == 2 else ORIGINAL
+            return 200, "application/json", {"user": actor}
+        if path == "/api/state":
+            return 200, "application/json", {"projects": TASKS}
+        return 404, "application/json", {}
+
+    with tempfile.TemporaryDirectory(prefix="wb-native-completion-") as scratch, serve(respond) as (port, requests):
+        folder = Path(scratch)
+        source = folder / "anonymous-browser-completion.db"
+        create_fixture(source)
+        with closing(sqlite3.connect(source)) as db, db:
+            present = {r[1] for r in db.execute("PRAGMA table_info(original_site_bindings)")}
+            for name in ("website_observed_at", "website_completed_revision", "source_copy_alias"):
+                if name not in present:
+                    db.execute(f"ALTER TABLE original_site_bindings ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+            db.execute("DELETE FROM original_site_bindings WHERE project_id=2")
+            db.execute("""INSERT INTO original_site_bindings
+                (account_username,task_id,project_id,title,revision,stage,website_observed_at)
+                VALUES ('fixture-a','203',2,'Already done','before','进行中','2026-11-29T00:00:00.000000+00:00')""")
+            db.execute("UPDATE projects SET status='待开发' WHERE id=2")
+        before = hashlib.sha256(source.read_bytes()).digest()
+        config = folder / "profile.json"
+        config.write_text('{"version":1,"locators":{"materialList":"work-items-v2"}}', encoding="utf-8")
+        first = subprocess.run([board, "--completion-fixture", source, config, str(port)],
+                               capture_output=True, timeout=28)
+        saved = folder / "completed-trial" / "workbox-trial.db"
+        assert requests == [("GET", path) for path in ("/material-fixture", "/api/me", "/api/state", "/api/me")]
+        if switch_account:
+            assert first.returncode == 17 and not saved.parent.exists(), (first, requests)
+            assert hashlib.sha256(source.read_bytes()).digest() == before
+            return
+        assert first.returncode == 0, (first, requests)
+        with closing(sqlite3.connect(saved)) as db, closing(sqlite3.connect(source)) as baseline:
+            assert db.execute("""SELECT available,stage,website_completed_revision=revision,website_observed_at
+                                 FROM original_site_bindings WHERE project_id=2""").fetchone() == (
+                0, "材料完成", 1, "2026-11-30T16:01:20.000000+00:00")
+            for query in ("SELECT * FROM original_site_bindings WHERE project_id<>2 ORDER BY project_id",
+                          "SELECT * FROM projects ORDER BY id", "SELECT * FROM delivery_events ORDER BY id"):
+                assert db.execute(query).fetchall() == baseline.execute(query).fetchall()
+        second = subprocess.run([board, "--completion-readback", saved], capture_output=True, timeout=18)
+        assert second.returncode == 0 and b"reopened" in second.stdout, second
+        assert hashlib.sha256(source.read_bytes()).digest() == before
+    print("verified anonymous browser completion reopened in a separate native board; only expected GETs")
+
+
 if __name__ == "__main__":
     run(sys.argv[1])
     run(sys.argv[1], restored=True)
+    run_completion(sys.argv[1])
+    run_completion(sys.argv[1], switch_account=True)

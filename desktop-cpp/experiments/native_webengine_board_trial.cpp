@@ -1,5 +1,6 @@
 #include "prototype_window.hpp"
 #include "original_site_snapshot.hpp"
+#include "project_store.hpp"
 
 #include <QApplication>
 #include <QComboBox>
@@ -21,22 +22,107 @@
 #include <QVBoxLayout>
 
 #include <filesystem>
+#include <array>
 #include <iostream>
 #include <stdexcept>
+
+namespace {
+std::filesystem::path nativePath(const QString& path)
+{
+#ifdef _WIN32
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::path(path.toStdString());
+#endif
+}
+
+int runCompletionFixture(const QStringList& args)
+{
+    using namespace workbox::prototype;
+    using namespace workbox::original_site;
+    try {
+        const bool readback = args.value(1) == QStringLiteral("--completion-readback");
+        if (args.size() != (readback ? 3 : 5)) return 11;
+        const auto db = std::filesystem::canonical(nativePath(args[2]));
+        const auto dir = readback ? db.parent_path().parent_path() : db.parent_path();
+        if (!std::filesystem::is_regular_file(db) ||
+            !std::filesystem::equivalent(dir.parent_path(), nativePath(QDir::tempPath())) ||
+            !dir.filename().string().starts_with("wb-native-completion-")) return 12;
+        const auto account = std::string("fixture-a");
+        const std::array<std::string_view,1> ids{"203"};
+        SiteBoardScope scope{account,true,ids,1};
+        if (readback) {
+            if (db.filename()!="workbox-trial.db" || db.parent_path().filename()!="completed-trial") return 13;
+            auto window = createSiteBoardScopeTrialWindow(db,{account,true,{"203"},1});
+            window->show();
+            for (auto* view : window->findChildren<QTableView*>()) {
+                if (view->accessibleName()!=QStringLiteral("项目清单")) continue;
+                for (int i=0;i<view->model()->rowCount();++i) {
+                    if (view->model()->index(i,0).data().toString()==QStringLiteral("匿名测试百分比%") &&
+                        view->model()->index(i,1).data().toString()==QStringLiteral("网页已完成")) {
+                        std::cout << "reopened\n";
+                        return 0;
+                    }
+                }
+            }
+            return 14;
+        }
+        const auto config=std::filesystem::canonical(nativePath(args[3]));
+        if (db.filename()!="anonymous-browser-completion.db" ||
+            config.parent_path()!=dir || config.filename()!="profile.json") return 15;
+        bool portOk=false;
+        const auto port=args[4].toInt(&portOk);
+        if (!portOk || port<1024 || port>65535) return 16;
+        auto binary=QStringLiteral("native_webengine_loopback");
+#ifdef _WIN32
+        binary+=QStringLiteral(".exe");
+#endif
+        QProcess browser;
+        browser.start(QDir(QCoreApplication::applicationDirPath()).filePath(binary),
+                      {args[3],QString::number(port)});
+        if (!browser.waitForFinished(15000) || browser.exitStatus()!=QProcess::NormalExit || browser.exitCode()!=0)
+            return 17;
+        const auto packet=QJsonDocument::fromJson(browser.readAllStandardOutput()).object();
+        if (packet.value("listed")!=QJsonValue(true) || packet.value("account")!=QJsonValue("fixture-a") ||
+            !packet.value("completionSnapshot").isObject()) return 18;
+        const auto wire=packet.value("completionSnapshot").toObject();
+        const auto verified=decodeSnapshot(wire);
+        if (!verified.account || canonicalUsername(verified.account->username)!=QStringLiteral("fixture-a") ||
+            verified.account->role!=Role::material || verified.account->version!=1) return 19;
+        ProjectStore store(db);
+        if (!store.websiteCompletedProjectIds(scope).empty()) return 20;
+        for (qsizetype i=0;i<verified.tasks.size();++i) {
+            const auto& row=verified.tasks.at(i);
+            if (row.id!=QStringLiteral("203") || row.stage!=Stage::completed) continue;
+            const auto timestamp=wire.value("rows").toArray().at(i).toObject().value("observedAt").toString();
+            if (!store.applyOrderedSiteObservation(scope,{row.id.toStdString(),row.title.toStdString(),
+                  row.revision.toStdString(),timestamp.toStdString(),"材料完成"}) ||
+                store.websiteCompletedProjectIds(scope)!=std::vector<std::int64_t>{2}) return 21;
+            (void)store.saveTrialCopy(dir/"completed-trial");
+            return 0;
+        }
+        return 22;
+    } catch (const std::exception&) {
+        return 23;
+    }
+}
+}
 
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
     const auto args = app.arguments();
-    bool portOk = false;
-    const auto port = (args.size() == 4 || args.size() == 5) ? args[3].toInt(&portOk) : 0;
-    if (!portOk || port < 1024 || port > 65535)
-        return 2;
     QTemporaryDir settings;
     if (!settings.isValid())
         return 2;
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings.path());
+    if (args.value(1)==QStringLiteral("--completion-fixture") || args.value(1)==QStringLiteral("--completion-readback"))
+        return runCompletionFixture(args);
+    bool portOk = false;
+    const auto port = (args.size() == 4 || args.size() == 5) ? args[3].toInt(&portOk) : 0;
+    if (!portOk || port < 1024 || port > 65535)
+        return 2;
 #ifdef _WIN32
     const auto source = std::filesystem::path(args[1].toStdWString());
     const auto program = QStringLiteral("native_webengine_loopback.exe");
