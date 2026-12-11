@@ -293,9 +293,39 @@ def exercise_merge_file_evidence(executable: Path, source: Path) -> None:
     selected.unlink()
     expect("changed")
     selected.write_bytes(b"original")
+    target = work / "3" / "anonymous.docx"
+    existing = target.rename(work / "3" / "different.docx")
+    with closing(sqlite3.connect(fixture)) as db, db:
+        db.execute("UPDATE work_files SET path=?,filename=? WHERE project_id=3", (str(existing), existing.name))
+        active_id = db.execute("SELECT id FROM work_files WHERE project_id=2").fetchone()[0]
+        stale = work / "2" / "stale.docx"
+        old_id = db.execute("""INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns)
+            VALUES(2,?,?,?,?,?,0)""", ("anonymous-incoming", str(stale), stale.name, 8,
+                                       sha256(b"original").hexdigest())).lastrowid
+        db.execute("CREATE TABLE IF NOT EXISTS work_file_supersessions(old_file_id INTEGER PRIMARY KEY,new_file_id INTEGER)")
+        db.execute("INSERT INTO work_file_supersessions(old_file_id,new_file_id) VALUES(?,?)", (old_id, active_id))
+    unchanged = sha256(fixture.read_bytes()).digest()
+
+    def expect_plan(result):
+        subprocess.run([str(executable), "--merge-work-plan", str(fixture), str(work), result], check=True)
+        assert sha256(fixture.read_bytes()).digest() == unchanged
+        assert selected.read_bytes() == b"original" and existing.read_bytes() == b"original"
+
+    expect_plan("same")
+    collision = target.with_name("ANONYMOUS.docx")
+    collision.write_bytes(b"other")
+    expect_plan("changed")
+    collision.unlink()
+    expect_plan("same")
+    with closing(sqlite3.connect(fixture)) as db, db:
+        db.execute("UPDATE work_file_supersessions SET new_file_id=(SELECT id FROM work_files WHERE project_id=3)")
+    unchanged = sha256(fixture.read_bytes()).digest()
+    expect_plan("changed")
+    with closing(sqlite3.connect(fixture)) as db, db:
+        db.execute("UPDATE work_file_supersessions SET new_file_id=?", (active_id,))
     nested = work / "2" / "nested-project"
     nested.mkdir()
-    nested_file = (work / "3" / "anonymous.docx").rename(nested / "distinct.docx")
+    nested_file = existing.rename(nested / "distinct.docx")
     with closing(sqlite3.connect(fixture)) as db, db:
         db.execute("UPDATE project_workspaces SET path=? WHERE project_id=3", (str(nested),))
         db.execute("UPDATE work_files SET path=?,filename=? WHERE project_id=3",

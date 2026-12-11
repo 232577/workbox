@@ -31,7 +31,7 @@
 | PJ07 | 紧急程度及批量加急 | 原站紧急级别与本地加急分别展现；批量操作不漏项 | tests/test_bulk_urgency.py | 隔离：颜色与可访问性 |
 | PJ08 | 批次色标、合并回溯和未分批 | 同项目可有多次收件关联；批次总数不等于筛选后数量 | tests/test_project_batch_markers_ui.py、tests/test_project_batch_merge_history.py | 隔离：部分标签与分组；匿名账号切换时，同批次按账号计数，搜索不改变总数 |
 | PJ09 | 项目归档、删除和恢复 | 隐藏或恢复记录不删除实体材料；选择批量目标需可核对 | tests/test_project_deletion.py、tests/test_bulk_project_delete.py | 隔离：归档、恢复副本 |
-| PJ10 | 项目重命名、并入已有项目 | 先预览再确认；材料、名称别名、批次和有效交付历史保持关联 | tests/test_project_rename_merge_service.py、tests/test_project_merge_database.py、cpp_project_store_contract | 隔离：Windows 只读候选及项目对复核；锁定合并历史中的归属、网页绑定和旧关联、已登记文件/ZIP、交付事件及修订；证据变更要求重新预览。不核验磁盘文件字节，未接入正式确认界面或合并写入 |
+| PJ10 | 项目重命名、并入已有项目 | 先预览再确认；材料、名称别名、批次和有效交付历史保持关联 | tests/test_project_rename_merge_service.py、tests/test_project_merge_database.py、cpp_project_store_contract | 隔离：Windows 只读核对项目归属及记录；对直接存放的现行工作文件核对标识与字节、保持只读句柄，拒绝同名目标及异常版本关系。未核对归档材料字节，未接入确认界面、目标预留或合并写入 |
 | PJ11 | 项目类型、默认类型及选择器 | 可新设默认；不能回填已有类型；统计按当前分类口径 | tests/test_default_project_type.py、tests/test_project_type_picker.py | 待验收 |
 | PJ12 | 项目列表复制、待开发名单、批次及项目表导出 | 明确范围、筛选和选择；导出不修改项目 | tests/test_project_list_copy.py、tests/test_pending_project_export_ui.py、tests/test_project_batch_export.py、tests/test_project_table_export_ui.py | 隔离：已测切号后复制、日常待开发名单范围和明确选中编号校验；未接导出入口、批次或 XLSX 写入 |
 | PJ13 | 交付后看板补位与滚动 | 仅目标移动，下方补位，上方、选择及滚动锚点不跳 | tests/test_project_refresh_performance_ui.py、workbox/desktop/completed_lane_geometry.py | 隔离：补位与选择 |
@@ -75,6 +75,7 @@
 | WS05 | 导入看板、任务绑定及重放 | 账号＋任务号防同名串单；已建项目不重复；恢复登记失败 | tests/test_original_site_projects.py、tests/test_site_task_project_import.py | 隔离：同一 Windows 看板刷新、重复导入和账号变化，不含正式网页 |
 | WS06 | 改派、同名冲突、解绑及任务改版 | 区分更名和新轮次；必须重新核对身份，不能自动绑错 | tests/test_original_site_projects.py、tests/team_delivery/test_account_pair.py | Windows 隔离数据库：原人原轮次的更名可更新；按真实项目 ID 和当前版本验证解绑、换绑预览，取消、冲突、已有原站交付记录时不放行。预览只读，正式改派、解绑仍未接入。 |
 | WS07 | 首交后提交原站状态并回读 | 先成功归档再写同任务；超时先核对且不误报已完成 | tests/team_delivery/test_site_submission.py、tests/team_delivery/test_site_attempt_history.py | 隔离：Windows 看板交付、分阶段读回、防重复；持久回执绑定任务与交付事件，详情区分本机已交付与原站已确认，状态不明不重发。现用客户端及实站未接入。 |
+| WS07a | 读取同事在原站已完成的项目 | 同账号、精确任务 ID；将已存在的待开发卡片显示为网页已完成，重启保持；不本机交付、不写站。未知状态行不影响已验证记录，错账号或弱匹配不移动 | [Python v1.0.0.20261211.1](https://github.com/232577/workbox/releases/tag/v1.0.0.20261211.1)、[#188](https://github.com/232577/workbox/pull/188) | 待验收：独立于 WS07 的入站读同步；未在 C++ 实现或验证 |
 | WS08 | 已归档项目补同步原站 | 确认默认否并显示任务号；保留原件、首次交付时间和事件；旧材料不得补到新一轮 | tests/team_delivery/test_personal_desktop_flow.py、tests/test_original_site_projects.py | Windows 隔离验证：ZIP 经 C++ 确认、浏览器读回；普通文件通过已确认事件与逐件字节校验，拒绝改版、同大小改件和额外数据流。普通文件尚未接浏览器；均未接正式客户端或实站。 |
 | WS09 | 办公室账号配对和团队交件 | 账号和项目配对校验；取消、错账号或资料不全不上传 | tests/team_delivery/test_account_pair.py、tests/team_delivery/test_pair_guard.py | Windows 匿名只读预览：核对双账号、会话、任务和版本；切换或登出须重新确认。未接 UI、上传或实站 |
 | WS10 | 团队收件上传及原件回读 | 确认收件文件与原件一致后才回写原站；两处状态独立 | tests/team_delivery/test_office_handoff.py、tests/team_delivery/test_workbox_upload.py | Windows 隔离：逐字节核对 Word 并重查回执，另以本机模拟端点验证绑定任务、账号和版本后才提交；重启只回读、不重发。尚未接入正式桌面交付入口或任何实站。 |

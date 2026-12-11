@@ -1381,6 +1381,109 @@ bool ProjectStore::verifyRegisteredMergeWorkFiles(
     }
 }
 
+std::optional<VerifiedMergeWorkPlan> ProjectStore::planRegisteredMergeWorkFiles(
+    const FrozenProjectMergePair& pair, const SiteBoardScope& scope,
+    const std::filesystem::path& allowedRoot, std::stop_token stop) const
+{
+#ifdef _WIN32
+    if (stop.stop_requested() || !allowedRoot.has_relative_path() ||
+        !recheckProjectMergePair(pair, scope)) return std::nullopt;
+    try {
+        auto* db = connection_.get();
+        VerifiedMergeWorkPlan plan;
+        std::filesystem::path sourceRoot, targetRoot;
+        const auto directory = [&](const std::filesystem::path& path) {
+            if (!strictLocalChild(allowedRoot, path)) return false;
+            auto current = path.root_path();
+            for (const auto& part : path.relative_path()) {
+                current /= part;
+                const auto attr = GetFileAttributesW(current.c_str());
+                if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) ||
+                    (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) return false;
+            }
+            return true;
+        };
+        {
+            const ReadSnapshot snapshot(db);
+            Statement roots(db, "SELECT project_id,path FROM project_workspaces WHERE project_id IN (?,?)");
+            roots.bind(1, pair.source_.id);
+            roots.bind(2, pair.target_.id);
+            while (roots.next()) {
+                auto& root = roots.integer(0) == pair.source_.id ? sourceRoot : targetRoot;
+                if (!root.empty()) return std::nullopt;
+                root = std::filesystem::u8path(roots.text(1));
+                if (!directory(root)) return std::nullopt;
+            }
+            if (sourceRoot.empty() || targetRoot.empty() || workspaceRootsOverlap(sourceRoot, targetRoot))
+                return std::nullopt;
+
+            Statement table(db, "SELECT type FROM sqlite_master WHERE name='work_file_supersessions'");
+            const bool hasHistory = table.next();
+            if (hasHistory && table.text(0) != "table") return std::nullopt;
+            if (hasHistory) {
+                Statement invalid(db, R"sql(
+                    SELECT 1 FROM work_file_supersessions s
+                    JOIN work_files w ON w.id=s.old_file_id
+                    LEFT JOIN work_files n ON n.id=s.new_file_id
+                    WHERE w.project_id IN (?,?) AND s.new_file_id IS NOT NULL
+                      AND (n.id IS NULL OR n.project_id<>w.project_id OR n.id=w.id) LIMIT 1
+                )sql");
+                invalid.bind(1, pair.source_.id);
+                invalid.bind(2, pair.target_.id);
+                if (invalid.next()) return std::nullopt;
+            }
+            const std::string sql = std::string(
+                "SELECT w.id,w.project_id,w.path,w.size,w.sha256 FROM work_files w WHERE w.project_id IN (?,?) ") +
+                (hasHistory ? "AND NOT EXISTS (SELECT 1 FROM work_file_supersessions s WHERE s.old_file_id=w.id) " : "") +
+                "ORDER BY w.id LIMIT 4097";
+            Statement rows(db, sql.c_str());
+            rows.bind(1, pair.source_.id);
+            rows.bind(2, pair.target_.id);
+            std::vector<std::filesystem::path> occupied;
+            while (rows.next()) {
+                if (stop.stop_requested() || plan.leases_.size() >= 4096) return std::nullopt;
+                const auto id = rows.integer(0);
+                const auto owner = rows.integer(1);
+                const auto path = std::filesystem::u8path(rows.text(2));
+                const auto size = rows.integer(3);
+                auto digest = rows.text(4);
+                const auto& root = owner == pair.source_.id ? sourceRoot : targetRoot;
+                if (id <= 0 || checkScopedFile(root, path, size) != FileCheck::regular) return std::nullopt;
+                auto lease = retainVerifiedMergeWorkFile(path, size, digest, stop);
+                if (!lease) return std::nullopt;
+                plan.leases_.push_back(std::move(lease));
+                if (owner == pair.source_.id) {
+                    if (path.parent_path() != sourceRoot) return std::nullopt;
+                    auto destination = targetRoot / path.filename();
+                    plan.moves_.push_back({id, owner, pair.target_.id, size, path,
+                                           std::move(destination), std::move(digest)});
+                } else {
+                    occupied.push_back(path);
+                }
+            }
+            if (plan.moves_.empty()) return std::nullopt;
+            for (const auto& entry : plan.moves_) {
+                if (stop.stop_requested() ||
+                    std::any_of(occupied.begin(), occupied.end(), [&](const auto& used) {
+                        return workspaceRootsOverlap(used, entry.destination);
+                    })) return std::nullopt;
+                occupied.push_back(entry.destination);
+            }
+        }
+        if (!recheckProjectMergePair(pair, scope) || !directory(sourceRoot) || !directory(targetRoot) ||
+            std::any_of(plan.moves_.begin(), plan.moves_.end(), [&](const auto& entry) {
+                return checkScopedFile(targetRoot, entry.destination, entry.size) != FileCheck::missing;
+            }) || stop.stop_requested()) return std::nullopt;
+        return plan;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+#else
+    (void)pair; (void)scope; (void)allowedRoot; (void)stop;
+    return std::nullopt;
+#endif
+}
+
 ZipDeliverySource ProjectStore::previewZipDelivery(std::int64_t projectId,
                                                     const std::filesystem::path& allowedRoot) const {
     using State = ZipDeliverySourceState;

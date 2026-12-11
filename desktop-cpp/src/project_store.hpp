@@ -1,5 +1,7 @@
 #pragma once
 
+#include "zip_source_integrity.hpp"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -193,6 +195,27 @@ class FrozenProjectMergePair {
     std::string registeredEvidence_; // Private, bounded snapshot; never written to a receipt or log.
 };
 
+struct VerifiedMergeWorkMove {
+    std::int64_t fileId, sourceProjectId, targetProjectId, size;
+    std::filesystem::path source, destination;
+    std::string sha256;
+};
+
+// Read-only, short-lived preview: holds ordinary file handles, not destination
+// reservations or authority to change a project or any files.
+class VerifiedMergeWorkPlan {
+public:
+    VerifiedMergeWorkPlan(VerifiedMergeWorkPlan&&) noexcept = default;
+    VerifiedMergeWorkPlan& operator=(VerifiedMergeWorkPlan&&) noexcept = default;
+    std::span<const VerifiedMergeWorkMove> moves() const noexcept { return moves_; }
+
+private:
+    friend class ProjectStore;
+    VerifiedMergeWorkPlan() = default;
+    std::vector<VerifiedMergeWorkMove> moves_;
+    std::vector<VerifiedMergeWorkFileLease> leases_;
+};
+
 // The source is opened read-only. Edits apply to this process's private snapshot.
 class ProjectStore {
 public:
@@ -218,6 +241,10 @@ public:
     // This does not validate histories, archives, destination conflicts, or authorize a merge.
     bool verifyRegisteredMergeWorkFiles(const FrozenProjectMergePair& pair, const SiteBoardScope& scope,
                                         const std::filesystem::path& allowedRoot, std::stop_token stop = {}) const;
+    // Windows prototype: direct files only, no overwrite, fallback rename, or merging.
+    std::optional<VerifiedMergeWorkPlan> planRegisteredMergeWorkFiles(
+        const FrozenProjectMergePair& pair, const SiteBoardScope& scope,
+        const std::filesystem::path& allowedRoot, std::stop_token stop = {}) const;
 
     // Opt-in checkpoint of the prototype state; never updates or overwrites the source.
     std::filesystem::path saveTrialCopy(const std::filesystem::path& newDirectory) const;

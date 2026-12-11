@@ -733,8 +733,47 @@ int main(int argc, char* argv[]) {
                           "A moved lease must allow reads and deny both writes and deletes.");
                 }
                 check(access(GENERIC_WRITE | DELETE, true), "The last lease owner did not release the file.");
+                check(!store.planRegisteredMergeWorkFiles(*pair, scope, argv[3]),
+                      "Same-name target files must not be silently overwritten.");
 #endif
             }
+            return 0;
+        }
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--merge-work-plan") {
+            const ProjectStore store(argv[2]);
+            const std::filesystem::path workspace(argv[3]);
+            const std::array<std::string_view, 1> tasks{"202"};
+            const workbox::prototype::SiteBoardScope scope{"fixture-material", true, tasks, 9};
+            const auto pair = store.freezeProjectMergePair(2, 3, "匿名测试待交件", scope);
+            check(pair.has_value(), "The fixture must identify both projects.");
+            const auto expected = std::filesystem::path(argv[4]);
+            const auto plan = store.planRegisteredMergeWorkFiles(*pair, scope, workspace);
+            if (expected != "same") {
+                check(!plan, "An ambiguous or occupied destination must be refused.");
+                return 0;
+            }
+            check(plan && plan->moves().size() == 1, "Only the source's current file belongs in the plan.");
+            const auto& entry = plan->moves().front();
+            check(entry.fileId > 0 && entry.sourceProjectId == 2 && entry.targetProjectId == 3 &&
+                      entry.source == workspace / "2" / "anonymous.docx" &&
+                      entry.destination == workspace / "3" / "anonymous.docx" && entry.size == 8 &&
+                      entry.sha256 == "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5",
+                  "The plan must bind the source file identity to its exact destination.");
+#ifdef _WIN32
+            const auto handle = CreateFileW(entry.source.c_str(), GENERIC_WRITE | DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            const auto error = GetLastError();
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+            check(handle == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION,
+                  "Planned sources must stay read-locked for the plan lifetime.");
+            std::stop_source cancelled;
+            cancelled.request_stop();
+            check(!store.planRegisteredMergeWorkFiles(*pair, scope, workspace, cancelled.get_token()),
+                  "Cancellation must refuse a plan.");
+            const workbox::prototype::SiteBoardScope staleScope{"fixture-material", true, tasks, 10};
+            check(!store.planRegisteredMergeWorkFiles(*pair, staleScope, workspace),
+                  "An old project-pair proof must not survive a new login generation.");
+#endif
             return 0;
         }
         if (argc == 5 && std::filesystem::path(argv[1]) == "--merge-evidence") {
