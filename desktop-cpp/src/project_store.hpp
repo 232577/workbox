@@ -227,6 +227,9 @@ public:
     bool canEdit() const noexcept { return editable_; }
     ProjectDetails readProjectDetails(std::int64_t id) const;
     void updateProjectDetails(std::int64_t id, const ProjectDetails& details);
+    // Persisted Python completion evidence only. No local delivery or site write.
+    std::vector<std::int64_t> websiteCompletedProjectIds(const SiteBoardScope& scope) const;
+
     // Read-only first stage: exact stored spelling and verified scope only.
     // No match does not imply uniqueness, and a candidate never authorizes a change.
     std::optional<std::vector<ExactProjectNameCandidate>> listExactProjectNameCandidates(

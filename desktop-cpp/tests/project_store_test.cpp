@@ -794,6 +794,32 @@ int main(int argc, char* argv[]) {
             checkIntakeReceipts(argv[2]);
             return 0;
         }
+        if (argc == 4 && std::filesystem::path(argv[1]) == "--website-completion-contract") {
+            using namespace workbox::prototype;
+            const ProjectStore store(argv[2]);
+            const std::array<std::string_view,5> tasks{"202","203","204","205","206"};
+            const std::array<std::string_view,1> noMatch{"999"};
+            const SiteBoardScope active{"fixture-complete",true,tasks,1};
+            if (std::filesystem::path(argv[3]) == "legacy") {
+                check(store.websiteCompletedProjectIds({"fixture-material",true,tasks,1}).empty(),
+                      "An older schema cannot manufacture website completion evidence.");
+                return 0;
+            }
+            check(store.websiteCompletedProjectIds(active) == std::vector<Id>{2},
+                  "Only an exact, unambiguous current-revision completion should be projected.");
+            check(store.websiteCompletedProjectIds({"fixture-other",true,tasks,2}) == std::vector<Id>{9},
+                  "A different account's same-number task must stay isolated.");
+            check(store.websiteCompletedProjectIds({"fixture-complete",false,tasks,1}).empty() &&
+                  store.websiteCompletedProjectIds({"fixture-complete",true,tasks}).empty() &&
+                  store.websiteCompletedProjectIds({"fixture-complete",true,noMatch,1}).empty(),
+                  "A missing task, unverified list, or missing login generation cannot project completion.");
+            const auto pending=store.listProjects({},Status::pending);
+            check(std::any_of(pending.projects.begin(),pending.projects.end(),
+                         [](const auto& p){return p.id==2 && p.status==Status::pending;}) &&
+                  store.latestDeliveryEventId(2)==0,
+                  "A website observation cannot create a local delivery or change the base project's state.");
+            return 0;
+        }
         if (argc == 3 && std::filesystem::path(argv[1]) == "--export-cross-account-alias-contract") {
             using namespace workbox::prototype;
             const ProjectStore store(argv[2]);

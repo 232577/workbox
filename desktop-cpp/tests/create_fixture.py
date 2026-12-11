@@ -183,6 +183,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             verify_round_trip(source)
             verify_archive_round_trip(source)
             exercise_receipt_contract(executable, source.parent)
+            exercise_website_completion(executable, source.parent)
             if sys.platform == "win32":
                 exercise_merge_evidence(executable, source)
                 if sys.platform == "win32":
@@ -205,6 +206,38 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             stress_before = sha256(stress.read_bytes()).digest()
             subprocess.run([str(executable), "--render-timing-contract", str(stress)], check=True)
             assert sha256(stress.read_bytes()).digest() == stress_before
+
+
+def exercise_website_completion(executable: Path, folder: Path) -> None:
+    source = folder / "website-completion.db"
+    create_fixture(source, 6)
+    before = sha256(source.read_bytes()).digest()
+    subprocess.run([str(executable), "--website-completion-contract", str(source), "legacy"], check=True)
+    assert sha256(source.read_bytes()).digest() == before
+    with closing(sqlite3.connect(source)) as db, db:
+        # The binding schema matches the released Python database.
+        if "website_completed_revision" not in {
+            col[1] for col in db.execute("PRAGMA table_info(original_site_bindings)")
+        }:
+            db.execute("ALTER TABLE original_site_bindings ADD COLUMN website_completed_revision TEXT NOT NULL DEFAULT ''")
+        db.execute("DELETE FROM site_task_project_links WHERE project_id BETWEEN 2 AND 3")
+        db.execute("DELETE FROM original_site_bindings WHERE project_id BETWEEN 2 AND 3")
+        db.executemany("UPDATE projects SET name='same title',status='待开发' WHERE id=?", [(i,) for i in (2, 3, 9, 10, 11, 12)])
+        db.executemany("""INSERT INTO original_site_bindings
+            (account_username,task_id,project_id,title,revision,stage,website_completed_revision)
+            VALUES (?,?,?,'same title','current',?,?)""", [
+            ('fixture-complete', '202', 2, '材料完成', 'current'),
+            ('fixture-complete', '203', 3, '待核对', 'current'),
+            ('fixture-other', '202', 9, '材料完成', 'current'),
+            ('fixture-complete', '204', 10, '材料完成', 'old'),
+            ('fixture-complete', '205', 11, '材料完成', ''),
+            ('fixture-complete', '206', 12, '材料完成', 'current'),
+        ])
+        db.execute("INSERT INTO site_task_project_links(task_id,project_id) VALUES('wrong-task',12)")
+    before = sha256(source.read_bytes()).digest()
+    for _ in range(2):
+        subprocess.run([str(executable), "--website-completion-contract", str(source), "verified"], check=True)
+        assert sha256(source.read_bytes()).digest() == before
 
 
 def exercise_created_date_range(executable: Path, folder: Path) -> None:

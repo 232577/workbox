@@ -832,6 +832,40 @@ SiteBoardVisibility ProjectStore::siteBoardVisibility(std::int64_t projectId, st
     }
 }
 
+std::vector<std::int64_t> ProjectStore::websiteCompletedProjectIds(const SiteBoardScope& scope) const
+{
+    if (!scope.complete || !scope.sessionGeneration.value_or(0) ||
+        scope.account.empty() || scope.taskIds.empty()) return {};
+    try {
+        const std::unordered_set<std::string_view> confirmed(scope.taskIds.begin(), scope.taskIds.end());
+        Statement rows(connection_.get(), R"sql(
+            WITH unique_bindings AS (
+                SELECT active_project_id FROM original_site_active_projects
+                GROUP BY active_project_id HAVING COUNT(*)=1
+            )
+            SELECT p.id, b.task_id
+            FROM unique_bindings u JOIN original_site_active_projects b USING(active_project_id)
+            JOIN projects p ON p.id=b.active_project_id AND p.id=b.project_id
+            WHERE b.account_username=? AND b.available=1 AND b.task_id<>'' AND b.stage='材料完成'
+              AND b.website_completed_revision<>'' AND b.website_completed_revision=b.revision
+              AND p.id>0 AND p.status<>'已交付'
+              AND NOT EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id AND x.deleted_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+            ORDER BY p.id
+        )sql");
+        rows.bind(1, scope.account);
+        std::vector<std::int64_t> result;
+        while (rows.next()) {
+            if (confirmed.contains(rows.text(1))) result.push_back(rows.integer(0));
+        }
+        return result;
+    } catch (const std::runtime_error&) {
+        // Older databases may not contain a verified website completion marker.
+        return {};
+    }
+}
+
 static std::vector<std::string> exportScopeTasks(const SiteBoardScope& scope) {
     std::vector<std::string> result(scope.taskIds.begin(), scope.taskIds.end());
     std::sort(result.begin(), result.end());
