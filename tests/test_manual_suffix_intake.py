@@ -68,6 +68,42 @@ def test_literal_parenthesized_project_name_still_wins(batch, tmp_path):
     assert {row['id'] for row in service.list_projects()} == before
 
 
+@pytest.mark.parametrize('copy_suffix', ['(1)', ' (1)', '（1）'])
+def test_only_terminal_copy_number_is_removed_after_literal_versioned_title(batch, tmp_path, copy_suffix):
+    service, site, owner, tasks = batch
+    title = '匿名现场巡检系统V1.0'
+    numbered_title = title + '（2）'
+    site.sync(owner, [replace(tasks[-2], title=title), replace(tasks[-1], title=numbered_title)])
+    winner = next(row for row in service.list_projects() if row['name'] == numbered_title)
+    before = {row['id'] for row in service.list_projects()}
+    path = material(tmp_path, numbered_title + copy_suffix + '.docx')
+    result = service.receive_path(path, personal_account=owner.username)
+    assert result.get('file', {}).get('project_id') == winner['id'], result
+    assert Path(result['file']['path']).name == path.name
+    assert {row['id'] for row in service.list_projects()} == before
+
+
+def test_first_wechat_word_after_confirmed_empty_delivery_can_be_delivered_normally(batch, tmp_path):
+    service, site, owner, tasks = batch
+    title = '匿名现场巡检系统V1.0'
+    site.sync(owner, [replace(tasks[-1], title=title)])
+    project_id, = (row['id'] for row in service.list_projects())
+    service.confirm_empty_delivery(project_id, confirmed=True)
+    service = DesktopService(tmp_path / 'data' / 'anonymous.db')
+    assert service.get_project(project_id)['local_empty_delivery']
+    path = material(tmp_path, title + '(1).docx')
+    result = service.receive_path(path, personal_account=owner.username)
+    assert result.get('file', {}).get('project_id') == project_id, result
+    assert Path(result['file']['path']).name == path.name
+    assert [row['id'] for row in service.list_projects()] == [project_id]
+    project = service.get_project(project_id)
+    assert project['status'] == '待交付'
+    assert not project['local_empty_delivery'] and not project['website_completed']
+    assert service.db.delivery_history()['event_count'] == 0
+    service.confirm_delivery(project_id, confirmed=True)
+    assert service.db.delivery_history()['event_count'] == 1
+
+
 @pytest.mark.parametrize(
     ('title', 'signed_in', 'should_match'),
     [('1. 匿名现场巡检系统V1.0', True, True),

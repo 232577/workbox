@@ -28,7 +28,9 @@ from workbox.storage.workspace_manager import MAX_PROJECTS_PER_WORKSPACE_CALL, W
 from workbox.storage.snapshot_manager import SnapshotManager
 from workbox.storage.native_files import ZipLease, cancelled, plain_path, path_is_within
 from workbox.storage.zip_manager import CODE as ZIP_PROJECT_CODE, match_projects
-from workbox.storage.file_matcher import match_work_file_projects, new_file_project_name, versioned_word_copy_name
+from workbox.storage.file_matcher import (
+    match_annotated_project_names, match_work_file_projects, new_file_project_name, versioned_word_copy_name,
+)
 from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
 from workbox.projects.site_task_import import import_site_tasks
@@ -186,6 +188,16 @@ def _annotated_original_route(db, source, rows, inside, account):
             choice = uncertain or len(named) != 1 or len(visible) != 1
             return dict(candidates=visible, requires_choice=choice,
                         basis='材料归属需要选择原项目' if choice else '材料文件名匹配已核实项目')
+    # Preserve the established local identity for explicit underscore
+    # annotations like "Project_APP_备注_V2.0 (2)". This does not bypass
+    # the account/version checks for any website-backed project.
+    if copy_name and not account and not bindings:
+        local = match_annotated_project_names(copy_name, list(rows))
+        if local['candidates']:
+            named = {r['id']: r for r in [*local['candidates'], *inside]}
+            visible = [r for r in named.values() if selectable(r)]
+            return dict(candidates=visible, requires_choice=len(named) != 1 or len(visible) != 1,
+                        basis=local['basis'])
     return dict(candidates=[r for r in inside if selectable(r)], requires_choice=True,
                 basis='材料文件名未对应到已核实项目，请选择原项目')
 

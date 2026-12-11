@@ -80,7 +80,14 @@ def versioned_word_copy_name(filename: str) -> str | None:
     if not match:
         return None
     name = match['name'].rstrip()
-    return name if versionless_project_key(name) is not None else None
+    if versionless_project_key(name) is not None:
+        return name
+    # A project may itself end in "(2)". Use the inner suffix only to
+    # recognize the versioned shape; keep it in the name used for matching.
+    numbered_title = _VERSIONED_WORD_COPY.fullmatch(name)
+    if numbered_title and versionless_project_key(numbered_title['name'].rstrip()) is not None:
+        return name
+    return None
 
 
 def match_work_file_projects(filename: str, projects: list[dict], *, include_annotations=True) -> dict:
