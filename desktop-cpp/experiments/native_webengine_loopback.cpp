@@ -92,13 +92,26 @@ QJsonObject verifiedReply(const QString& payload) {
     const auto snapshot = decodeSnapshot({{"account", first}, {"rows", inputs}});
     QJsonArray ids;
     QJsonArray active;
+    const auto rowOf = [](const Task& task) {
+        return QJsonObject{{"id", task.id}, {"title", task.title}, {"owner", task.owner},
+                           {"updated", task.updated}, {"status", task.rawStatus}};
+    };
     for (const auto& task : activeTasks(snapshot)) {
         ids.append(task.id);
-        active.append(QJsonObject{{"id", task.id}, {"title", task.title}, {"owner", task.owner},
-                                 {"updated", task.updated}, {"status", task.rawStatus}});
+        active.append(rowOf(task));
     }
-    return {{"account", username}, {"tasks", ids}, {"listed", packet.value("listed")},
-            {"snapshot", QJsonObject{{"account", first}, {"rows", active}}}};
+    QJsonObject result{{"account", username}, {"tasks", ids}, {"listed", packet.value("listed")},
+                       {"snapshot", QJsonObject{{"account", first}, {"rows", active}}}};
+    // Positive completion evidence is separate from tasks eligible for import.
+    // An absent/unverified list is not evidence, even when the account responds.
+    if (packet.value("listed").toBool()) {
+        QJsonArray completed;
+        for (const auto& task : snapshot.tasks)
+            if (task.stage == Stage::completed)
+                completed.append(rowOf(task));
+        result.insert("completionSnapshot", QJsonObject{{"account", first}, {"rows", completed}});
+    }
+    return result;
 }
 } // namespace
 

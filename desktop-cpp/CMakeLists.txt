@@ -128,6 +128,11 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME cpp_saved_login_decision_contract COMMAND saved_login_trial_test)
     if(TARGET native_webengine_loopback)
+        add_test(NAME cpp_optional_native_webengine_snapshot
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_loopback.py"
+                    "$<TARGET_FILE:native_webengine_loopback>")
+        set_tests_properties(cpp_optional_native_webengine_snapshot PROPERTIES TIMEOUT 260
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
         add_test(NAME cpp_optional_native_webengine_session_recovery
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_session.py"
                     "$<TARGET_FILE:native_webengine_loopback>")

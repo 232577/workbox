@@ -62,6 +62,9 @@ bool isSiteId(const QString& value)
 
 Stage readStage(const QString& status)
 {
+    if (status == QStringLiteral("\u6750\u6599\u5b8c\u6210")) {
+        return Stage::completed;
+    }
     if (status == QStringLiteral("待制作")) {
         return Stage::ready;
     }

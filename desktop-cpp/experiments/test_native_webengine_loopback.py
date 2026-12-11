@@ -20,6 +20,12 @@ TASKS = [
      "updated": "2026-12-01", "matStatus": "\u5f85\u5236\u4f5c"},
     {"id": "203", "name": "Already done", "matOwner": "fixture-a", "matOwnerName": "Alias",
      "updated": "2026-12-01", "matStatus": "\u5df2\u5b8c\u6210"},
+    {"id": "205", "name": "Material done", "matOwner": "fixture-a", "matOwnerName": "Alias",
+     "updated": "2026-12-02", "matStatus": "\u6750\u6599\u5b8c\u6210"},
+    {"id": "206", "name": "Other state", "matOwner": "fixture-a", "matOwnerName": "Alias",
+     "updated": "2026-12-02", "matStatus": "\u65b0\u72b6\u6001"},
+    {"id": "207", "name": "Other account", "matOwner": "fixture-b", "matOwnerName": "Alias",
+     "updated": "2026-12-02", "matStatus": "\u6750\u6599\u5b8c\u6210"},
 ]
 
 
@@ -127,7 +133,16 @@ def scenario(probe, config, mode, alternate_port):
                                              "role": MATERIAL, "version": 1},
                                  "rows": [{"id": "201", "title": "Shared title", "owner": "Alias",
                                            "updated": "2026-12-01", "status": TASKS[0]["matStatus"]}]}}
-        assert json.loads(result.stdout) == expected, (mode, result)
+        actual = json.loads(result.stdout)
+        if expected["listed"]:
+            completed = [{
+                "id": source["id"], "title": source["name"], "owner": source["matOwnerName"],
+                "updated": source["updated"], "status": source["matStatus"],
+            } for source in (TASKS[2], TASKS[3])]
+            assert actual.pop("completionSnapshot", None) == {
+                "account": expected["snapshot"]["account"], "rows": completed,
+            }, (mode, "verified completion evidence is missing or wrong", actual)
+        assert actual == expected, (mode, result)
     else:
         assert result.returncode == (4 if mode == "redirect" else 5) and not result.stdout, (
             mode, result, history)
