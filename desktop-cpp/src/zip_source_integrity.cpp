@@ -1,4 +1,5 @@
 #include "zip_source_integrity.hpp"
+#include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -71,7 +72,7 @@ bool visitRecordedZipBytes(const std::filesystem::path& file, std::int64_t expec
             !std::all_of(expectedSha256.begin(), expectedSha256.end(), [](char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
             })) return false;
-    const File source{CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    File source{CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
     if (source.value == INVALID_HANDLE_VALUE || GetFileType(source.value) != FILE_TYPE_DISK ||
             !sameLocalName(source.value, file)) return false;
@@ -111,7 +112,7 @@ bool visitRecordedZipBytes(const std::filesystem::path& file, std::int64_t expec
         if (hex[actual[i] >> 4] != expectedSha256[i * 2] || hex[actual[i] & 15] != expectedSha256[i * 2 + 1])
             return false;
     }
-    return !stop.stop_requested() && onVerified();
+    return !stop.stop_requested() && onVerified(source);
 }
 
 struct TrialFile {
@@ -168,6 +169,48 @@ bool publishTrial(HANDLE staged, HANDLE directory, const std::wstring& filename)
 }  // namespace
 #endif
 
+VerifiedMergeWorkFileLease::~VerifiedMergeWorkFileLease()
+{
+#ifdef _WIN32
+    if (handle_) CloseHandle(handle_);
+#endif
+}
+
+VerifiedMergeWorkFileLease::VerifiedMergeWorkFileLease(VerifiedMergeWorkFileLease&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)) {}
+
+VerifiedMergeWorkFileLease& VerifiedMergeWorkFileLease::operator=(VerifiedMergeWorkFileLease&& other) noexcept
+{
+    if (this != &other) {
+        VerifiedMergeWorkFileLease previous(std::move(*this));
+        handle_ = std::exchange(other.handle_, nullptr);
+    }
+    return *this;
+}
+
+VerifiedMergeWorkFileLease retainVerifiedMergeWorkFile(
+    const std::filesystem::path& file, std::int64_t size, std::string_view digest, std::stop_token stop)
+{
+    VerifiedMergeWorkFileLease lease;
+#ifdef _WIN32
+    const auto verified = visitRecordedZipBytes(file, size, digest, stop,
+        [](const void*, DWORD) { return true; }, [&](File& source) {
+            BY_HANDLE_FILE_INFORMATION finalIdentity{};
+            LARGE_INTEGER start{};
+            if (!GetFileInformationByHandle(source.value, &finalIdentity) ||
+                finalIdentity.nNumberOfLinks != 1 || !sameLocalName(source.value, file) ||
+                !SetFilePointerEx(source.value, start, nullptr, FILE_BEGIN) || stop.stop_requested())
+                return false;
+            lease.handle_ = std::exchange(source.value, INVALID_HANDLE_VALUE);
+            return true;
+        }, true);
+    if (!verified || stop.stop_requested()) return {};
+#else
+    (void)file; (void)size; (void)digest; (void)stop;
+#endif
+    return lease;
+}
+
 bool matchesRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,
                              std::string_view expectedSha256, std::stop_token stop)
 {
@@ -179,7 +222,7 @@ bool matchesUnaliasedMergeWorkFile(const std::filesystem::path& file, std::int64
 {
 #ifdef _WIN32
     return visitRecordedZipBytes(file, expectedSize, expectedSha256, stop,
-                                [](const void*, DWORD) { return true; }, [] { return true; }, true);
+                                [](const void*, DWORD) { return true; }, [](File&) { return true; }, true);
 #else
     (void)file; (void)expectedSize; (void)expectedSha256; (void)stop;
     return false;
@@ -192,7 +235,7 @@ bool withVerifiedZipSourceForTrial(const std::filesystem::path& file, std::int64
 {
 #ifdef _WIN32
     return guarded && visitRecordedZipBytes(file, expectedSize, expectedSha256, stop,
-                                             [](const void*, DWORD) { return true; }, guarded);
+                                             [](const void*, DWORD) { return true; }, [&](File&) { return guarded(); });
 #else
     (void)file; (void)expectedSize; (void)expectedSha256; (void)stop; (void)guarded;
     return false;
@@ -227,7 +270,7 @@ bool copyRecordedZipForTrial(const std::filesystem::path& file, std::int64_t exp
         [&](const void* block, DWORD count) {
             DWORD written = 0;
             return WriteFile(stage.value, block, count, &written, nullptr) && written == count;
-        }, [&] {
+        }, [&](File&) {
             if (stop.stop_requested() || !FlushFileBuffers(stage.value) ||
                     !sameLocalName(root.value, directory) || stop.stop_requested()) return false;
             stage.published = publishTrial(stage.value, root.value, filename);

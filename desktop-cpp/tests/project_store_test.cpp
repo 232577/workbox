@@ -9,6 +9,13 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -705,6 +712,28 @@ int main(int argc, char* argv[]) {
                 const auto volume = std::filesystem::path(argv[3]).root_path();
                 check(!store.verifyRegisteredMergeWorkFiles(*pair, scope, volume),
                       "A whole volume is not an authorized materials directory.");
+#ifdef _WIN32
+                const auto file = std::filesystem::path(argv[3]) / L"2" / L"anonymous.docx";
+                constexpr std::string_view digest = "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5";
+                const auto access = [&](DWORD requested, bool permitted) {
+                    const auto handle = CreateFileW(file.c_str(), requested,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+                    const auto error = GetLastError();
+                    const bool opened = handle != INVALID_HANDLE_VALUE;
+                    if (opened) CloseHandle(handle);
+                    return permitted ? opened : !opened && error == ERROR_SHARING_VIOLATION;
+                };
+                check(access(GENERIC_WRITE | DELETE, true), "Fixture was unexpectedly locked before validation.");
+                {
+                    auto lease = workbox::prototype::retainVerifiedMergeWorkFile(file, 8, digest);
+                    check(static_cast<bool>(lease), "A verified ordinary file should return an active lease.");
+                    auto moved = std::move(lease);
+                    check(!lease && moved && access(GENERIC_READ, true) &&
+                          access(GENERIC_WRITE, false) && access(DELETE, false),
+                          "A moved lease must allow reads and deny both writes and deletes.");
+                }
+                check(access(GENERIC_WRITE | DELETE, true), "The last lease owner did not release the file.");
+#endif
             }
             return 0;
         }
