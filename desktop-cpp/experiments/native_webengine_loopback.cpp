@@ -119,16 +119,19 @@ QJsonObject verifiedReply(const QString& payload) {
     // Positive completion evidence is separate from tasks eligible for import.
     // An absent/unverified list is not evidence, even when the account responds.
     if (packet.value("listed").toBool()) {
-        QJsonArray completed;
+        QJsonArray completed, returned;
         for (const auto& task : snapshot.tasks) {
-            if (task.stage != Stage::completed) continue;
+            if (task.stage != Stage::completed && task.stage != Stage::returned) continue;
             const auto observedAt = orderedObservation(task.updated);
             if (observedAt.isEmpty()) continue;
             auto row = rowOf(task);
             row.insert("observedAt", observedAt);
-            completed.append(row);
+            if (task.stage == Stage::completed) completed.append(row);
+            else returned.append(row);
         }
         result.insert("completionSnapshot", QJsonObject{{"account", first}, {"rows", completed}});
+        if (!returned.isEmpty())
+            result.insert("returnSnapshot", QJsonObject{{"account", first}, {"rows", returned}});
     }
     return result;
 }

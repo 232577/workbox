@@ -29,7 +29,7 @@ struct SiteBoardScopeTrial {
 std::unique_ptr<QWidget> createSiteBoardScopeTrialWindow(const std::filesystem::path& source,
                                                          SiteBoardScopeTrial scope);
 bool refreshSiteBoardScopeTrialWindow(QWidget& window, SiteBoardScopeTrial scope);
-bool refreshVerifiedCompletionFixtureWindow(QWidget& window, const std::filesystem::path& snapshot);
+bool refreshVerifiedCompletionFixtureWindow(QWidget& window, const std::filesystem::path& snapshot, bool expectCompleted = true);
 class StartupStore;
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,
                                                  std::unique_ptr<StartupStore> store);

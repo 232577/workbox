@@ -82,7 +82,7 @@ def run(board, restored=False):
         print("new task appeared after one retry in the restarted board; restored homepage issued no cookie")
 
 
-def run_completion(board, *, switch_account=False):
+def run_completion(board, *, switch_account=False, returned=False, stale=False):
     account_reads = 0
 
     def respond(method, path):
@@ -98,6 +98,10 @@ def run_completion(board, *, switch_account=False):
             actor = {**ORIGINAL, "account": "fixture-b"} if switch_account and account_reads == 2 else ORIGINAL
             return 200, "application/json", {"user": actor}
         if path == "/api/state":
+            if returned:
+                when = "2026-11-30T16:01:20Z" if stale else "2026-12-01T15:00:00Z"
+                row = {**TASKS[2], "updated": when, "matStatus": "预审退回"}
+                return 200, "application/json", {"projects": [*TASKS[:2], row, *TASKS[3:]]}
             return 200, "application/json", {"projects": TASKS}
         return 404, "application/json", {}
 
@@ -107,7 +111,7 @@ def run_completion(board, *, switch_account=False):
         create_fixture(source)
         with closing(sqlite3.connect(source)) as db, db:
             present = {r[1] for r in db.execute("PRAGMA table_info(original_site_bindings)")}
-            for name in ("website_observed_at", "website_completed_revision", "source_copy_alias"):
+            for name in ("website_observed_at", "website_completed_revision", "source_copy_alias", "return_revision"):
                 if name not in present:
                     db.execute(f"ALTER TABLE original_site_bindings ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
             db.execute("DELETE FROM original_site_bindings WHERE project_id=2")
@@ -115,10 +119,17 @@ def run_completion(board, *, switch_account=False):
                 (account_username,task_id,project_id,title,revision,stage,website_observed_at)
                 VALUES ('fixture-a','203',2,'Already done','before','进行中','2026-11-29T00:00:00.000000+00:00')""")
             db.execute("UPDATE projects SET status='待开发' WHERE id=2")
+            if returned:
+                revision = "observed-" + "a" * 64
+                db.execute("""UPDATE original_site_bindings SET available=0,stage='材料完成',
+                              website_observed_at='2026-11-30T16:01:20.000000+00:00',
+                              revision=?,website_completed_revision=? WHERE project_id=2""",
+                           (revision, revision))
         before = hashlib.sha256(source.read_bytes()).digest()
         config = folder / "profile.json"
         config.write_text('{"version":1,"locators":{"materialList":"work-items-v2"}}', encoding="utf-8")
-        first = subprocess.run([board, "--completion-fixture", source, config, str(port)],
+        first = subprocess.run([board, "--return-fixture" if returned else "--completion-fixture",
+                                source, config, str(port)],
                                capture_output=True, timeout=28)
         saved = folder / "completed-trial" / "workbox-trial.db"
         assert requests == [("GET", path) for path in ("/material-fixture", "/api/me", "/api/state", "/api/me")]
@@ -126,15 +137,26 @@ def run_completion(board, *, switch_account=False):
             assert first.returncode == 17 and not saved.parent.exists(), (first, requests)
             assert hashlib.sha256(source.read_bytes()).digest() == before
             return
+        if stale:
+            assert first.returncode == 21 and not saved.parent.exists(), (first, requests)
+            assert hashlib.sha256(source.read_bytes()).digest() == before
+            return
         assert first.returncode == 0 and b"updated-same-window" in first.stdout, (first, requests)
         with closing(sqlite3.connect(saved)) as db, closing(sqlite3.connect(source)) as baseline:
-            assert db.execute("""SELECT available,stage,website_completed_revision=revision,website_observed_at
-                                 FROM original_site_bindings WHERE project_id=2""").fetchone() == (
-                0, "材料完成", 1, "2026-11-30T16:01:20.000000+00:00")
+            marker = db.execute("""SELECT available,stage,website_completed_revision,revision,
+                                   website_observed_at,return_revision
+                                   FROM original_site_bindings WHERE project_id=2""").fetchone()
+            if returned:
+                assert marker[0:3] == (1, "预审退回", "") and marker[4:] == (
+                    "2026-12-01T15:00:00.000000+00:00", marker[3]), marker
+            else:
+                assert marker[0:2] == (0, "材料完成") and marker[2] == marker[3] and marker[4] == (
+                    "2026-11-30T16:01:20.000000+00:00"), marker
             for query in ("SELECT * FROM original_site_bindings WHERE project_id<>2 ORDER BY project_id",
                           "SELECT * FROM projects ORDER BY id", "SELECT * FROM delivery_events ORDER BY id"):
                 assert db.execute(query).fetchall() == baseline.execute(query).fetchall()
-        second = subprocess.run([board, "--completion-readback", saved], capture_output=True, timeout=18)
+        second = subprocess.run([board, "--return-readback" if returned else "--completion-readback", saved],
+                                capture_output=True, timeout=18)
         assert second.returncode == 0 and b"reopened" in second.stdout, second
         assert hashlib.sha256(source.read_bytes()).digest() == before
     print("verified anonymous browser completion reopened in a separate native board; only expected GETs")
@@ -145,3 +167,6 @@ if __name__ == "__main__":
     run(sys.argv[1], restored=True)
     run_completion(sys.argv[1])
     run_completion(sys.argv[1], switch_account=True)
+    run_completion(sys.argv[1], returned=True)
+    run_completion(sys.argv[1], returned=True, stale=True)
+    run_completion(sys.argv[1], returned=True, switch_account=True)

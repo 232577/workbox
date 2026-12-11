@@ -1077,7 +1077,7 @@ public:
         return reload();
     }
 
-    bool refreshVerifiedCompletionFixture(const std::filesystem::path& snapshot)
+    bool refreshVerifiedCompletionFixture(const std::filesystem::path& snapshot, bool expectCompleted)
     {
         if (!siteBoardTrial_ || source_.filename() != "anonymous-browser-completion.db" ||
             siteBoardTrial_->account != "fixture-a" || !siteBoardTrial_->complete ||
@@ -1088,8 +1088,13 @@ public:
                 source_.parent_path() / "completed-trial" / "workbox-trial.db") return false;
             ProjectStore completed(snapshot);
             const std::array<std::string_view,1> ids{"203"};
-            if (completed.websiteCompletedProjectIds({"fixture-a",true,ids,1}) !=
-                std::vector<std::int64_t>{2}) return false;
+            const auto expected = expectCompleted ? std::vector<std::int64_t>{2} : std::vector<std::int64_t>{};
+            if (completed.websiteCompletedProjectIds({"fixture-a",true,ids,1}) != expected) return false;
+            const auto listing=completed.listProjects();
+            if (std::count_if(listing.projects.begin(),listing.projects.end(),[](const Project& p){
+                return p.id==2 && p.originalSiteBinding && p.originalSiteBinding->accountUsername=="fixture-a" &&
+                       p.originalSiteBinding->taskId=="203";
+            }) != 1) return false;
             store_ = std::move(completed);
             return reload();
         } catch (const std::exception&) { return false; }
@@ -2399,10 +2404,10 @@ bool refreshSiteBoardScopeTrialWindow(QWidget& window, SiteBoardScopeTrial scope
     return prototype && prototype->refreshSiteBoardScopeTrial(std::move(scope));
 }
 
-bool refreshVerifiedCompletionFixtureWindow(QWidget& window, const std::filesystem::path& snapshot)
+bool refreshVerifiedCompletionFixtureWindow(QWidget& window, const std::filesystem::path& snapshot, bool expectCompleted)
 {
     auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
-    return prototype && prototype->refreshVerifiedCompletionFixture(snapshot);
+    return prototype && prototype->refreshVerifiedCompletionFixture(snapshot, expectCompleted);
 }
 
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,

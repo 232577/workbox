@@ -37,13 +37,13 @@ std::filesystem::path nativePath(const QString& path)
 #endif
 }
 
-bool showsCompleted(QWidget& window)
+bool showsStatus(QWidget& window, const QString& status)
 {
     for (auto* view : window.findChildren<QTableView*>()) {
         if (view->accessibleName()!=QStringLiteral("项目清单")) continue;
         for (int i=0;i<view->model()->rowCount();++i) {
             if (view->model()->index(i,0).data().toString()==QStringLiteral("匿名测试百分比%") &&
-                view->model()->index(i,1).data().toString()==QStringLiteral("网页已完成")) return true;
+                view->model()->index(i,1).data().toString()==status) return true;
         }
     }
     return false;
@@ -54,7 +54,12 @@ int runCompletionFixture(const QStringList& args)
     using namespace workbox::prototype;
     using namespace workbox::original_site;
     try {
-        const bool readback = args.value(1) == QStringLiteral("--completion-readback");
+        const auto mode=args.value(1);
+        const bool returned=mode==QStringLiteral("--return-fixture") || mode==QStringLiteral("--return-readback");
+        const bool readback=mode==QStringLiteral("--completion-readback") || mode==QStringLiteral("--return-readback");
+        const auto completedStatus=QStringLiteral("网页已完成");
+        const auto pendingStatus=QStringLiteral("待开发");
+        const auto resultStatus=returned?pendingStatus:completedStatus;
         if (args.size() != (readback ? 3 : 5)) return 11;
         const auto db = std::filesystem::canonical(nativePath(args[2]));
         const auto dir = readback ? db.parent_path().parent_path() : db.parent_path();
@@ -68,7 +73,7 @@ int runCompletionFixture(const QStringList& args)
             if (db.filename()!="workbox-trial.db" || db.parent_path().filename()!="completed-trial") return 13;
             auto window = createSiteBoardScopeTrialWindow(db,{account,true,{"203"},1});
             window->show();
-            if (!showsCompleted(*window)) return 14;
+            if (!showsStatus(*window,resultStatus)) return 14;
             std::cout << "reopened\n";
             return 0;
         }
@@ -84,7 +89,7 @@ int runCompletionFixture(const QStringList& args)
 #endif
         auto window = createSiteBoardScopeTrialWindow(db,{account,true,{"203"},1});
         window->show();
-        if (showsCompleted(*window)) return 24;
+        if (!showsStatus(*window,returned?completedStatus:pendingStatus)) return 24;
         QProcess browser;
         QEventLoop waiting;
         QTimer deadline;
@@ -105,23 +110,26 @@ int runCompletionFixture(const QStringList& args)
             browser.exitStatus()!=QProcess::NormalExit || browser.exitCode()!=0)
             return 17;
         const auto packet=QJsonDocument::fromJson(browser.readAllStandardOutput()).object();
+        const auto key=returned?QStringLiteral("returnSnapshot"):QStringLiteral("completionSnapshot");
         if (packet.value("listed")!=QJsonValue(true) || packet.value("account")!=QJsonValue("fixture-a") ||
-            !packet.value("completionSnapshot").isObject()) return 18;
-        const auto wire=packet.value("completionSnapshot").toObject();
+            !packet.value(key).isObject()) return 18;
+        const auto wire=packet.value(key).toObject();
         const auto verified=decodeSnapshot(wire);
         if (!verified.account || canonicalUsername(verified.account->username)!=QStringLiteral("fixture-a") ||
             verified.account->role!=Role::material || verified.account->version!=1) return 19;
         ProjectStore store(db);
-        if (!store.websiteCompletedProjectIds(scope).empty()) return 20;
+        const auto before=returned?std::vector<std::int64_t>{2}:std::vector<std::int64_t>{};
+        const auto after=returned?std::vector<std::int64_t>{}:std::vector<std::int64_t>{2};
+        if (store.websiteCompletedProjectIds(scope)!=before) return 20;
         for (qsizetype i=0;i<verified.tasks.size();++i) {
             const auto& row=verified.tasks.at(i);
-            if (row.id!=QStringLiteral("203") || row.stage!=Stage::completed) continue;
+            if (row.id!=QStringLiteral("203") || row.stage!=(returned?Stage::returned:Stage::completed)) continue;
             const auto timestamp=wire.value("rows").toArray().at(i).toObject().value("observedAt").toString();
             if (!store.applyOrderedSiteObservation(scope,{row.id.toStdString(),row.title.toStdString(),
-                  row.revision.toStdString(),timestamp.toStdString(),"材料完成"}) ||
-                store.websiteCompletedProjectIds(scope)!=std::vector<std::int64_t>{2}) return 21;
+                  row.revision.toStdString(),timestamp.toStdString(),returned?"预审退回":"材料完成"}) ||
+                store.websiteCompletedProjectIds(scope)!=after) return 21;
             const auto saved=store.saveTrialCopy(dir/"completed-trial");
-            if (!refreshVerifiedCompletionFixtureWindow(*window,saved) || !showsCompleted(*window)) return 25;
+            if (!refreshVerifiedCompletionFixtureWindow(*window,saved,!returned) || !showsStatus(*window,resultStatus)) return 25;
             std::cout << "updated-same-window\n";
             return 0;
         }
@@ -141,7 +149,8 @@ int main(int argc, char** argv)
         return 2;
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings.path());
-    if (args.value(1)==QStringLiteral("--completion-fixture") || args.value(1)==QStringLiteral("--completion-readback"))
+    if (args.value(1)==QStringLiteral("--completion-fixture") || args.value(1)==QStringLiteral("--completion-readback") ||
+        args.value(1)==QStringLiteral("--return-fixture") || args.value(1)==QStringLiteral("--return-readback"))
         return runCompletionFixture(args);
     bool portOk = false;
     const auto port = (args.size() == 4 || args.size() == 5) ? args[3].toInt(&portOk) : 0;
