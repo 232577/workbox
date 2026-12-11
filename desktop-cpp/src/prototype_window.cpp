@@ -660,7 +660,8 @@ public:
         : store_(source), source_(source), observeDelivery_(std::move(observer)),
           afterVerified_(std::move(afterVerified)), supplemental_(std::move(supplemental)),
           boardFirst_(layoutMode == PrototypeLayout::boardFirst),
-          importTrial_(importTrial || siteBoardTrial.has_value()), siteBoardTrial_(std::move(siteBoardTrial))
+          importTrial_(importTrial || siteBoardTrial.has_value()), siteBoardTrial_(std::move(siteBoardTrial)),
+          newestSiteBoardGeneration_(siteBoardTrial_ ? siteBoardTrial_->sessionGeneration : std::nullopt)
     {
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
         resize(boardFirst_ ? 1200 : 1010, boardFirst_ ? 780 : 620);
@@ -1072,6 +1073,15 @@ public:
     bool refreshSiteBoardScopeTrial(SiteBoardScopeTrial scope)
     {
         if (!siteBoardTrial_) return false;
+        if (const auto next = scope.sessionGeneration) {
+            if (newestSiteBoardGeneration_ && (*next < *newestSiteBoardGeneration_ ||
+                (*next == *newestSiteBoardGeneration_ &&
+                 (siteBoardTrial_->sessionGeneration != next || siteBoardTrial_->account != scope.account)))) {
+                return false;
+            }
+            newestSiteBoardGeneration_ = next;
+        }
+        // Keep the high-water mark after logout so an in-flight callback cannot restore it.
         if (namePreviewDialog_) namePreviewDialog_->reject();
         siteBoardTrial_ = std::move(scope);
         return reload();
@@ -2342,6 +2352,7 @@ private:
     bool boardFirst_{};
     bool importTrial_{};
     std::optional<SiteBoardScopeTrial> siteBoardTrial_;
+    std::optional<std::uint64_t> newestSiteBoardGeneration_;
     bool detailOpen_{};
     std::array<QLabel*, 3> laneHeaders_{};
     std::array<QListView*, 3> laneViews_{};

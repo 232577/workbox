@@ -1202,6 +1202,19 @@ void testWebsiteCompletionBoard(const std::filesystem::path& source)
     check(refreshSiteBoardScopeTrialWindow(*window,{"fixture-other",true,{"202"},2}) &&
           titles(completed,label)==1 && titles(pending,QStringLiteral("same title"))==0 &&
           table.selectionModel()->selectedRows().isEmpty(),"Switching accounts must not retain the old project.");
+    check(!refreshSiteBoardScopeTrialWindow(*window,{"fixture-complete",true,{"202","203","204","205","206"},1}) &&
+          titles(completed,label)==1 && titles(pending,QStringLiteral("same title"))==0,
+          "A delayed callback from an older browser session must not replace the active account.");
+    check(!refreshSiteBoardScopeTrialWindow(*window,{"fixture-complete",true,{"202","203","204","205","206"},2}),
+          "An active browser generation cannot change accounts in place.");
+    check(refreshSiteBoardScopeTrialWindow(*window,{"",false,{}}) &&
+          titles(completed,label)==0 &&
+          !refreshSiteBoardScopeTrialWindow(*window,{"fixture-other",true,{"202"},2}) &&
+          titles(completed,label)==0,
+          "Signing out must prevent a delayed callback from renewing its revoked browser scope.");
+    check(refreshSiteBoardScopeTrialWindow(*window,{"fixture-other",true,{"202"},3}) &&
+          titles(completed,label)==1,
+          "A newly verified generation can restore the account's board scope.");
 }
 
 void testSiteScopeSwitch(const std::filesystem::path& source)
