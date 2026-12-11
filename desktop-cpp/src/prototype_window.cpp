@@ -1077,6 +1077,24 @@ public:
         return reload();
     }
 
+    bool refreshVerifiedCompletionFixture(const std::filesystem::path& snapshot)
+    {
+        if (!siteBoardTrial_ || source_.filename() != "anonymous-browser-completion.db" ||
+            siteBoardTrial_->account != "fixture-a" || !siteBoardTrial_->complete ||
+            siteBoardTrial_->sessionGeneration != 1 || siteBoardTrial_->taskIds != std::vector<std::string>{"203"})
+            return false;
+        try {
+            if (std::filesystem::canonical(snapshot) !=
+                source_.parent_path() / "completed-trial" / "workbox-trial.db") return false;
+            ProjectStore completed(snapshot);
+            const std::array<std::string_view,1> ids{"203"};
+            if (completed.websiteCompletedProjectIds({"fixture-a",true,ids,1}) !=
+                std::vector<std::int64_t>{2}) return false;
+            store_ = std::move(completed);
+            return reload();
+        } catch (const std::exception&) { return false; }
+    }
+
     bool setTrialSiteState(VerifiedTrialDelivery receipt, TrialSiteState state)
     {
         if (!afterVerified_ || receipt.project<=0 || receipt.event<=0 || receipt.zip<=0) return false;
@@ -2379,6 +2397,12 @@ bool refreshSiteBoardScopeTrialWindow(QWidget& window, SiteBoardScopeTrial scope
 {
     auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
     return prototype && prototype->refreshSiteBoardScopeTrial(std::move(scope));
+}
+
+bool refreshVerifiedCompletionFixtureWindow(QWidget& window, const std::filesystem::path& snapshot)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->refreshVerifiedCompletionFixture(snapshot);
 }
 
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,

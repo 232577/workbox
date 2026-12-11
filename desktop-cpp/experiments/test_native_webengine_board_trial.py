@@ -126,7 +126,7 @@ def run_completion(board, *, switch_account=False):
             assert first.returncode == 17 and not saved.parent.exists(), (first, requests)
             assert hashlib.sha256(source.read_bytes()).digest() == before
             return
-        assert first.returncode == 0, (first, requests)
+        assert first.returncode == 0 and b"updated-same-window" in first.stdout, (first, requests)
         with closing(sqlite3.connect(saved)) as db, closing(sqlite3.connect(source)) as baseline:
             assert db.execute("""SELECT available,stage,website_completed_revision=revision,website_observed_at
                                  FROM original_site_bindings WHERE project_id=2""").fetchone() == (

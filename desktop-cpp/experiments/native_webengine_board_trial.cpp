@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
+#include <QEventLoop>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -36,6 +37,18 @@ std::filesystem::path nativePath(const QString& path)
 #endif
 }
 
+bool showsCompleted(QWidget& window)
+{
+    for (auto* view : window.findChildren<QTableView*>()) {
+        if (view->accessibleName()!=QStringLiteral("项目清单")) continue;
+        for (int i=0;i<view->model()->rowCount();++i) {
+            if (view->model()->index(i,0).data().toString()==QStringLiteral("匿名测试百分比%") &&
+                view->model()->index(i,1).data().toString()==QStringLiteral("网页已完成")) return true;
+        }
+    }
+    return false;
+}
+
 int runCompletionFixture(const QStringList& args)
 {
     using namespace workbox::prototype;
@@ -55,17 +68,9 @@ int runCompletionFixture(const QStringList& args)
             if (db.filename()!="workbox-trial.db" || db.parent_path().filename()!="completed-trial") return 13;
             auto window = createSiteBoardScopeTrialWindow(db,{account,true,{"203"},1});
             window->show();
-            for (auto* view : window->findChildren<QTableView*>()) {
-                if (view->accessibleName()!=QStringLiteral("项目清单")) continue;
-                for (int i=0;i<view->model()->rowCount();++i) {
-                    if (view->model()->index(i,0).data().toString()==QStringLiteral("匿名测试百分比%") &&
-                        view->model()->index(i,1).data().toString()==QStringLiteral("网页已完成")) {
-                        std::cout << "reopened\n";
-                        return 0;
-                    }
-                }
-            }
-            return 14;
+            if (!showsCompleted(*window)) return 14;
+            std::cout << "reopened\n";
+            return 0;
         }
         const auto config=std::filesystem::canonical(nativePath(args[3]));
         if (db.filename()!="anonymous-browser-completion.db" ||
@@ -77,10 +82,27 @@ int runCompletionFixture(const QStringList& args)
 #ifdef _WIN32
         binary+=QStringLiteral(".exe");
 #endif
+        auto window = createSiteBoardScopeTrialWindow(db,{account,true,{"203"},1});
+        window->show();
+        if (showsCompleted(*window)) return 24;
         QProcess browser;
+        QEventLoop waiting;
+        QTimer deadline;
+        deadline.setSingleShot(true);
+        QObject::connect(&deadline,&QTimer::timeout,&waiting,&QEventLoop::quit);
+        QObject::connect(&browser,&QProcess::finished,&waiting,&QEventLoop::quit);
+        QObject::connect(&browser,&QProcess::errorOccurred,&waiting,&QEventLoop::quit);
         browser.start(QDir(QCoreApplication::applicationDirPath()).filePath(binary),
                       {args[3],QString::number(port)});
-        if (!browser.waitForFinished(15000) || browser.exitStatus()!=QProcess::NormalExit || browser.exitCode()!=0)
+        deadline.start(15000);
+        waiting.exec();
+        if (browser.state()!=QProcess::NotRunning) {
+            browser.kill();
+            browser.waitForFinished(2000);
+            return 17;
+        }
+        if (!deadline.isActive() || browser.error()==QProcess::FailedToStart ||
+            browser.exitStatus()!=QProcess::NormalExit || browser.exitCode()!=0)
             return 17;
         const auto packet=QJsonDocument::fromJson(browser.readAllStandardOutput()).object();
         if (packet.value("listed")!=QJsonValue(true) || packet.value("account")!=QJsonValue("fixture-a") ||
@@ -98,7 +120,9 @@ int runCompletionFixture(const QStringList& args)
             if (!store.applyOrderedSiteObservation(scope,{row.id.toStdString(),row.title.toStdString(),
                   row.revision.toStdString(),timestamp.toStdString(),"材料完成"}) ||
                 store.websiteCompletedProjectIds(scope)!=std::vector<std::int64_t>{2}) return 21;
-            (void)store.saveTrialCopy(dir/"completed-trial");
+            const auto saved=store.saveTrialCopy(dir/"completed-trial");
+            if (!refreshVerifiedCompletionFixtureWindow(*window,saved) || !showsCompleted(*window)) return 25;
+            std::cout << "updated-same-window\n";
             return 0;
         }
         return 22;
