@@ -30,7 +30,7 @@ _WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld.value
 _TIMEOUT = 23
 _WRITES = frozenset({'start-material', 'complete-material'})
 _AUTH = frozenset({'/api/login', '/api/logout', '/api/change-password', '/api/setup'})
-_STAGES = {stage.value: stage for stage in (Stage.READY, Stage.WORKING, Stage.RETURNED)}
+_STAGES = {stage.value: stage for stage in (Stage.READY, Stage.WORKING, Stage.RETURNED, Stage.COMPLETED)}
 _STAGES['已完成'] = Stage.COMPLETED
 _URGENCIES = frozenset({'非常紧急', '比较紧急', '紧急', '正常'})
 _MESSAGES = {
@@ -758,11 +758,10 @@ class QtSiteGateway:
             raise GatewayError('原站本人材料有重复编号，请在原站核对。')
         if (result.get('completeRead') is True and all(
                 isinstance(row.get('ownerAccount'), str) and
-                _normalized(row['ownerAccount']) == _normalized(account.username) and
-                task.stage is not Stage.UNKNOWN for row, task in zip(rows, tasks))):
+                _normalized(row['ownerAccount']) == _normalized(account.username) for row in rows)):
             tasks = tuple(replace(task, website_verified_revision=task.revision, website_observed_at=stamp)
-                          if (stamp := _site_timestamp(row['updated'])) or (
-                              task.stage is Stage.COMPLETED and row.get('timestampUnavailable') is True)
+                          if task.stage is not Stage.UNKNOWN and ((stamp := _site_timestamp(row['updated'])) or (
+                              task.stage is Stage.COMPLETED and row.get('timestampUnavailable') is True))
                           else task for row, task in zip(rows, tasks))
         return Snapshot(account, tasks)
 

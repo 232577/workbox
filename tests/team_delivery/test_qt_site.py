@@ -265,6 +265,36 @@ def test_read_only_website_completion_reaches_the_linked_project(site, tmp_path)
     assert not writes(history)
 
 
+@pytest.mark.parametrize('website_status, include_unknown', [('材料完成', False), ('已完成', True)])
+def test_completed_bound_project_survives_real_stage_and_unrelated_row(site, tmp_path, website_status, include_unknown):
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.desktop.toolbox_board import _board_status
+    from workbox.projects.original_site import OriginalSiteProjects
+
+    _, gateway, worker = open_site(site)
+    rows, history = site[4:6]
+    rows[0].update(name='匿名已提交项目', lastOperatedAt='2026-11-26T05:00:00Z')
+    service = DesktopService(tmp_path / 'workbox.db')
+    original = OriginalSiteProjects(service.db, service.workspaces)
+    before = execute(worker, gateway.snapshot)
+    service.sync_personal_site_snapshot(before)
+    project_id = original.binding_for_task(before.account, before.tasks[0])
+    assert _board_status(service.get_project(project_id)) == '待开发'
+
+    rows[0].update(matStatus=website_status, lastOperatedAt='2026-11-26T06:00:00Z')
+    if include_unknown:
+        rows.append(dict(rows[0], id=990101, name='独立的未识别工序', matStatus='匿名未识别工序'))
+    after = execute(worker, gateway.snapshot)
+    service.sync_personal_site_snapshot(after)
+    project = service.get_project(project_id)
+    assert _board_status(project) == '网页已完成'
+    assert project['status'] == '待开发'  # Keep the local source record; change only what the board displays.
+    if include_unknown:
+        unknown = next(task for task in after.tasks if task.id == '990101')
+        assert not unknown.website_verified_revision
+    assert not writes(history)
+
+
 def test_untimed_completion_applies_only_to_the_bound_account_in_qt(site, tmp_path):
     from workbox.desktop.desktop_service import DesktopService
     from workbox.projects.original_site import OriginalSiteProjects
