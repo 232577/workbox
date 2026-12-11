@@ -1,3 +1,12 @@
+# WorkBox 1.0.0 正式安装版 · 2026-12-11 r1
+
+- 构建 v1.0.0.20261211.1，来源提交 f6373aa6bf504249d92f50b74c9fd7679114e666。
+- 修复原站已确认完成的项目仍留在待开发的问题。匹配项目显示「网页已完成」，不会新增本机交付记录，也不会向原站重复提交。完整安装包更新，不包含归档自动清理。
+- 完整安装包 WorkBox-1.0.0-Setup-x64-20261211-r1.exe，135,510,760 字节。安装包 SHA-256：4efb37926fd7d8bfa155350afdb03d01db1250d08caeec05695afc076c2b6c9b。 主程序 SHA-256：8098fbb8fb7c5808c4b8890349ca1e77c3ef555d4b6bcc6c898c0c7df104a557。
+- [Windows 构建](https://github.com/232577/workbox/actions/runs/48692382051) · [Windows 安装与升级验收](https://github.com/232577/workbox/actions/runs/48701324629)。
+
+---
+
 # WorkBox 1.0.0 正式安装版 · 2026-12-10 r1
 
 - 构建 v1.0.0.20261210.1，来源提交 4c767d2e986f2e36c76a4c09b7e5f315b011d7af。
