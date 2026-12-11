@@ -272,6 +272,7 @@ class FloatingController(QObject):
         self.panel.bundle_requested.connect(lambda zid, batch: self.enqueue('核对包内项目', lambda **kw: self.service.snapshots.recognize_bundle(zid, batch_id=batch, **kw)))
         self.panel.delivery_requested.connect(self.deliver_project)
         self.panel.board_delivery_requested.connect(self.deliver_board_project)
+        self.panel.empty_delivery_requested.connect(self.deliver_empty_project)
         self.panel.board_file_drag_requested.connect(self.drag_project_file)
         self.panel.delivery_linkage_save_requested.connect(self.save_delivery_linkage)
         self.panel.delivery_linkage_retry_requested.connect(self.retry_delivery_linkage)
@@ -491,6 +492,24 @@ class FloatingController(QObject):
                 raise ValueError('项目已不在待交付状态，不能重复交付。')
             return resolve_board_delivery(self.service, project_id)
         self._deliver_project(project_id, source)
+
+    def deliver_empty_project(self, project_id):
+        def confirm(cancel_event=None, **_):
+            if cancel_event is not None and cancel_event.is_set():
+                from concurrent.futures import CancelledError
+                raise CancelledError()
+            return self.service.confirm_empty_delivery(project_id, confirmed=True)
+
+        def complete(worker):
+            self._refresh_after_delivery()
+            if worker.cancelled:
+                self.notify('已取消无文件交付。')
+            elif worker.error:
+                self.notify('确认无文件交付失败：' + worker.error, kind='delivery-error')
+            else:
+                self.notify('已在本机确认交付，没有提交到网页。')
+
+        self._queue_delivery((project_id,), '正在确认无文件交付', confirm, complete, '已取消无文件交付。')
 
     def _deliver_project(self, project_id, source):
         def confirm(**kwargs):

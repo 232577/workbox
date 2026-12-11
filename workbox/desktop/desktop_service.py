@@ -28,7 +28,7 @@ from workbox.storage.workspace_manager import MAX_PROJECTS_PER_WORKSPACE_CALL, W
 from workbox.storage.snapshot_manager import SnapshotManager
 from workbox.storage.native_files import ZipLease, cancelled, plain_path, path_is_within
 from workbox.storage.zip_manager import CODE as ZIP_PROJECT_CODE, match_projects
-from workbox.storage.file_matcher import match_work_file_projects, new_file_project_name
+from workbox.storage.file_matcher import match_work_file_projects, new_file_project_name, versioned_word_copy_name
 from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
 from workbox.projects.site_task_import import import_site_tasks
@@ -142,7 +142,9 @@ def _annotated_original_route(db, source, rows, inside, account):
     """A documented material label is not part of the source project's identity."""
     ext = source.suffix.casefold()
     standard = {'.docx': '操作手册', '.zip': '备注'}.get(ext)
-    keys = _material_name_keys(source, standard)
+    copy_name = versioned_word_copy_name(source.name)
+    keys = ((project_name_key(source.stem), project_name_key(copy_name))
+            if copy_name else _material_name_keys(source, standard))
     if not keys:
         return None
     if ext == '.zip' and ZIP_PROJECT_CODE.search(source.stem):
@@ -965,6 +967,44 @@ class DesktopService(WorkBox):
     def archive_work_file(self, project_id, work_file_id, *, confirmed=False, cancel_event=None, progress=None):
         return self.workspaces.archive_existing(project_id, work_file_id,
             confirmed=confirmed, cancel_event=cancel_event)
+
+    def _empty_delivery_project(self, project_id):
+        from workbox.storage.delivery_archive import ProjectDeliveryArchive
+
+        project = self.get_project(project_id)
+        if (project['status'] not in ('待开发', '开发中', '待交付') or any(
+                project.get(key) for key in ('archived_at', 'deleted_at', 'merged_into_id',
+                    'block_reason', 'website_completed', 'delivered_at', 'delivered_zip_id', 'zips'))):
+            raise ValueError('只有没有材料、尚未交付的项目可作本地确认。')
+        with self.db.connect() as connection:
+            if connection.execute('SELECT 1 FROM work_files WHERE project_id=? LIMIT 1', (project_id,)).fetchone():
+                raise ValueError('项目已有登记的工作材料，请核对文件后按正常方式交付。')
+        if project.get('workspace'):
+            root, excluded, _ = ProjectDeliveryArchive._source(self, self.workspaces, project_id)
+            if ProjectDeliveryArchive._files(root, excluded, include_temporary=True):
+                raise ValueError('项目有工作文件，请按正常方式交付。')
+        return project
+
+    def can_confirm_empty_delivery(self, project_id):
+        try:
+            self._empty_delivery_project(project_id)
+        except (KeyError, OSError, ValueError):
+            return False
+        return True
+
+    @_serialized_storage
+    def confirm_empty_delivery(self, project_id, *, confirmed=False):
+        if confirmed is not True:
+            raise ValueError('无文件交付需要你明确确认。')
+        with self.db.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            self.db._assert_projects_editable(connection, project_id)
+            project = self._empty_delivery_project(project_id)
+            connection.execute("""UPDATE projects SET status='已交付',
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?""", (project_id,))
+            connection.execute('INSERT INTO local_empty_deliveries(project_id,previous_status) VALUES (?,?)',
+                               (project_id, project['status']))
+        return project_id
 
     @_serialized_storage
     def confirm_delivery(self, project_id, zip_id=None, *, confirmed=False, cancel_event=None, progress=None):

@@ -37,6 +37,59 @@ def material(tmp_path, name):
 SUFFIXES = ['_操作手册.docx', '_备注.zip']
 
 
+@pytest.mark.parametrize('copy_suffix', ['(1)', '（2）', ' (3)'])
+def test_wechat_copy_of_versioned_word_uses_exact_project(batch, tmp_path, copy_suffix):
+    service, site, owner, tasks = batch
+    site.sync(owner, [
+        replace(tasks[-2], title='匿名现场巡检系统 V1.0'),
+        replace(tasks[-1], title='匿名现场巡检系统 V2.0'),
+    ])
+    wanted = next(row for row in service.list_projects() if row['name'] == '匿名现场巡检系统 V1.0')
+    before = {row['id'] for row in service.list_projects()}
+    path = material(tmp_path, '匿名现场巡检系统 V1.0' + copy_suffix + '.docx')
+    original = path.read_bytes()
+    for _ in range(2):
+        result = service.receive_path(path, personal_account=owner.username)
+        assert result.get('file', {}).get('project_id') == wanted['id'], result
+        assert Path(result['file']['path']).name == path.name
+    assert {row['id'] for row in service.list_projects()} == before
+    assert path.read_bytes() == original
+
+
+def test_literal_parenthesized_project_name_still_wins(batch, tmp_path):
+    service, site, owner, tasks = batch
+    site.sync(owner, [replace(tasks[-2], title='匿名现场巡检系统V1.0'),
+                      replace(tasks[-1], title='匿名现场巡检系统V1.0（2）')])
+    literal = next(row for row in service.list_projects() if row['name'].endswith('（2）'))
+    before = {row['id'] for row in service.list_projects()}
+    result = service.receive_path(material(tmp_path, '匿名现场巡检系统V1.0(2).docx'),
+                                  personal_account=owner.username)
+    assert result.get('file', {}).get('project_id') == literal['id'], result
+    assert {row['id'] for row in service.list_projects()} == before
+
+
+@pytest.mark.parametrize(
+    ('title', 'signed_in', 'should_match'),
+    [('1. 匿名现场巡检系统V1.0', True, True),
+     ('匿名现场巡检系统V1.0', False, False),
+     ('匿名现场巡检系统V2.0', True, False)],
+)
+def test_versioned_wechat_copy_requires_current_unambiguous_owner_and_version(
+        batch, tmp_path, title, signed_in, should_match):
+    service, site, owner, tasks = batch
+    task = replace(tasks[-1], title=title)
+    site.sync(owner, [task])
+    before = {row['id'] for row in service.list_projects()}
+    source = material(tmp_path, '匿名现场巡检系统V1.0(1).docx')
+    account = owner.username if signed_in else 'different-anonymous-account'
+    result = service.receive_path(source, personal_account=account)
+    if should_match:
+        assert result.get('file', {}).get('project_id') == site.binding_for_task(owner, task), result
+    else:
+        assert result.get('intake_choice') and not result.get('file'), result
+    assert {row['id'] for row in service.list_projects()} == before
+
+
 @pytest.mark.parametrize('suffix', SUFFIXES)
 def test_decorated_receive_and_redrag_keep_all_original_ids(batch, tmp_path, suffix):
     service, site, owner, tasks = batch

@@ -64,6 +64,13 @@ CREATE TABLE IF NOT EXISTS project_details (
     due_date TEXT,
     archived_at TEXT
 );
+CREATE TABLE IF NOT EXISTS local_empty_deliveries (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    previous_status TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_local_empty_delivery_project ON local_empty_deliveries(project_id);
 CREATE TABLE IF NOT EXISTS project_deletions (
     project_id INTEGER PRIMARY KEY REFERENCES projects(id),
     deleted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -1621,6 +1628,10 @@ class Database:
                 raise KeyError("项目不存在，请刷新列表。")
             result = dict(row)
             result['website_completed'] = bool(row['website_completed'])
+            result['local_empty_delivery'] = bool(
+                row['status'] == '已交付' and not row['delivered_at'] and not row['delivered_zip_id']
+                and connection.execute('SELECT 1 FROM local_empty_deliveries WHERE project_id=? LIMIT 1',
+                                       (project_id,)).fetchone())
             result["zips"] = [dict(item) for item in connection.execute(
                 "SELECT z.* FROM zips z JOIN zip_project_links l ON l.zip_id=z.id WHERE l.project_id=? ORDER BY z.id DESC", (project_id,)
             )]

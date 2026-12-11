@@ -333,6 +333,7 @@ class CompactPanel(DropSurface, QWidget):
     urgent_requested = Signal(int, bool)
     delivery_requested = Signal(int, object)
     board_delivery_requested = Signal(int)
+    empty_delivery_requested = Signal(int)
     delivery_linkage_save_requested = Signal(str, str)
     delivery_linkage_retry_requested = Signal(int, str)
     board_file_drag_requested = Signal(int, object)
@@ -2139,7 +2140,11 @@ class CompactPanel(DropSurface, QWidget):
             action = add(menu, '补同步开工到这是家',
                          lambda: self.site_start_sync_requested.emit(project_id))
             action.setToolTip('只核对该项目是否进行中；不会提交交付或重发结果不明的开工请求。')
-        if not batch_ids and editable and project['status'] == '已交付' and original_task_id:
+        if (editable and not project.get('website_completed') and not project['zips']
+                and project['status'] in ('待开发', '开发中', '待交付')):
+            add(menu, '确认无文件交付…', lambda: self.confirm_empty_delivery(project_id))
+        if (not batch_ids and editable and project['status'] == '已交付' and original_task_id
+                and not project.get('local_empty_delivery')):
             add(menu, '补同步到这是家…',
                 lambda: self.site_delivery_sync_requested.emit(project_id, original_task_id))
         positions = menu._positions_menu = QMenu('ZIP 位置', menu)
@@ -2453,6 +2458,24 @@ class CompactPanel(DropSurface, QWidget):
             version = next((version for version in project['zips'] if version['id'] == zid), None)
             if zid is None or (version and version.get('bundle_state') != 'needs-review'):
                 self.delivery_requested.emit(project_id, zid)
+
+    def confirm_empty_delivery(self, project_id):
+        project = self._action_project(project_id, editable=True, queue_delivery=True)
+        if not project:
+            return
+        if not self.service.can_confirm_empty_delivery(project_id):
+            self.show_notice('无法确认无文件交付。请检查项目状态和工作文件。')
+            return
+        dialog = QMessageBox(QMessageBox.Question, '确认无文件交付',
+            f'将“{project["name"]}”标记为已交付？\n\n'
+            '只更新本机状态。不生成归档，不计入交付统计，也不会提交到网页。',
+            QMessageBox.Yes | QMessageBox.No, self)
+        dialog.button(QMessageBox.Yes).setText('确认交付')
+        dialog.button(QMessageBox.No).setText('取消')
+        dialog.setDefaultButton(QMessageBox.No)
+        dialog.setEscapeButton(QMessageBox.No)
+        if dialog.exec() == QMessageBox.Yes and self._action_project(project_id, editable=True, queue_delivery=True):
+            self.empty_delivery_requested.emit(project_id)
 
     def deliver_from_board(self, project_id):
         if not self._can_queue_delivery((project_id,)) or (not self.busy and self.business_page_busy()):
