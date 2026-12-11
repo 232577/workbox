@@ -100,6 +100,8 @@ struct Project {
     std::string originalUrgency{};
     std::string createdAt{};
     std::string notePreview{};
+    // Scoped display classification only, never a local delivery state.
+    bool websiteCompleted = false;
 };
 
 struct ProjectListing {
@@ -107,6 +109,7 @@ struct ProjectListing {
     std::array<int, 4> statusCounts{};
     std::size_t receiptWarnings{};
     std::vector<IntakeReceiptBatch> receiptOptions;
+    std::size_t websiteCompletedCount{};
 };
 
 struct ProjectCreatedDateRange {

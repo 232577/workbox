@@ -1166,6 +1166,44 @@ void testSiteBoardScope(const std::filesystem::path& source)
 #endif
 }
 
+void testWebsiteCompletionBoard(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    auto window=createSiteBoardScopeTrialWindow(source, {"fixture-complete",true,{"202","203","204","205","206"},1});
+    window->show();
+    auto& pending=control<QListView>(*window,QStringLiteral("待开发列"));
+    auto& completed=control<QListView>(*window,QStringLiteral("已完成列"));
+    auto& table=control<QTableView>(*window,QStringLiteral("项目清单"));
+    auto& archive=control<QPushButton>(*window,QStringLiteral("归档或恢复所选项目"));
+    auto& target=control<QComboBox>(*window,QStringLiteral("设置选中项目的状态"));
+    auto& filter=control<QComboBox>(*window,QStringLiteral("按状态筛选"));
+    const auto label=QStringLiteral("网页已完成");
+    const auto titles=[&](const auto& view,QString word){
+        int count=0;
+        for(int row=0;row<view.model()->rowCount();++row)
+            if(view.model()->index(row,0).data().toString().contains(word)) ++count;
+        return count;
+    };
+    check(titles(completed,label)==1 && titles(pending,label)==0 && titles(pending,QStringLiteral("same title"))==3,
+          "Only the confirmed card belongs in the completed lane, with a website-only label.");
+    int verified=-1;
+    for(int row=0;row<table.model()->rowCount();++row)
+        if(table.model()->index(row,1).data().toString()==label) verified=row;
+    check(verified>=0,"The project list must distinguish website state from local delivery.");
+    table.selectRow(verified);
+    check(!target.isEnabled()&&!archive.isEnabled(),"Website completion must not authorize editing or archive control.");
+    filter.setCurrentIndex(filter.findText(QStringLiteral("待开发")));
+    check(titles(completed,label)==0 && titles(pending,QStringLiteral("same title"))==3,
+          "The pending filter must exclude the completed project.");
+    filter.setCurrentIndex(0);
+    check(refreshSiteBoardScopeTrialWindow(*window,{"fixture-complete",true,{"202","203","204","205","206"}}) &&
+          titles(completed,label)==0 && titles(pending,QStringLiteral("same title"))==4,
+          "Without a verified session generation, remote completion must not be displayed.");
+    check(refreshSiteBoardScopeTrialWindow(*window,{"fixture-other",true,{"202"},2}) &&
+          titles(completed,label)==1 && titles(pending,QStringLiteral("same title"))==0 &&
+          table.selectionModel()->selectedRows().isEmpty(),"Switching accounts must not retain the old project.");
+}
+
 void testSiteScopeSwitch(const std::filesystem::path& source)
 {
     using namespace workbox::prototype;
@@ -1429,6 +1467,10 @@ int main(int argc, char* argv[])
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferenceRoot.path());
+        if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--website-completion-board")) {
+            testWebsiteCompletionBoard(nativePath(app.arguments().at(2)));
+            return 0;
+        }
         if (app.arguments().size() == 3 && app.arguments().at(1) == QStringLiteral("--site-scope-switch-contract")) {
             testSiteScopeSwitch(nativePath(app.arguments().at(2)));
             return 0;

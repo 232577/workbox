@@ -220,7 +220,8 @@ public:
         }
         switch (index.column()) {
         case 0: return decode(project->name);
-        case 1: return withSyncStatus(statusName(project->status), project->collaboration);
+        case 1: return project->websiteCompleted ? QStringLiteral("网页已完成")
+                                                : withSyncStatus(statusName(project->status), project->collaboration);
         case 2: return decode(project->batchName);
         case 3: return decode(project->dueDate);
         case 4: return project->urgent ? QStringLiteral("是") : QString();
@@ -374,12 +375,15 @@ private:
         const auto appendProject = [this, &mapping, &next](int sourceRow) {
             const auto& project = *source_.projectAt(sourceRow);
             mapping[sourceRow] = static_cast<int>(next.size());
-            next.push_back({sourceRow, withSyncStatus(decode(project.name), project.collaboration), project.id, {},
+            const auto title = decode(project.name);
+            next.push_back({sourceRow, project.websiteCompleted ? title + QStringLiteral("  ·  网页已完成")
+                                   : withSyncStatus(title, project.collaboration), project.id, {},
                             boardUrgency(project)});
         };
         for (int i = 0; i < source_.rowCount(); ++i) {
             const auto& p = *source_.projectAt(i);
-            if (p.status != primary_ && (!secondary_ || p.status != *secondary_)) continue;
+            const auto laneState = p.websiteCompleted ? Status::delivered : p.status;
+            if (laneState != primary_ && (!secondary_ || laneState != *secondary_)) continue;
             ++projectCount_;
             if (primary_ == Status::delivered) {
                 appendProject(i);
@@ -1746,10 +1750,13 @@ private:
                 taskIds.assign(siteBoardTrial_->taskIds.begin(), siteBoardTrial_->taskIds.end());
             }
             const SiteBoardScope scope{siteBoardTrial_ ? std::string_view(siteBoardTrial_->account) : std::string_view{},
-                                       siteBoardTrial_ && siteBoardTrial_->complete, taskIds};
+                                       siteBoardTrial_ && siteBoardTrial_->complete, taskIds,
+                                       siteBoardTrial_ ? siteBoardTrial_->sessionGeneration : std::nullopt};
             const auto* verifiedScope = siteBoardTrial_ ? &scope : nullptr;
             const auto* created = createdRange_ ? &*createdRange_ : nullptr;
-            if (pendingDelivery_.empty() && unverifiedDelivery_.empty()) {
+            const auto completed = verifiedScope && !archive ? store_.websiteCompletedProjectIds(scope)
+                                                             : std::vector<std::int64_t>{};
+            if (pendingDelivery_.empty() && unverifiedDelivery_.empty() && completed.empty()) {
                 render(store_.listProjects(search, status, archive, receipt, verifiedScope, created));
                 return true;
             }
@@ -1758,6 +1765,12 @@ private:
             // pending until its own proof succeeds. Do not alter the snapshot.
             auto listing = store_.listProjects(search, std::nullopt, archive, receipt, verifiedScope, created);
             for (auto& project : listing.projects) {
+                if (std::binary_search(completed.begin(), completed.end(), project.id)) {
+                    project.websiteCompleted = true;
+                    --listing.statusCounts[static_cast<std::size_t>(project.status)];
+                    ++listing.websiteCompletedCount;
+                    continue;
+                }
                 if (project.status != Status::delivered ||
                     (!pendingDelivery_.contains(project.id) && !unverifiedDelivery_.contains(project.id))) continue;
                 --listing.statusCounts[static_cast<std::size_t>(Status::delivered)];
@@ -1765,7 +1778,9 @@ private:
                 project.status = Status::ready;
                 project.collaboration = SyncState::absent;
             }
-            if (status) std::erase_if(listing.projects, [status](const Project& row) { return row.status != *status; });
+            if (status) std::erase_if(listing.projects, [status](const Project& row) {
+                return row.websiteCompleted || row.status != *status;
+            });
             render(std::move(listing));
             return true;
         } catch (const std::exception& error) {
@@ -1827,11 +1842,14 @@ private:
         }
 
         QStringList counts;
-        const auto total = std::accumulate(listing.statusCounts.begin(), listing.statusCounts.end(), 0);
+        const auto total = std::accumulate(listing.statusCounts.begin(), listing.statusCounts.end(),
+                                           listing.websiteCompletedCount);
         counts.append(QStringLiteral("共 %1 项").arg(total));
         for (std::size_t i = 0; i < statuses.size(); ++i) {
             counts.append(QStringLiteral("%1 %2").arg(statusName(statuses[i])).arg(listing.statusCounts[i]));
         }
+        if (listing.websiteCompletedCount)
+            counts.append(QStringLiteral("网页已完成 %1").arg(listing.websiteCompletedCount));
         counts_->setText(counts.join(QStringLiteral("  ·  ")));
         if (listing.receiptWarnings != 0) {
             counts_->setText(counts_->text() + QStringLiteral("  ·  有收件回执无法核实，保留已确认的批次依据"));
@@ -1873,7 +1891,8 @@ private:
         const auto& project = *model_->projectAt(currentSelected ? focusedRow : rows.first().row());
         detailsProject_ = project.id;
         updateMaterials();
-        QStringList details{decode(project.name), statusName(project.status)};
+        QStringList details{decode(project.name), project.websiteCompleted ? QStringLiteral("网页已完成")
+                                                                           : statusName(project.status)};
         if (pendingDelivery_.contains(project.id)) details.append(QStringLiteral("后台交付中"));
         else if (unverifiedDelivery_.contains(project.id)) details.append(QStringLiteral("交付结果待核对，暂不重试"));
         else if (failedDelivery_.contains(project.id)) details.append(QStringLiteral("交付失败，可以重试"));
@@ -1958,7 +1977,7 @@ private:
 
     bool mayPreviewProjectName(const Project& project) const
     {
-        return store_.canEdit() && !archivedView() && !project.blocked && !searchTimer_.isActive();
+        return store_.canEdit() && !archivedView() && !project.blocked && !project.websiteCompleted && !searchTimer_.isActive();
     }
 
     void previewProjectName()
@@ -2009,19 +2028,24 @@ private:
                 std::vector<std::string_view> tasks;
                 if (siteBoardTrial_) tasks.assign(siteBoardTrial_->taskIds.begin(), siteBoardTrial_->taskIds.end());
                 const SiteBoardScope scope{siteBoardTrial_ ? std::string_view(siteBoardTrial_->account) : std::string_view{},
-                                           siteBoardTrial_ && siteBoardTrial_->complete, tasks};
+                                           siteBoardTrial_ && siteBoardTrial_->complete, tasks,
+                                           siteBoardTrial_ ? siteBoardTrial_->sessionGeneration : std::nullopt};
                 const auto answer = store_.previewNormalizedProjectName(sourceId, input.text().toUtf8().toStdString(),
                                                                          siteBoardTrial_ ? &scope : nullptr);
                 if (!answer) {
                     status.setText(QStringLiteral("当前项目不能预览。没有修改任何项目。"));
                     return;
                 }
-                for (const auto& hit : answer->candidates)
+                const auto completed = siteBoardTrial_ ? store_.websiteCompletedProjectIds(scope)
+                                                       : std::vector<std::int64_t>{};
+                for (const auto& hit : answer->candidates) {
+                    if (std::binary_search(completed.begin(), completed.end(), hit.id)) continue;
                     new QTreeWidgetItem(&results, {decode(hit.name), QString::number(hit.id),
                             hit.blocked ? QStringLiteral("不可并入") : QStringLiteral("待核对")});
+                }
                 if (!answer->complete)
                     status.setText(QStringLiteral("部分名称无法核对，不能确认是否同名。"));
-                else if (answer->candidates.empty())
+                else if (results.topLevelItemCount() == 0)
                     status.setText(QStringLiteral("当前范围未见同名候选。没有修改任何项目。"));
                 else
                     status.setText(QStringLiteral("仅预览。名称一致也不会自动合并。"));
@@ -2157,7 +2181,7 @@ private:
             const auto* project = model_->projectAt(index.row());
             if (!project) continue;
             names.append(decode(project->name));
-            if (project->status == Status::pending) pending.push_back(project->id);
+            if (!project->websiteCompleted && project->status == Status::pending) pending.push_back(project->id);
         }
         if (names.isEmpty()) return;
         QApplication::clipboard()->setText(names.join(u'\n'));

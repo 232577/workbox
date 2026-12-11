@@ -1,6 +1,7 @@
 #pragma once
 
 #include "delivery_queue.hpp"
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -23,6 +24,7 @@ struct SiteBoardScopeTrial {
     std::string account;
     bool complete{};
     std::vector<std::string> taskIds;
+    std::optional<std::uint64_t> sessionGeneration{};
 };
 std::unique_ptr<QWidget> createSiteBoardScopeTrialWindow(const std::filesystem::path& source,
                                                          SiteBoardScopeTrial scope);

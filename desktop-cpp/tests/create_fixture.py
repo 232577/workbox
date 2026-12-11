@@ -195,6 +195,7 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
         if verify_original_groups:
             exercise_created_date_range(executable, source.parent)
             exercise_site_board_scope(executable, source.parent)
+            exercise_website_completion(executable, source.parent, board=True)
             exercise_site_board_refresh(executable, source.parent)
             exercise_urgency_contract(executable, source.parent)
             exercise_registered_materials(executable, source.parent)
@@ -208,12 +209,13 @@ def run_test(executable: Path, extra_projects: int, verify_native_save: bool,
             assert sha256(stress.read_bytes()).digest() == stress_before
 
 
-def exercise_website_completion(executable: Path, folder: Path) -> None:
+def exercise_website_completion(executable: Path, folder: Path, *, board=False) -> None:
     source = folder / "website-completion.db"
     create_fixture(source, 6)
     before = sha256(source.read_bytes()).digest()
-    subprocess.run([str(executable), "--website-completion-contract", str(source), "legacy"], check=True)
-    assert sha256(source.read_bytes()).digest() == before
+    if not board:
+        subprocess.run([str(executable), "--website-completion-contract", str(source), "legacy"], check=True)
+        assert sha256(source.read_bytes()).digest() == before
     with closing(sqlite3.connect(source)) as db, db:
         # The binding schema matches the released Python database.
         if "website_completed_revision" not in {
@@ -236,7 +238,9 @@ def exercise_website_completion(executable: Path, folder: Path) -> None:
         db.execute("INSERT INTO site_task_project_links(task_id,project_id) VALUES('wrong-task',12)")
     before = sha256(source.read_bytes()).digest()
     for _ in range(2):
-        subprocess.run([str(executable), "--website-completion-contract", str(source), "verified"], check=True)
+        arguments = ["--website-completion-board", str(source)] if board else [
+            "--website-completion-contract", str(source), "verified"]
+        subprocess.run([str(executable), *arguments], check=True)
         assert sha256(source.read_bytes()).digest() == before
 
 
