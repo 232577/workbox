@@ -37,6 +37,78 @@ def material(tmp_path, name):
 SUFFIXES = ['_操作手册.docx', '_备注.zip']
 
 
+@pytest.mark.parametrize('first, last, match', [
+    ('4、匿名设备统计', '6、匿名抄表平台', False),
+    ('4型匿名设备统计', '6、匿名抄表平台', False),
+    ('4、匿名设备统计', '7、匿名抄表平台', False),
+    ('4匿名设备统计', '6匿名抄表平台', False),
+])
+def test_first_partial_batch_cannot_prove_glued_ordinal(batch, tmp_path, first, last, match):
+    service, site, owner, tasks = batch
+    tasks = [replace(t, title=name, stage=Stage.READY) for t, name in
+             zip(tasks[:3], [first, '5匿名巡检平台 V1.0', last])]
+    site.sync(owner, tasks)
+    target = site.binding_for_task(owner, tasks[1])
+    path = material(tmp_path, '匿名巡检平台 V1.0_操作手册(1).docx')
+    receipt = service.receive_path(path, personal_account=owner.username)
+    if match:
+        assert receipt.get('file', {}).get('project_id') == target
+    else:
+        assert receipt.get('intake_choice') and receipt['routing']['requires_choice']
+    assert len(service.list_projects()) == 3 and not site.pending(owner)
+
+
+@pytest.mark.parametrize('suffix', ['_操作手册(1).docx', '_操作手册（1）.pdf', '_备注(1).zip',
+                                    '(1).docx', '（1）.pdf', '(1).zip', '.docx', '.pdf', '.zip'])
+@pytest.mark.parametrize('partial', [False, True])
+def test_numbered_version_and_stacked_material_labels(batch, tmp_path, suffix, partial):
+    service, site, owner, tasks = batch
+    tasks = [replace(t, stage=Stage.READY, title=f'{i}匿名巡检平台 V{i}.0')
+             for i, t in enumerate(tasks[:3], 1)]
+    site.sync(owner, tasks)
+    target = site.binding_for_task(owner, tasks[1])
+    if partial:
+        site.sync(owner, [tasks[1]])
+        service = DesktopService(tmp_path / 'data' / 'anonymous.db')
+    path = material(tmp_path, '匿名巡检平台 V2.0' + suffix)
+    if path.suffix == '.pdf':
+        path.write_bytes(b'%PDF-1.4\n%%EOF\n')
+    content = path.read_bytes()
+    for _ in range(2):
+        with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+            receipt = service.receive_path(path, personal_account=owner.username)
+        net.assert_not_called()
+        assert not receipt.get('created_project_ids') and not receipt.get('intake_choice'), receipt
+        assert receipt.get('project_id', receipt.get('file', {}).get('project_id')) == target
+        saved = Path(receipt['working_zip_path'] if path.suffix == '.zip' else receipt['file']['path'])
+        assert saved != path and saved.name == path.name and saved.read_bytes() == content
+    assert len(service.list_projects()) == 3 and not site.pending(owner)
+    assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize('extension', ['docx', 'pdf', 'zip'])
+@pytest.mark.parametrize('literal', [False, True])
+def test_unversioned_counter_is_secondary_to_literal_title(batch, tmp_path, extension, literal):
+    service, site, owner, tasks = batch
+    names = ['1设备台账', '2匿名巡检平台', '3匿名巡检平台（1）' if literal else '3设施平台']
+    tasks = [replace(t, stage=Stage.READY, title=name) for t, name in zip(tasks, names)]
+    site.sync(owner, tasks)
+    target = site.binding_for_task(owner, tasks[2 if literal else 1])
+    result = service.receive_path(material(tmp_path, '匿名巡检平台(1).' + extension), personal_account=owner.username)
+    assert result.get('project_id', result.get('file', {}).get('project_id')) == target, result
+    assert len(service.list_projects()) == 3 and not site.pending(owner)
+
+
+def test_unsorted_numeric_unit_is_not_a_source_list_ordinal(batch, tmp_path):
+    service, site, owner, tasks = batch
+    names = ['1、匿名项目甲', '3、匿名项目乙', '2毫米精度监控']
+    tasks = [replace(t, stage=Stage.READY, title=name) for t, name in zip(tasks, names)]
+    site.sync(owner, tasks)
+    result = service.receive_path(material(tmp_path, '毫米精度监控_操作手册(1).docx'), personal_account=owner.username)
+    assert result.get('intake_choice') and not result.get('file'), result
+    assert len(service.list_projects()) == 3 and not site.pending(owner)
+
+
 @pytest.mark.parametrize('copy_suffix', ['(1)', '（2）', ' (3)'])
 def test_wechat_copy_of_versioned_word_uses_exact_project(batch, tmp_path, copy_suffix):
     service, site, owner, tasks = batch
@@ -159,7 +231,7 @@ def test_decorated_receive_and_redrag_keep_all_original_ids(batch, tmp_path, suf
 
 
 @pytest.mark.parametrize('suffix', SUFFIXES)
-@pytest.mark.parametrize('case', ['unknown-owner', 'wrong-owner', 'partial', 'unavailable', 'same-owner-collision', 'two-owners'])
+@pytest.mark.parametrize('case', ['unknown-owner', 'wrong-owner', 'partial-new-revision', 'unavailable', 'same-owner-collision', 'two-owners'])
 def test_uncertain_decorated_receive_does_not_create_or_write(batch, tmp_path, suffix, case):
     service, site, owner, tasks = batch
     if case == 'same-owner-collision':
@@ -170,8 +242,8 @@ def test_uncertain_decorated_receive_does_not_create_or_write(batch, tmp_path, s
         username = None
     elif case == 'wrong-owner':
         username = 'a-different-account'
-    elif case == 'partial':
-        site.sync(owner, tasks[3:])
+    elif case == 'partial-new-revision':
+        site.sync(owner, [*tasks[3:-1], replace(tasks[-1], revision='new-revision')])
     elif case == 'unavailable':
         site.sync(owner, tasks[:-1])
     elif case == 'two-owners':

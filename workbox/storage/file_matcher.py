@@ -71,10 +71,10 @@ def match_annotated_project_names(stem: str, projects: list[dict]) -> dict:
                 basis='完整项目名与下划线附注匹配' if candidates else '未识别文件名')
 
 
-def versioned_word_copy_name(filename: str) -> str | None:
+def versioned_material_copy_name(filename: str) -> str | None:
     """Remove one download counter without removing a real version or renaming the file."""
     source = Path(filename)
-    if source.suffix.casefold() != '.docx':
+    if source.suffix.casefold() not in {'.docx', '.pdf', '.zip'}:
         return None
     match = _VERSIONED_WORD_COPY.fullmatch(_normalized(source.stem))
     if not match:
@@ -133,10 +133,10 @@ def match_work_file_projects(filename: str, projects: list[dict], *, include_ann
     # WeChat often appends (n) without a space. Treat it solely as a
     # comparison against an existing full versioned project, never as a
     # general rule for parentheses or for the name of a newly-created project.
-    if copy_name := versioned_word_copy_name(filename):
+    if copy_name := versioned_material_copy_name(filename):
         candidates = [project for project in projects if _normalized(project['name']).casefold() == copy_name.casefold()]
         if candidates:
-            return {'candidates': candidates, 'basis': '版本完整的 Word 副本编号匹配', 'recognized_name': copy_name}
+            return {'candidates': candidates, 'basis': '版本完整的材料副本编号匹配', 'recognized_name': copy_name}
     if include_annotations:
         return match_annotated_project_names(source.stem, projects)
     return {'candidates': [], 'basis': '未识别文件名', 'recognized_name': None}

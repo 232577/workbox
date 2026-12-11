@@ -264,6 +264,7 @@ CREATE TABLE IF NOT EXISTS original_site_bindings (
     source_batch_name TEXT NOT NULL DEFAULT '',
     source_urgency TEXT NOT NULL DEFAULT '',
     source_copy_alias TEXT,
+    source_intake_alias TEXT NOT NULL DEFAULT '',
     website_completed_revision TEXT NOT NULL DEFAULT '',
     website_observed_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (account_username,task_id)
@@ -320,6 +321,9 @@ class Database:
                     connection.execute(f"ALTER TABLE original_site_bindings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             if 'source_copy_alias' not in binding_columns:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN source_copy_alias TEXT")
+            if 'source_intake_alias' not in binding_columns:
+                connection.execute("ALTER TABLE original_site_bindings ADD COLUMN source_intake_alias TEXT NOT NULL DEFAULT ''")
+                connection.execute("UPDATE original_site_bindings SET source_intake_alias=source_copy_alias WHERE available=1 AND source_copy_alias IS NOT NULL")
             if 'website_completed_revision' not in binding_columns:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN website_completed_revision TEXT NOT NULL DEFAULT ''")
             if 'website_observed_at' not in binding_columns:

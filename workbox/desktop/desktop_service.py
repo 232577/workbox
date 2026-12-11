@@ -29,7 +29,7 @@ from workbox.storage.snapshot_manager import SnapshotManager
 from workbox.storage.native_files import ZipLease, cancelled, plain_path, path_is_within
 from workbox.storage.zip_manager import CODE as ZIP_PROJECT_CODE, match_projects
 from workbox.storage.file_matcher import (
-    match_annotated_project_names, match_work_file_projects, new_file_project_name, versioned_word_copy_name,
+    match_annotated_project_names, match_work_file_projects, new_file_project_name, versioned_material_copy_name,
 )
 from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
@@ -125,11 +125,11 @@ def _original_copy_names(connection):
 _EDITION_MATERIAL_TAG = re.compile(r'[^\W_][\w.\-]{0,22}版\Z')
 
 
-def _material_name_keys(source, standard):
+def _material_name_keys(stem, standard):
     """Full name first, followed by at most two explicit comparison-only labels."""
     if not standard:
         return ()
-    full = project_name_key(source.stem)
+    full = project_name_key(stem)
     base, _, tag = full.rpartition('_')
     if not base or not (tag == standard or _EDITION_MATERIAL_TAG.fullmatch(tag)):
         return ()
@@ -143,19 +143,43 @@ def _material_name_keys(source, standard):
 def _annotated_original_route(db, source, rows, inside, account):
     """A documented material label is not part of the source project's identity."""
     ext = source.suffix.casefold()
-    standard = {'.docx': '操作手册', '.zip': '备注'}.get(ext)
-    copy_name = versioned_word_copy_name(source.name)
-    keys = ((project_name_key(source.stem), project_name_key(copy_name))
-            if copy_name else _material_name_keys(source, standard))
-    if not keys:
+    standard = {'.docx': '操作手册', '.pdf': '操作手册', '.zip': '备注'}.get(ext)
+    if standard is None:
         return None
+    copy_name = versioned_material_copy_name(source.name)
+    keys = ((project_name_key(source.stem), project_name_key(copy_name))
+            if copy_name else _material_name_keys(source.stem, standard))
+    # Counters appended by transfer software describe a material only if an
+    # explicit material label precedes them. Keep literal titles in the race.
+    full = project_name_key(source.stem)
+    counter = re.fullmatch(r'(.+?)\s*\([1-9][0-9]*\)', full)
+    if counter:
+        without_counter = counter[1].rstrip()
+        labeled = _material_name_keys(without_counter, standard)
+        if labeled:
+            keys = (full, *labeled)
+        elif not keys and any(any(value and (project_name_key(value) == without_counter or
+                      possible_glued_number_key(value) == without_counter) for value in
+                      (r['name'], r.get('copy_name'), *r.get('name_aliases', []))) for r in rows):
+            keys = (full, without_counter)
+    if not keys and (not account or not any(
+            possible_glued_number_key(row['name']) == full and not row.get('copy_name')
+            for row in rows)):
+        return None  # Plain local names and already-proved current packets keep the normal fast path.
     if ext == '.zip' and ZIP_PROJECT_CODE.search(source.stem):
         return None  # Explicit project codes have their own routing contract.
     with db.connect() as conn:
         bindings = {}
-        for item in conn.execute('''SELECT c.canonical_id, b.title, b.available, b.account_username
+        for item in conn.execute('''SELECT c.canonical_id, b.title, b.available, b.account_username,
+                                           b.project_id, b.source_intake_alias
                 FROM original_site_bindings b JOIN project_canonical c ON c.project_id=b.project_id'''):
             bindings.setdefault(item['canonical_id'], []).append(item)
+    if not keys:
+        if not account or not any(b['available'] and b['source_intake_alias'] and
+                   possible_glued_number_key(b['title']) == full and project_name_key(b['source_intake_alias']) == full
+                   for group in bindings.values() for b in group):
+            return None
+        keys = (full,)
     if not account and not bindings and keys[0].endswith('_' + standard) and len(keys) == 2:
         return None  # Purely local intake retains its normal provisioning policy.
 
@@ -168,10 +192,14 @@ def _annotated_original_route(db, source, rows, inside, account):
         named, uncertain = {}, False
         for row in rows:
             known = [row['name'], row.get('copy_name'), *row.get('name_aliases', [])]
+            sources = bindings.get(row['id'], [])
+            if (len(sources) == 1 and sources[0]['available'] and row.get('original_task_id')
+                    and sources[0]['project_id'] == row['id']
+                    and project_name_key(sources[0]['title']) == project_name_key(row['name'])):
+                known.append(sources[0]['source_intake_alias'])
             exact = any(value and project_name_key(value) in group for value in known)
             # Source/local names may have diverged, or a batch observation may
             # have expired. Neither is sufficient evidence for automatic intake.
-            sources = bindings.get(row['id'], [])
             suspect = any(value and (possible_glued_number_key(value) == key or
                           original_site_name_match(key, value) in (
                               OriginalSiteNameMatch.FULL, OriginalSiteNameMatch.OMITTED_NUMBER))

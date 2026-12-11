@@ -192,7 +192,7 @@ class OriginalSiteProjects:
     @staticmethod
     def _observe(connection, username, task, project_id, *, packet_alias=None):
         previous = connection.execute('''
-            SELECT round,return_revision,title,source_batch_id,available,source_copy_alias FROM original_site_bindings WHERE task_id=? AND account_username=?
+            SELECT round,return_revision,title,revision,project_id,source_batch_id,available,source_copy_alias FROM original_site_bindings WHERE task_id=? AND account_username=?
         ''', (task.id, username)).fetchone()
         available = task.stage in MATERIAL_PREPARATION_STAGES
         if packet_alias is None:
@@ -202,6 +202,11 @@ class OriginalSiteProjects:
             packet_alias = previous['source_copy_alias'] if same else ''
         if not available:
             packet_alias = ''
+        if previous and not (available and previous['available'] and previous['project_id'] == project_id
+                             and previous['title'] == task.title and previous['revision'] == task.revision
+                             and previous['source_batch_id'] == task.original_batch_id):
+            connection.execute("UPDATE original_site_bindings SET source_intake_alias='' WHERE account_username=? AND task_id=? AND source_intake_alias!=''",
+                               (username, task.id))
         round_id = previous['round'] if previous else 1
         return_revision = previous['return_revision'] if previous else ''
         if task.stage is Stage.RETURNED and task.revision != return_revision:
@@ -221,7 +226,7 @@ class OriginalSiteProjects:
             if not known_return:
                 return_revision = task.revision
         connection.execute('''
-            UPDATE original_site_bindings SET available=0,source_copy_alias=''
+            UPDATE original_site_bindings SET available=0,source_copy_alias='',source_intake_alias=''
             WHERE task_id=? AND account_username!=? AND available=1
         ''', (task.id, username))
         return connection.execute('''
@@ -286,6 +291,7 @@ class OriginalSiteProjects:
                  account=username, batch=t.original_batch_id) for t in observed.values()
         )
         changes, missing_workspaces = 0, []
+        intake_proofs = packet_aliases
         with self.db.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             existing = {row['task_id']: row for row in connection.execute(
@@ -296,9 +302,19 @@ class OriginalSiteProjects:
             for task_id, row in existing.items():
                 if task_id not in observed and row['available']:
                     changes += connection.execute(
-                        "UPDATE original_site_bindings SET available=0,source_copy_alias='' WHERE project_id=?", (row['project_id'],)
+                        "UPDATE original_site_bindings SET available=0,source_copy_alias='',source_intake_alias='' WHERE project_id=?", (row['project_id'],)
                     ).rowcount
             new_projects = self._bind_new_tasks(connection, existing, observed)
+            # A partial batch may reuse previously proved ordinals only when every
+            # observed member still has its exact source identity and generation.
+            contradicted_batches = set()
+            for task in observed.values():
+                prior = existing.get(task.id)
+                if not (prior and prior['available'] and prior['source_intake_alias']
+                        and prior['title'] == task.title and prior['revision'] == task.revision
+                        and prior['source_batch_id'] == task.original_batch_id
+                        and prior['active_project_id'] == prior['project_id']):
+                    contradicted_batches.add(task.original_batch_id)
             for task_id, task in observed.items():
                 row = existing.get(task_id)
                 project_id = row['project_id'] if row else new_projects.get(task_id)
@@ -333,6 +349,16 @@ class OriginalSiteProjects:
                                    (task_id, project_id))
                 observed_change = self._observe(connection, username, task, project_id,
                                                 packet_alias=packet_aliases.get(task_id, ''))
+                intake_alias = intake_proofs.get(task_id, '')
+                if not intake_alias and task.original_batch_id and task.original_batch_id not in contradicted_batches:
+                    intake_alias = row['source_intake_alias']
+                if task.stage not in MATERIAL_PREPARATION_STAGES:
+                    intake_alias = ''
+                if intake_alias or (row and row['source_intake_alias']):
+                    observed_change = max(observed_change, connection.execute(
+                        '''UPDATE original_site_bindings SET source_intake_alias=?
+                           WHERE account_username=? AND task_id=? AND source_intake_alias!=?''',
+                        (intake_alias, username, task_id, intake_alias)).rowcount)
                 if verified:
                     marker = task.revision if task.stage is Stage.COMPLETED else ''
                     marker_change = connection.execute('''UPDATE original_site_bindings
