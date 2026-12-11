@@ -871,6 +871,77 @@ std::vector<std::int64_t> ProjectStore::websiteCompletedProjectIds(const SiteBoa
     }
 }
 
+bool ProjectStore::applyOrderedSiteObservation(const SiteBoardScope& scope, const OrderedSiteObservation& row) {
+    const auto digits = [](std::string_view v) {
+        return !v.empty() && std::all_of(v.begin(), v.end(), [](char c) {return c >= '0' && c <= '9';});
+    };
+    const auto stamp = [&](std::string_view s) {
+        if (s.size()!=32 || s[4]!='-' || s[7]!='-' || s[10]!='T' || s[13]!=':' || s[16]!=':' ||
+            s[19]!='.' || s.substr(26)!="+00:00" || !digits(s.substr(20,6))) return false;
+        const auto number = [&](std::size_t from, std::size_t len) {
+            const auto part=s.substr(from,len);
+            int result=-1;
+            if (digits(part)) (void)std::from_chars(part.data(),part.data()+part.size(),result);
+            return result;
+        };
+        const int y=number(0,4), m=number(5,2), d=number(8,2);
+        const int h=number(11,2), min=number(14,2), sec=number(17,2);
+        return y>0 && m>0 && d>0 && h>=0 && h<24 && min>=0 && min<60 && sec>=0 && sec<60 &&
+            std::chrono::year_month_day(std::chrono::year(y),std::chrono::month(static_cast<unsigned>(m)),
+                                       std::chrono::day(static_cast<unsigned>(d))).ok();
+    };
+    const bool complete = row.stage=="材料完成";
+    const bool returned = row.stage=="预审退回";
+    if (!canEdit() || !scope.complete || !scope.sessionGeneration.value_or(0) || scope.account.empty() ||
+        scope.account.size()>255 || scope.account.find('\0')!=std::string_view::npos ||
+        !digits(row.task) || row.task.size()>16 || row.task.front()=='0' ||
+        (row.task.size()==16 && row.task>"9007199254740991") ||
+        std::count(scope.taskIds.begin(),scope.taskIds.end(),row.task)!=1 ||
+        row.title.empty() || row.title.size()>800 || row.title.find('\0')!=std::string_view::npos ||
+        row.revision.size()!=73 || !row.revision.starts_with("observed-") ||
+        row.revision.substr(9).find_first_not_of("0123456789abcdef")!=std::string_view::npos ||
+        !stamp(row.observedAt) || (!complete && !returned && row.stage!="待制作" && row.stage!="进行中")) return false;
+    try {
+        auto* db=connection_.get();
+        WriteTransaction transaction(db);
+        Statement current(db,R"sql(
+            SELECT b.project_id,b.website_observed_at,b.website_completed_revision
+            FROM original_site_active_projects b
+            JOIN projects p ON p.id=b.project_id AND p.id=b.active_project_id
+            WHERE b.account_username=? AND b.task_id=? AND b.title=?
+              AND p.status<>'已交付' AND p.delivered_at IS NULL AND p.delivered_zip_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM project_deletions d WHERE d.project_id=p.id AND d.deleted_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM project_change_blocks x WHERE x.project_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM original_site_deliveries s WHERE s.project_id=p.id
+                              AND s.status IN ('pending','needs_check','completed'))
+        )sql");
+        current.bind(1,scope.account); current.bind(2,row.task); current.bind(3,row.title);
+        if (!current.next()) return false;
+        const auto id=current.integer(0);
+        const auto before=current.text(1), marker=current.text(2);
+        if (id<=0 || current.next() || (before.empty() ? !marker.empty() :
+            (!stamp(before) || row.observedAt<=before))) return false;
+        Statement apply(db,R"sql(
+            UPDATE original_site_bindings
+               SET stage=?,revision=?,website_completed_revision=?,website_observed_at=?,available=?,
+                   source_copy_alias='',return_revision=CASE WHEN ? THEN ? ELSE return_revision END
+             WHERE project_id=? AND account_username=? AND task_id=? AND title=? AND website_observed_at=?
+        )sql");
+        apply.bind(1,row.stage); apply.bind(2,row.revision);
+        apply.bind(3,complete ? row.revision : std::string_view{}); apply.bind(4,row.observedAt);
+        apply.bind(5,std::int64_t(!complete)); apply.bind(6,std::int64_t(returned)); apply.bind(7,row.revision);
+        apply.bind(8,id); apply.bind(9,scope.account); apply.bind(10,row.task); apply.bind(11,row.title); apply.bind(12,before);
+        (void)apply.next();
+        if (sqlite3_changes(db)!=1) return false;
+        transaction.commit();
+        return true;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+}
+
 static std::vector<std::string> exportScopeTasks(const SiteBoardScope& scope) {
     std::vector<std::string> result(scope.taskIds.begin(), scope.taskIds.end());
     std::sort(result.begin(), result.end());

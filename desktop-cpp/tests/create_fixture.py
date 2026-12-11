@@ -243,6 +243,32 @@ def exercise_website_completion(executable: Path, folder: Path, *, board=False) 
             "--website-completion-contract", str(source), "verified"]
         subprocess.run([str(executable), *arguments], check=True)
         assert sha256(source.read_bytes()).digest() == before
+    if not board:
+        with closing(sqlite3.connect(source)) as db, db:
+            if "website_observed_at" not in {r[1] for r in db.execute("PRAGMA table_info(original_site_bindings)")}:
+                db.execute("ALTER TABLE original_site_bindings ADD COLUMN website_observed_at TEXT NOT NULL DEFAULT ''")
+            if "source_copy_alias" not in {r[1] for r in db.execute("PRAGMA table_info(original_site_bindings)")}:
+                db.execute("ALTER TABLE original_site_bindings ADD COLUMN source_copy_alias TEXT")
+            db.execute("UPDATE original_site_bindings SET stage='待制作',available=1,"
+                       "website_completed_revision='',website_observed_at='2026-12-01T08:00:00.000000+00:00' WHERE project_id=2")
+        before = sha256(source.read_bytes()).digest()
+        first = folder / "observed-complete"
+        second = folder / "observed-return"
+        subprocess.run([str(executable), "--website-transition-contract", str(source), str(first), "complete"], check=True)
+        completed = first / "workbox-trial.db"
+        with closing(sqlite3.connect(completed)) as db:
+            assert db.execute("""SELECT stage,available,website_completed_revision=revision,source_copy_alias
+                                 FROM original_site_bindings WHERE project_id=2""").fetchone() == ("材料完成",0,1,"")
+        subprocess.run([str(executable), "--website-transition-contract", str(completed), str(second), "return"], check=True)
+        with closing(sqlite3.connect(second / "workbox-trial.db")) as db, closing(sqlite3.connect(source)) as baseline:
+            assert db.execute("SELECT status FROM projects WHERE id=2").fetchone() == ("待开发",)
+            assert db.execute("SELECT COUNT(*) FROM delivery_events WHERE project_id=2").fetchone() == (0,)
+            assert db.execute("SELECT stage,available,website_completed_revision FROM original_site_bindings WHERE project_id=2"
+                              ).fetchone() == ("预审退回",1,"")
+            for query in ("SELECT * FROM original_site_bindings WHERE project_id<>2 ORDER BY project_id",
+                          "SELECT * FROM projects ORDER BY id", "SELECT * FROM delivery_events ORDER BY id"):
+                assert db.execute(query).fetchall() == baseline.execute(query).fetchall()
+        assert sha256(source.read_bytes()).digest() == before
 
 
 def exercise_created_date_range(executable: Path, folder: Path) -> None:

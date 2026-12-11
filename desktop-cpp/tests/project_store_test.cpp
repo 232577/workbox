@@ -794,6 +794,36 @@ int main(int argc, char* argv[]) {
             checkIntakeReceipts(argv[2]);
             return 0;
         }
+        if (argc == 5 && std::filesystem::path(argv[1]) == "--website-transition-contract") {
+            using namespace workbox::prototype;
+            ProjectStore store(argv[2]);
+            const std::array<std::string_view,1> tasks{"202"};
+            const SiteBoardScope scope{"fixture-complete",true,tasks,1};
+            const auto revision=[](char c){return "observed-" + std::string(64,c);};
+            const auto complete=revision('a'), reopened=revision('b');
+            const auto first="2026-12-01T09:00:00.000000+00:00";
+            const auto later="2026-12-01T10:00:00.000000+00:00";
+            const auto apply=[&](auto state,const auto& rev,auto time) {
+                return store.applyOrderedSiteObservation(scope, {"202","same title",rev,time,state});
+            };
+            if (std::filesystem::path(argv[4]) == "complete") {
+                check(!store.applyOrderedSiteObservation(scope,{"202","other title",complete,first,"材料完成"}),
+                      "A same-account task under the wrong title cannot complete.");
+                check(apply("材料完成",complete,first) && store.websiteCompletedProjectIds(scope)==std::vector<Id>{2},
+                      "A newer verified completion must flag only the existing task.");
+            } else {
+                check(store.websiteCompletedProjectIds(scope)==std::vector<Id>{2},
+                      "A second process must reopen the same completion.");
+                check(!apply("预审退回",reopened,first) && !apply("预审退回",reopened,"2026-12-01T08:30:00.000000+00:00"),
+                      "Equal or older return must not change completion.");
+                check(apply("预审退回",reopened,later) && store.websiteCompletedProjectIds(scope).empty(),
+                      "A newer verified return must clear completion on the same card.");
+                check(!apply("材料完成",complete,first) && !apply("材料完成",complete,later),
+                      "A delayed or equal-time conflicting completion must not re-close a card.");
+            }
+            (void)store.saveTrialCopy(argv[3]);
+            return 0;
+        }
         if (argc == 4 && std::filesystem::path(argv[1]) == "--website-completion-contract") {
             using namespace workbox::prototype;
             const ProjectStore store(argv[2]);

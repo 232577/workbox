@@ -232,6 +232,12 @@ public:
     void updateProjectDetails(std::int64_t id, const ProjectDetails& details);
     // Persisted Python completion evidence only. No local delivery or site write.
     std::vector<std::int64_t> websiteCompletedProjectIds(const SiteBoardScope& scope) const;
+    struct OrderedSiteObservation {
+        std::string_view task, title, revision, observedAt, stage;
+    };
+    // Prototype in-memory database only. Caller must supply observations from
+    // an authenticated scope; this method cannot fetch or dispatch to a site.
+    bool applyOrderedSiteObservation(const SiteBoardScope&, const OrderedSiteObservation&);
 
     // Read-only first stage: exact stored spelling and verified scope only.
     // No match does not imply uniqueness, and a candidate never authorizes a change.
