@@ -1223,9 +1223,24 @@ void testWebsiteCompletionBoard(const std::filesystem::path& source)
                         QStringLiteral("材料完成")) && websiteCards()==1,
               "The newly completed card was not visible before logoff.");
         const auto late = beginNativeSiteBoardRead(*normal).value();
-        check(revokeNativeSiteBoardAccount(*normal) && websiteCards()==0 &&
+        auto otherRole = actor;
+        otherRole.role = Role::code;
+        check(!selectNativeSiteBoardAccount(*normal,0,otherRole) && websiteCards()==1,
+              "An older notification revoked the verified account.");
+        check(!selectNativeSiteBoardAccount(*normal,2,otherRole) && websiteCards()==0 &&
+              !beginNativeSiteBoardRead(*normal) &&
               !finishNativeSiteBoardRead(*normal,late,actor,snapshot,actor,true),
-              "A late result survived logoff on the ordinary window.");
+              "A newer unsupported account left old cards or an old read active.");
+        check(!selectNativeSiteBoardAccount(*normal,1,actor) && websiteCards()==0 &&
+              !selectNativeSiteBoardAccount(*normal,2,actor) && websiteCards()==0,
+              "An outdated authentication restored the former account.");
+        check(selectNativeSiteBoardAccount(*normal,3,actor) &&
+              readStage(QStringLiteral("2026-12-12T05:00:00.001Z"),QStringLiteral("材料完成")) &&
+              websiteCards()==1, "A newly verified session did not restore the board.");
+        const auto afterSwitch = beginNativeSiteBoardRead(*normal).value();
+        check(revokeNativeSiteBoardAccount(*normal) && websiteCards()==0 &&
+              !finishNativeSiteBoardRead(*normal,afterSwitch,actor,snapshot,actor,true),
+              "A late result survived explicit logoff on the ordinary window.");
     }
     auto window=createSiteBoardScopeTrialWindow(source, {"fixture-complete",true,{"202","203","204","205","206"},1});
     window->show();

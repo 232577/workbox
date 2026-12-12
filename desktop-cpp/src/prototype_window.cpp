@@ -1111,8 +1111,15 @@ public:
 
     bool selectNativeSiteAccount(std::uint64_t generation, const workbox::original_site::Account& actor)
     {
-        if ((!nativeSiteBoard_ && (siteBoardTrial_ || importTrial_)) || delivery_ ||
-            !nativeRead_.select(generation, actor)) return false;
+        if ((!nativeSiteBoard_ && (siteBoardTrial_ || importTrial_)) || delivery_) return false;
+        if (!nativeRead_.select(generation, actor)) {
+            // A newer rejected identity ends the previous session. A stale
+            // notification does not, so it must not clear the visible scope.
+            if (nativeSiteBoard_ && !nativeRead_.hasAccount() &&
+                siteBoardTrial_ && !siteBoardTrial_->account.empty())
+                (void)revokeNativeSiteAccount();
+            return false;
+        }
         nativeSiteBoard_ = true;
         importTrial_ = true;  // The first native integration is deliberately read-only.
         const auto account = workbox::original_site::canonicalUsername(actor.username).toStdString();

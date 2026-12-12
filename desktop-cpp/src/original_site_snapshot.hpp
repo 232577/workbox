@@ -54,6 +54,7 @@ public:
     ReadOnlySnapshotSession(const ReadOnlySnapshotSession&) = delete;
     ReadOnlySnapshotSession& operator=(const ReadOnlySnapshotSession&) = delete;
     bool select(std::uint64_t nativeGeneration, const Account& independentlyVerified);
+    bool hasAccount() const { return account_.has_value(); }
     void revoke();
     std::optional<Ticket> begin();
     std::optional<Snapshot> finish(Ticket ticket, const Account& before, const Snapshot& decoded,
