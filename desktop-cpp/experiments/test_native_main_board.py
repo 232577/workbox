@@ -16,10 +16,11 @@ from create_fixture import create_fixture
 
 def run(binary, scenario):
     probes = 0
+    lists = 0
     owner = {"username": "fixture-a", "name": "Alias", "role": "材料", "version": 1}
 
     def respond(method, path):
-        nonlocal probes
+        nonlocal probes, lists
         if method != "GET":
             return 405, "application/json", {}
         if path == "/account":
@@ -27,15 +28,19 @@ def run(binary, scenario):
             actor = {**owner, "username": "fixture-b"} if scenario == "switch" and probes == 2 else owner
             return 200, "application/json", actor
         if path == "/board":
+            lists += 1
             rows = [{"id": "203", "title": "Already done", "owner": "Alias",
                      "ownerAccount": "fixture-b" if scenario == "foreign" else "fixture-a",
                      "updated": "2026-12-12T05:00:00Z", "status": "材料完成"}]
-            return 200, "application/json", {"account": owner, "rows": rows,
-                                               "total": 2 if scenario == "partial" else 1}
+            if scenario == "refresh" and lists > 1:
+                when = {2: "2026-12-12T04:00:00Z", 3: "2026-12-12T06:00:00Z", 4: "2026-12-12T07:00:00Z"}[lists]
+                rows[0].update(updated=when, status="预审退回")
+            partial = scenario == "partial" or scenario == "refresh" and lists == 3
+            return 200, "application/json", {"account": owner, "rows": rows, "total": 2 if partial else 1}
         return 404, "application/json", {}
 
     with tempfile.TemporaryDirectory(prefix="wb-main-board-") as temp, serve(respond) as (port, requests):
-        source = Path(temp) / "anonymous-browser-board.db"
+        source = Path(temp) / ("anonymous-browser-board-refresh.db" if scenario == "refresh" else "anonymous-browser-board.db")
         create_fixture(source)
         with closing(sqlite3.connect(source)) as db, db:
             cols = {col[1] for col in db.execute("PRAGMA table_info(original_site_bindings)")}
@@ -56,14 +61,20 @@ def run(binary, scenario):
         snapshot = hashlib.sha256(source.read_bytes()).digest()
         result = subprocess.run([binary, "--native-board-fixture", str(port), source],
                                 capture_output=True, timeout=18)
-        assert result.returncode == (0 if scenario == "good" else 9), (scenario, result, requests)
+        assert result.returncode == (0 if scenario in ("good", "refresh") else 9), (scenario, result, requests)
         report = json.loads(source.with_name("result.json").read_text(encoding="utf-8"))
-        assert report == {"websiteCompletedCards": int(scenario == "good")}, (scenario, report)
-        assert requests == [("GET", route) for route in ["/account", "/board", "/account"]], requests
+        if scenario == "refresh":
+            assert report == {"websiteCompletedCards": 0, "rounds": [
+                {"accepted": True, "cards": 1}, {"accepted": True, "cards": 1},
+                {"accepted": False, "cards": 1}, {"accepted": True, "cards": 0},
+            ]}, report
+        else:
+            assert report == {"websiteCompletedCards": int(scenario == "good")}, (scenario, report)
+        assert requests == [("GET", route) for route in ["/account", "/board", "/account"]] * (4 if scenario == "refresh" else 1), requests
         assert hashlib.sha256(source.read_bytes()).digest() == snapshot
         assert not any(path.exists() for path in sidecars)
 
 
 if __name__ == "__main__":
-    for name in ("good", "partial", "foreign", "switch"):
+    for name in ("good", "partial", "foreign", "switch", "refresh"):
         run(Path(sys.argv[1]), name)

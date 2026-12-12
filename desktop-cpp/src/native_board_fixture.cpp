@@ -64,6 +64,17 @@ QJsonObject readObject(QWebEnginePage& page, const QUrl& url)
     if (!deadline.isActive()) page.triggerAction(QWebEnginePage::Stop);
     return result->json;
 }
+
+int completedCards(QWidget& window)
+{
+    int cards = 0;
+    for (auto* list : window.findChildren<QListView*>()) {
+        if (list->accessibleName() != QStringLiteral("已完成列") || !list->model()) continue;
+        for (int i = 0; i < list->model()->rowCount(); ++i)
+            if (list->model()->index(i,0).data().toString().contains(QStringLiteral("网页已完成"))) ++cards;
+    }
+    return cards;
+}
 }
 
 bool validateNativeBoardFixture(const QString& database, const QString& port)
@@ -73,7 +84,8 @@ bool validateNativeBoardFixture(const QString& database, const QString& port)
     const QFileInfo file(database);
     const QDir owner(file.absolutePath());
     return numeric && parsed >= 1024 && parsed <= 65535 && QString::number(parsed) == port &&
-        file.isFile() && !file.isSymLink() && file.fileName() == "anonymous-browser-board.db" &&
+        file.isFile() && !file.isSymLink() &&
+        (file.fileName() == "anonymous-browser-board.db" || file.fileName() == "anonymous-browser-board-refresh.db") &&
         owner.dirName().startsWith("wb-main-board-") &&
         file.canonicalPath() == owner.absolutePath() &&
         QFileInfo(owner.absolutePath()).canonicalPath() == QDir(QDir::tempPath()).canonicalPath() &&
@@ -89,37 +101,49 @@ int readOnlyNativeBoardFixture(QWidget& window, const QString& database, const Q
     profile.setUrlRequestInterceptor(&requests);
     QWebEnginePage page(&profile);
     page.settings()->setAttribute(QWebEngineSettings::JavascriptEnabled, false);
-    bool accepted = false;
-    try {
-        const auto before = decodeSnapshot({{"account", readObject(page, QUrl(base + "/account"))},
-                                            {"rows", QJsonArray{}}}).account;
+    const auto fixtureAccount = [&] {
+        return decodeSnapshot({{"account", readObject(page, QUrl(base + "/account"))},
+                               {"rows", QJsonArray{}}}).account;
+    };
+    const auto revoked = [&] {
+        (void)revokeNativeSiteBoardAccount(window);
+        return false;
+    };
+    const auto refresh = [&] {
+      try {
+        const auto before = fixtureAccount();
         if (before && selectNativeSiteBoardAccount(window, 1, *before)) {
             const auto ticket = beginNativeSiteBoardRead(window);
             const auto listing = readObject(page, QUrl(base + "/board"));
-            const auto after = decodeSnapshot({{"account", readObject(page, QUrl(base + "/account"))},
-                                               {"rows", QJsonArray{}}}).account;
+            const auto after = fixtureAccount();
+            const auto account = canonicalUsername(before->username);
+            if (!after || after->role != before->role || after->version != before->version ||
+                canonicalUsername(after->username) != account) return revoked();
             const auto rows = listing.value("rows").toArray();
             const auto total = listing.value("total");
             bool complete = listing.value("rows").isArray() && rows.size() <= 200 &&
                 total.isDouble() && total.toDouble() == static_cast<double>(rows.size());
-            const auto account = canonicalUsername(before->username);
             for (const auto& row : rows) {
                 const auto owner = row.toObject().value("ownerAccount");
                 complete = complete && owner.isString() && canonicalUsername(owner.toString()) == account;
             }
-            if (ticket && after && complete)
-                accepted = finishNativeSiteBoardRead(window, *ticket, *before, decodeSnapshot(listing), *after, true);
+            if (!ticket || !complete) return false;
+            return finishNativeSiteBoardRead(window, *ticket, *before, decodeSnapshot(listing), *after, true);
         }
-    } catch (const std::exception&) {}
-    if (!accepted) (void)revokeNativeSiteBoardAccount(window);
-    int cards = 0;
-    for (auto* list : window.findChildren<QListView*>()) {
-        if (list->accessibleName() != QStringLiteral("已完成列") || !list->model()) continue;
-        for (int i = 0; i < list->model()->rowCount(); ++i)
-            if (list->model()->index(i,0).data().toString().contains(QStringLiteral("网页已完成"))) ++cards;
+      } catch (const std::exception&) {}
+      return revoked();
+    };
+    bool accepted = false;
+    QJsonArray rounds;
+    const int count = QFileInfo(database).fileName() == "anonymous-browser-board-refresh.db" ? 4 : 1;
+    for (int i = 0; i < count; ++i) {
+        accepted = refresh();
+        rounds.append(QJsonObject{{"accepted", accepted}, {"cards", completedCards(window)}});
     }
     QSaveFile report(QDir(QFileInfo(database).absolutePath()).filePath("result.json"));
-    const auto bytes = QJsonDocument(QJsonObject{{"websiteCompletedCards", cards}}).toJson(QJsonDocument::Compact);
+    QJsonObject summary{{"websiteCompletedCards", completedCards(window)}};
+    if (count > 1) summary.insert("rounds", rounds);
+    const auto bytes = QJsonDocument(summary).toJson(QJsonDocument::Compact);
     if (!report.open(QIODevice::WriteOnly) || report.write(bytes) != bytes.size() || !report.commit()) return 8;
     return accepted ? 0 : 9;
 }
