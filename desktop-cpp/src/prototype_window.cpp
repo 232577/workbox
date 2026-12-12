@@ -1072,7 +1072,11 @@ public:
 
     bool refreshSiteBoardScopeTrial(SiteBoardScopeTrial scope)
     {
-        if (!siteBoardTrial_) return false;
+        return !nativeSiteBoard_ && siteBoardTrial_ && setSiteBoardScope(std::move(scope)) && reload();
+    }
+
+    bool setSiteBoardScope(SiteBoardScopeTrial scope)
+    {
         if (const auto next = scope.sessionGeneration) {
             if (newestSiteBoardGeneration_ && (*next < *newestSiteBoardGeneration_ ||
                 (*next == *newestSiteBoardGeneration_ &&
@@ -1084,7 +1088,66 @@ public:
         // Keep the high-water mark after logout so an in-flight callback cannot restore it.
         if (namePreviewDialog_) namePreviewDialog_->reject();
         siteBoardTrial_ = std::move(scope);
+        return true;
+    }
+
+    bool selectNativeSiteAccount(std::uint64_t generation, const workbox::original_site::Account& actor)
+    {
+        if ((!nativeSiteBoard_ && (siteBoardTrial_ || importTrial_)) || delivery_ ||
+            !nativeRead_.select(generation, actor)) return false;
+        nativeSiteBoard_ = true;
+        importTrial_ = true;  // The first native integration is deliberately read-only.
+        const auto account = workbox::original_site::canonicalUsername(actor.username).toStdString();
+        if (siteBoardTrial_ && siteBoardTrial_->account == account &&
+            siteBoardTrial_->sessionGeneration == generation) return true;
+        return setSiteBoardScope({account, false, {}, generation}) && reload();
+    }
+
+    std::optional<workbox::original_site::ReadOnlySnapshotSession::Ticket> beginNativeSiteRead()
+    {
+        return nativeSiteBoard_ ? nativeRead_.begin() : std::nullopt;
+    }
+
+    bool finishNativeSiteRead(workbox::original_site::ReadOnlySnapshotSession::Ticket ticket,
+        const workbox::original_site::Account& before, const workbox::original_site::Snapshot& decoded,
+        const workbox::original_site::Account& after, bool complete)
+    {
+        if (!nativeSiteBoard_) return false;
+        const auto result = nativeRead_.finish(ticket, before, decoded, after, complete);
+        if (!result) return false;
+        SiteBoardScopeTrial next{workbox::original_site::canonicalUsername(result->account->username).toStdString(),
+                                true, {}, ticket.generation};
+        next.taskIds.reserve(static_cast<std::size_t>(result->tasks.size()));
+        for (const auto& row : result->tasks) next.taskIds.push_back(row.id.toStdString());
+        if (!setSiteBoardScope(std::move(next))) return false;
+        const auto& verified = *siteBoardTrial_;
+        const std::vector<std::string_view> ids(verified.taskIds.begin(), verified.taskIds.end());
+        const SiteBoardScope scope{verified.account, verified.complete, ids, verified.sessionGeneration};
+        const auto observed = QDateTime::currentDateTimeUtc().toString(
+            QStringLiteral("yyyy-MM-ddTHH:mm:ss.zzz")).toStdString() + "000+00:00";
+        using workbox::original_site::Stage;
+        for (const auto& row : result->tasks) {
+            // Future or incompletely understood stages cannot discard known
+            // completion evidence or be treated as an active update.
+            std::string_view stage;
+            switch (row.stage) {
+              case Stage::completed: stage = "材料完成"; break;
+              case Stage::returned: stage = "预审退回"; break;
+              case Stage::ready:
+              case Stage::working:
+              case Stage::unknown: continue;
+            }
+            const auto id = row.id.toStdString(), title = row.title.toStdString(), rev = row.revision.toStdString();
+            (void)store_.applyOrderedSiteObservation(scope, {id, title, rev, observed, stage});
+        }
         return reload();
+    }
+
+    bool revokeNativeSiteAccount()
+    {
+        if (!nativeSiteBoard_) return false;
+        nativeRead_.revoke();
+        return setSiteBoardScope({"", false, {}}) && reload();
     }
 
     bool refreshVerifiedCompletionFixture(const std::filesystem::path& snapshot, bool expectCompleted)
@@ -2351,6 +2414,8 @@ private:
     QWidget* detailsPane_{};
     bool boardFirst_{};
     bool importTrial_{};
+    bool nativeSiteBoard_{};
+    workbox::original_site::ReadOnlySnapshotSession nativeRead_;
     std::optional<SiteBoardScopeTrial> siteBoardTrial_;
     std::optional<std::uint64_t> newestSiteBoardGeneration_;
     bool detailOpen_{};
@@ -2399,6 +2464,32 @@ bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject)
 {
     auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
     return prototype && prototype->refreshImportTrial(expectedProject);
+}
+
+bool selectNativeSiteBoardAccount(QWidget& window, std::uint64_t generation, const original_site::Account& actor)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->selectNativeSiteAccount(generation, actor);
+}
+
+std::optional<original_site::ReadOnlySnapshotSession::Ticket> beginNativeSiteBoardRead(QWidget& window)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype ? prototype->beginNativeSiteRead() : std::nullopt;
+}
+
+bool finishNativeSiteBoardRead(QWidget& window, original_site::ReadOnlySnapshotSession::Ticket ticket,
+    const original_site::Account& before, const original_site::Snapshot& snapshot, const original_site::Account& after,
+    bool complete)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->finishNativeSiteRead(ticket, before, snapshot, after, complete);
+}
+
+bool revokeNativeSiteBoardAccount(QWidget& window)
+{
+    auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
+    return prototype && prototype->revokeNativeSiteAccount();
 }
 
 std::unique_ptr<QWidget> createSiteBoardScopeTrialWindow(const std::filesystem::path& source,

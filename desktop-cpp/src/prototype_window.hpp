@@ -1,6 +1,7 @@
 #pragma once
 
 #include "delivery_queue.hpp"
+#include "original_site_snapshot.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -19,6 +20,15 @@ std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& sour
 // Fixture windows follow committed snapshots without permitting local edits.
 std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source);
 bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject);
+// Native-only read bridge for the ordinary board. No webpage commands or
+// live database writes; a verified transport must call these on the UI thread.
+bool selectNativeSiteBoardAccount(QWidget&, std::uint64_t generation, const original_site::Account&);
+std::optional<original_site::ReadOnlySnapshotSession::Ticket> beginNativeSiteBoardRead(QWidget&);
+bool finishNativeSiteBoardRead(QWidget&, original_site::ReadOnlySnapshotSession::Ticket,
+    const original_site::Account& before, const original_site::Snapshot&, const original_site::Account& after,
+    bool completeListing);
+bool revokeNativeSiteBoardAccount(QWidget&);
+
 // Read-only anonymous acceptance fixture; not a source of authenticated account data.
 struct SiteBoardScopeTrial {
     std::string account;

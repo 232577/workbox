@@ -97,7 +97,7 @@ if(WORKBOX_CPP_BUILD_GUI)
 
     add_library(workbox_prototype_window STATIC src/prototype_window.cpp src/delivery_queue.cpp src/tray_session.cpp
         src/startup_preference.cpp src/startup_settings_row.cpp)
-    target_link_libraries(workbox_prototype_window PUBLIC workbox_project_store Qt6::Widgets PRIVATE Threads::Threads)
+    target_link_libraries(workbox_prototype_window PUBLIC workbox_project_store workbox_original_site_snapshot Qt6::Widgets PRIVATE Threads::Threads)
     qt_add_executable(WorkBoxCppPrototype src/main.cpp)
     target_link_libraries(WorkBoxCppPrototype PRIVATE workbox_prototype_window)
     set_target_properties(WorkBoxCppPrototype PROPERTIES WIN32_EXECUTABLE TRUE)

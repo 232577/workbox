@@ -237,6 +237,13 @@ def exercise_website_completion(executable: Path, folder: Path, *, board=False) 
         ])
         db.execute("UPDATE original_site_bindings SET available=0 WHERE project_id IN (2,9)")
         db.execute("INSERT INTO site_task_project_links(task_id,project_id) VALUES('wrong-task',12)")
+        if board:
+            fields = {row[1] for row in db.execute("PRAGMA table_info(original_site_bindings)")}
+            if "website_observed_at" not in fields:
+                db.execute("ALTER TABLE original_site_bindings ADD COLUMN website_observed_at TEXT NOT NULL DEFAULT ''")
+            if "source_copy_alias" not in fields:
+                db.execute("ALTER TABLE original_site_bindings ADD COLUMN source_copy_alias TEXT")
+            db.execute("UPDATE original_site_bindings SET website_completed_revision='' WHERE project_id=3")
     before = sha256(source.read_bytes()).digest()
     for _ in range(2):
         arguments = ["--website-completion-board", str(source)] if board else [

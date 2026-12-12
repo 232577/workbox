@@ -1,4 +1,5 @@
 #include "prototype_window.hpp"
+#include "original_site_snapshot.hpp"
 #include "project_store.hpp"
 #include "startup_preference.hpp"
 
@@ -1169,6 +1170,38 @@ void testSiteBoardScope(const std::filesystem::path& source)
 void testWebsiteCompletionBoard(const std::filesystem::path& source)
 {
     using namespace workbox::prototype;
+    using namespace workbox::original_site;
+    {
+        const QJsonObject who{{"username","fixture-complete"},{"name","Material test"},
+                              {"role",QStringLiteral("材料")},{"version",3}};
+        const auto snapshot = decodeSnapshot({{"account",who},{"rows",QJsonArray{
+            QJsonObject{{"id","203"},{"title","same title"},{"owner","Material test"},
+                        {"updated","2026-12-12"},{"status",QStringLiteral("材料完成")}},
+            QJsonObject{{"id","204"},{"title","same title"},{"owner","Material test"},
+                        {"updated","2026-12-12"},{"status","unknown-future"}}
+        }}});
+        const auto actor = *snapshot.account;
+        auto normal = createPrototypeWindow(source, PrototypeLayout::boardFirst);
+        normal->show();
+        auto& completed = control<QListView>(*normal, QStringLiteral("已完成列"));
+        const auto websiteCards = [&] {
+            int count = 0;
+            for (int i=0; i<completed.model()->rowCount(); ++i)
+                if (completed.model()->index(i,0).data().toString().contains(QStringLiteral("网页已完成"))) ++count;
+            return count;
+        };
+        check(selectNativeSiteBoardAccount(*normal, 1, actor), "Ordinary project window did not select native account.");
+        const auto incomplete = beginNativeSiteBoardRead(*normal).value();
+        check(!finishNativeSiteBoardRead(*normal,incomplete,actor,snapshot,actor,false) && websiteCards()==0,
+              "Incomplete list reached the normal board.");
+        const auto checked = beginNativeSiteBoardRead(*normal).value();
+        check(finishNativeSiteBoardRead(*normal,checked,actor,snapshot,actor,true) && websiteCards()==1,
+              "Verified status did not move only its exact project into the website-completed lane.");
+        const auto late = beginNativeSiteBoardRead(*normal).value();
+        check(revokeNativeSiteBoardAccount(*normal) && websiteCards()==0 &&
+              !finishNativeSiteBoardRead(*normal,late,actor,snapshot,actor,true),
+              "A late result survived logoff on the ordinary window.");
+    }
     auto window=createSiteBoardScopeTrialWindow(source, {"fixture-complete",true,{"202","203","204","205","206"},1});
     window->show();
     auto& pending=control<QListView>(*window,QStringLiteral("待开发列"));
