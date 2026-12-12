@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -29,6 +30,10 @@ def run(binary, scenario):
             return 200, "application/json", actor
         if path == "/board":
             lists += 1
+            if scenario == "refresh" and lists == 2:
+                time.sleep(0.35)
+            if scenario == "timeout" and lists == 2:
+                time.sleep(4.8)
             rows = [{"id": "203", "title": "Already done", "owner": "Alias",
                      "ownerAccount": "fixture-b" if scenario == "foreign" else "fixture-a",
                      "updated": "2026-12-12T05:00:00Z", "status": "材料完成"}]
@@ -40,7 +45,8 @@ def run(binary, scenario):
         return 404, "application/json", {}
 
     with tempfile.TemporaryDirectory(prefix="wb-main-board-") as temp, serve(respond) as (port, requests):
-        source = Path(temp) / ("anonymous-browser-board-refresh.db" if scenario == "refresh" else "anonymous-browser-board.db")
+        source = Path(temp) / ("anonymous-browser-board-refresh.db" if scenario in ("refresh", "timeout")
+                               else "anonymous-browser-board.db")
         create_fixture(source)
         with closing(sqlite3.connect(source)) as db, db:
             cols = {col[1] for col in db.execute("PRAGMA table_info(original_site_bindings)")}
@@ -64,17 +70,25 @@ def run(binary, scenario):
         assert result.returncode == (0 if scenario in ("good", "refresh") else 9), (scenario, result, requests)
         report = json.loads(source.with_name("result.json").read_text(encoding="utf-8"))
         if scenario == "refresh":
+            assert report.pop("uiTicksWhileReading") >= 5, report
             assert report == {"websiteCompletedCards": 0, "rounds": [
                 {"accepted": True, "cards": 1}, {"accepted": True, "cards": 1},
                 {"accepted": False, "cards": 1}, {"accepted": True, "cards": 0},
             ]}, report
+        elif scenario == "timeout":
+            assert report.pop("uiTicksWhileReading") >= 20, report
+            assert report == {"websiteCompletedCards": 0, "rounds": [
+                {"accepted": True, "cards": 1}, {"accepted": False, "cards": 0},
+            ]}, report
         else:
             assert report == {"websiteCompletedCards": int(scenario == "good")}, (scenario, report)
-        assert requests == [("GET", route) for route in ["/account", "/board", "/account"]] * (4 if scenario == "refresh" else 1), requests
+        cycle = [("GET", route) for route in ("/account", "/board", "/account")]
+        expected = cycle * 4 if scenario == "refresh" else cycle + cycle[:2] if scenario == "timeout" else cycle
+        assert requests == expected, requests
         assert hashlib.sha256(source.read_bytes()).digest() == snapshot
         assert not any(path.exists() for path in sidecars)
 
 
 if __name__ == "__main__":
-    for name in ("good", "partial", "foreign", "switch", "refresh"):
+    for name in ("good", "partial", "foreign", "switch", "refresh", "timeout"):
         run(Path(sys.argv[1]), name)

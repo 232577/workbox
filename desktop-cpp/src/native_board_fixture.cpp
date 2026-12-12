@@ -2,20 +2,24 @@
 #include "prototype_window.hpp"
 
 #include <QDir>
-#include <QEventLoop>
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QListView>
+#include <QPointer>
 #include <QSaveFile>
 #include <QTimer>
+#include <QThread>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineSettings>
 #include <QWebEngineUrlRequestInfo>
 #include <QWebEngineUrlRequestInterceptor>
 
+#include <functional>
 #include <memory>
+#include <utility>
 
 namespace workbox::prototype {
 namespace {
@@ -33,38 +37,6 @@ private:
     int port_;
 };
 
-QJsonObject readObject(QWebEnginePage& page, const QUrl& url)
-{
-    // This fixture exercises Chromium's native transport and cookies, not a JS
-    // completeness bit supplied by the loaded page. No page script is needed.
-    QEventLoop waiting;
-    QTimer deadline;
-    deadline.setSingleShot(true);
-    struct Answer { QJsonObject json; bool closed{}; };
-    const auto result = std::make_shared<Answer>();
-    const auto loaded = QObject::connect(&page, &QWebEnginePage::loadFinished, &waiting,
-        [&page, &waiting, result, url](bool ok) {
-            if (!ok || page.url() != url) {
-                waiting.quit();
-                return;
-            }
-            page.toPlainText([result, &waiting](const QString& data) {
-                if (result->closed) return;
-                if (data.size() <= 262144)
-                    result->json = QJsonDocument::fromJson(data.toUtf8()).object();
-                waiting.quit();
-            });
-        });
-    QObject::connect(&deadline, &QTimer::timeout, &waiting, &QEventLoop::quit);
-    deadline.start(4000);
-    page.load(url);
-    waiting.exec();
-    result->closed = true;
-    QObject::disconnect(loaded);
-    if (!deadline.isActive()) page.triggerAction(QWebEnginePage::Stop);
-    return result->json;
-}
-
 int completedCards(QWidget& window)
 {
     int cards = 0;
@@ -75,6 +47,163 @@ int completedCards(QWidget& window)
     }
     return cards;
 }
+// Only used by the explicit local-only probe. It runs on the ordinary GUI
+// event loop with one outstanding browser operation and a native deadline.
+class BoardFixtureRunner final : public QObject {
+public:
+    BoardFixtureRunner(QWidget& window, QString database, const QString& port)
+        : window_(window), database_(std::move(database)), base_(QStringLiteral("http://127.0.0.1:") + port),
+          count_(QFileInfo(database_).fileName() == "anonymous-browser-board-refresh.db" ? 4 : 1),
+          requests_(port), page_(&profile_)
+    {
+        profile_.setUrlRequestInterceptor(&requests_);
+        page_.settings()->setAttribute(QWebEngineSettings::JavascriptEnabled, false);
+        deadline_.setSingleShot(true);
+        connect(&deadline_, &QTimer::timeout, this, [this] {
+            ++sequence_;
+            next_ = {};
+            page_.triggerAction(QWebEnginePage::Stop);
+            (void)revokeNativeSiteBoardAccount(window_);
+            finish(false, false);
+        });
+        connect(&heartbeat_, &QTimer::timeout, this, [this] {
+            if (expected_.path() == "/board" && next_) {
+                if (QThread::currentThread()->loopLevel() != 1) return;
+                ++uiTicks_;
+            }
+        });
+        connect(&page_, &QWebEnginePage::loadFinished, this, [this](bool ok) {
+            if (!next_) return;
+            if (!ok || page_.url() != expected_) { deliver({}); return; }
+            const auto read = sequence_;
+            const QPointer<BoardFixtureRunner> owner(this);
+            page_.toPlainText([owner, read, live = live_](const QString& data) {
+                if (!*live || !owner || owner->sequence_ != read || !owner->next_) return;
+                owner->deliver(data.size() <= 262144 ? QJsonDocument::fromJson(data.toUtf8()).object()
+                                                       : QJsonObject{});
+            });
+        });
+    }
+
+    ~BoardFixtureRunner() override
+    {
+        *live_ = false;
+        disconnect(&page_, nullptr, this, nullptr);
+    }
+
+    void start()
+    {
+        heartbeat_.start(20);
+        startRound();
+    }
+
+private:
+    using Account = original_site::Account;
+    using Ticket = original_site::ReadOnlySnapshotSession::Ticket;
+    using Callback = std::function<void(QJsonObject)>;
+
+    void read(const char* route, Callback callback)
+    {
+        ++sequence_;
+        expected_ = QUrl(base_ + QString::fromLatin1(route));
+        next_ = std::move(callback);
+        deadline_.start(4000);
+        page_.load(expected_);
+    }
+
+    void deliver(QJsonObject json)
+    {
+        deadline_.stop();
+        auto callback = std::exchange(next_, {});
+        if (callback) callback(std::move(json));
+    }
+
+    static std::optional<Account> account(const QJsonObject& json)
+    {
+        return original_site::decodeSnapshot({{"account", json}, {"rows", QJsonArray{}}}).account;
+    }
+
+    void startRound()
+    {
+        read("/account", [this](const QJsonObject& json) {
+            try {
+                before_ = account(json);
+                if (!before_ || !selectNativeSiteBoardAccount(window_, 1, *before_)) { revoke(); return; }
+                ticket_ = beginNativeSiteBoardRead(window_);
+                read("/board", [this](QJsonObject listing) {
+                    read("/account", [this, listing = std::move(listing)](const QJsonObject& after) {
+                        accept(listing, after);
+                    });
+                });
+            } catch (const std::exception&) { revoke(); }
+        });
+    }
+
+    void accept(const QJsonObject& listing, const QJsonObject& last)
+    {
+        using namespace original_site;
+        try {
+            const auto after = account(last);
+            const auto username = canonicalUsername(before_->username);
+            if (!after || after->role != before_->role || after->version != before_->version ||
+                canonicalUsername(after->username) != username) { revoke(); return; }
+            const auto rows = listing.value("rows").toArray();
+            const auto total = listing.value("total");
+            bool complete = listing.value("rows").isArray() && rows.size() <= 200 &&
+                total.isDouble() && total.toDouble() == static_cast<double>(rows.size());
+            for (const auto& row : rows) {
+                const auto owner = row.toObject().value("ownerAccount");
+                complete = complete && owner.isString() && canonicalUsername(owner.toString()) == username;
+            }
+            const auto accepted = ticket_ && complete &&
+                finishNativeSiteBoardRead(window_, *ticket_, *before_, decodeSnapshot(listing), *after, true);
+            finish(accepted, true);
+        } catch (const std::exception&) { revoke(); }
+    }
+
+    void revoke()
+    {
+        (void)revokeNativeSiteBoardAccount(window_);
+        finish(false, false);
+    }
+
+    void finish(bool accepted, bool canContinue)
+    {
+        rounds_.append(QJsonObject{{"accepted", accepted}, {"cards", completedCards(window_)}});
+        if (canContinue && rounds_.size() < count_) {
+            QTimer::singleShot(0, this, [this] { startRound(); });
+            return;
+        }
+        heartbeat_.stop();
+        QSaveFile report(QDir(QFileInfo(database_).absolutePath()).filePath("result.json"));
+        QJsonObject summary{{"websiteCompletedCards", completedCards(window_)}};
+        if (count_ > 1) {
+            summary.insert("rounds", rounds_);
+            summary.insert("uiTicksWhileReading", uiTicks_);
+        }
+        const auto bytes = QJsonDocument(summary).toJson(QJsonDocument::Compact);
+        const bool saved = report.open(QIODevice::WriteOnly) && report.write(bytes) == bytes.size() && report.commit();
+        QCoreApplication::exit(saved ? (accepted ? 0 : 9) : 8);
+    }
+
+    QWidget& window_;
+    QString database_;
+    QString base_;
+    int count_;
+    LocalReadOnlyRequests requests_;
+    QWebEngineProfile profile_;
+    QWebEnginePage page_;
+    QTimer deadline_, heartbeat_;
+    QUrl expected_;
+    Callback next_;
+    std::shared_ptr<bool> live_ = std::make_shared<bool>(true);
+    std::uint64_t sequence_{};
+    int uiTicks_{};
+    QJsonArray rounds_;
+    std::optional<Account> before_;
+    std::optional<Ticket> ticket_;
+};
+
 }
 
 bool validateNativeBoardFixture(const QString& database, const QString& port)
@@ -94,57 +223,8 @@ bool validateNativeBoardFixture(const QString& database, const QString& port)
 
 int readOnlyNativeBoardFixture(QWidget& window, const QString& database, const QString& port)
 {
-    using namespace workbox::original_site;
-    const auto base = QStringLiteral("http://127.0.0.1:") + port;
-    LocalReadOnlyRequests requests(port);
-    QWebEngineProfile profile;
-    profile.setUrlRequestInterceptor(&requests);
-    QWebEnginePage page(&profile);
-    page.settings()->setAttribute(QWebEngineSettings::JavascriptEnabled, false);
-    const auto fixtureAccount = [&] {
-        return decodeSnapshot({{"account", readObject(page, QUrl(base + "/account"))},
-                               {"rows", QJsonArray{}}}).account;
-    };
-    const auto revoked = [&] {
-        (void)revokeNativeSiteBoardAccount(window);
-        return false;
-    };
-    const auto refresh = [&] {
-      try {
-        const auto before = fixtureAccount();
-        if (before && selectNativeSiteBoardAccount(window, 1, *before)) {
-            const auto ticket = beginNativeSiteBoardRead(window);
-            const auto listing = readObject(page, QUrl(base + "/board"));
-            const auto after = fixtureAccount();
-            const auto account = canonicalUsername(before->username);
-            if (!after || after->role != before->role || after->version != before->version ||
-                canonicalUsername(after->username) != account) return revoked();
-            const auto rows = listing.value("rows").toArray();
-            const auto total = listing.value("total");
-            bool complete = listing.value("rows").isArray() && rows.size() <= 200 &&
-                total.isDouble() && total.toDouble() == static_cast<double>(rows.size());
-            for (const auto& row : rows) {
-                const auto owner = row.toObject().value("ownerAccount");
-                complete = complete && owner.isString() && canonicalUsername(owner.toString()) == account;
-            }
-            if (!ticket || !complete) return false;
-            return finishNativeSiteBoardRead(window, *ticket, *before, decodeSnapshot(listing), *after, true);
-        }
-      } catch (const std::exception&) {}
-      return revoked();
-    };
-    bool accepted = false;
-    QJsonArray rounds;
-    const int count = QFileInfo(database).fileName() == "anonymous-browser-board-refresh.db" ? 4 : 1;
-    for (int i = 0; i < count; ++i) {
-        accepted = refresh();
-        rounds.append(QJsonObject{{"accepted", accepted}, {"cards", completedCards(window)}});
-    }
-    QSaveFile report(QDir(QFileInfo(database).absolutePath()).filePath("result.json"));
-    QJsonObject summary{{"websiteCompletedCards", completedCards(window)}};
-    if (count > 1) summary.insert("rounds", rounds);
-    const auto bytes = QJsonDocument(summary).toJson(QJsonDocument::Compact);
-    if (!report.open(QIODevice::WriteOnly) || report.write(bytes) != bytes.size() || !report.commit()) return 8;
-    return accepted ? 0 : 9;
+    BoardFixtureRunner runner(window, database, port);
+    QTimer::singleShot(0, &runner, [&runner] { runner.start(); });
+    return QCoreApplication::exec();
 }
 }
