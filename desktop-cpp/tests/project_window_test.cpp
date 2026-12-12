@@ -1176,7 +1176,7 @@ void testWebsiteCompletionBoard(const std::filesystem::path& source)
                               {"role",QStringLiteral("材料")},{"version",3}};
         const auto snapshot = decodeSnapshot({{"account",who},{"rows",QJsonArray{
             QJsonObject{{"id","203"},{"title","same title"},{"owner","Material test"},
-                        {"updated","2026-12-12"},{"status",QStringLiteral("材料完成")}},
+                        {"updated","2026-12-12T05:00:00.000002+00:00"},{"status",QStringLiteral("材料完成")}},
             QJsonObject{{"id","204"},{"title","same title"},{"owner","Material test"},
                         {"updated","2026-12-12"},{"status","unknown-future"}}
         }}});
@@ -1197,6 +1197,31 @@ void testWebsiteCompletionBoard(const std::filesystem::path& source)
         const auto checked = beginNativeSiteBoardRead(*normal).value();
         check(finishNativeSiteBoardRead(*normal,checked,actor,snapshot,actor,true) && websiteCards()==1,
               "Verified status did not move only its exact project into the website-completed lane.");
+        const auto readStage = [&](const QString& updated, const QString& stage) {
+            const auto decoded = decodeSnapshot({{"account",who},{"rows",QJsonArray{
+                QJsonObject{{"id","203"},{"title","same title"},{"owner","Material test"},
+                            {"updated",updated},{"status",stage}}
+            }}});
+            const auto next = beginNativeSiteBoardRead(*normal).value();
+            return finishNativeSiteBoardRead(*normal,next,actor,decoded,actor,true);
+        };
+        const auto returnedStage = QStringLiteral("预审退回");
+        for (const auto& updated : {QStringLiteral("2026-12-12T05:00:00.000001+00:00"),
+                                    QStringLiteral("2026-12-12"),
+                                    QStringLiteral("2026-12-12T07:00:00.000000"),
+                                    QStringLiteral("2026-02-30T07:00:00.000000+00:00"),
+                                    QStringLiteral("2026-12-12T15:00:00.000002-00:00"),
+                                    QStringLiteral("2026-12-12T13:00:00.000002+08:00")})
+            check(readStage(updated,returnedStage) && websiteCards()==1,
+                  "An older, ambiguous or contradictory equal site return displaced completion.");
+        check(readStage(QStringLiteral("2026-12-12T05:00:00.000003Z"),returnedStage) && websiteCards()==0,
+              "A strictly newer site return did not replace the completed card.");
+        check(finishNativeSiteBoardRead(*normal,beginNativeSiteBoardRead(*normal).value(),
+                                       actor,snapshot,actor,true) && websiteCards()==0,
+              "A stale completion overrode the newer return.");
+        check(readStage(QStringLiteral("2026-12-12 13:00:00.00001+08:00"),
+                        QStringLiteral("材料完成")) && websiteCards()==1,
+              "The newly completed card was not visible before logoff.");
         const auto late = beginNativeSiteBoardRead(*normal).value();
         check(revokeNativeSiteBoardAccount(*normal) && websiteCards()==0 &&
               !finishNativeSiteBoardRead(*normal,late,actor,snapshot,actor,true),

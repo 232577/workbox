@@ -115,6 +115,24 @@ QString projectAddedDay(QString timestamp)
         : QStringLiteral("日期未知");
 }
 
+std::string orderedSiteTimestamp(const QString& value)
+{
+    static const QRegularExpression format(QStringLiteral(
+        R"(\A([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,6}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z)"));
+    const auto match = format.match(value);
+    if (!match.hasMatch()) return {};
+    const auto date = QDate::fromString(match.captured(1), Qt::ISODate);
+    const auto time = QTime::fromString(match.captured(2), QStringLiteral("HH:mm:ss"));
+    const auto offset = match.captured(4);
+    if (!date.isValid() || !time.isValid() || offset == QStringLiteral("-00:00")) return {};
+    const auto seconds = offset == QStringLiteral("Z") ? 0
+        : (offset.startsWith(u'-') ? -1 : 1) * (offset.mid(1,2).toInt()*3600 + offset.mid(4,2).toInt()*60);
+    const auto utc = QDateTime(date, time, QTimeZone::UTC).addSecs(-seconds);
+    if (!utc.isValid() || utc.date().year() < 1 || utc.date().year() > 9999) return {};
+    return (utc.toString(QStringLiteral("yyyy-MM-ddTHH:mm:ss")) + u'.' +
+            match.captured(3).leftJustified(6, u'0') + QStringLiteral("+00:00")).toStdString();
+}
+
 QFont scaledFont(QFont font, int percent)
 {
     if (font.pointSizeF() > 0) {
@@ -1123,8 +1141,6 @@ public:
         const auto& verified = *siteBoardTrial_;
         const std::vector<std::string_view> ids(verified.taskIds.begin(), verified.taskIds.end());
         const SiteBoardScope scope{verified.account, verified.complete, ids, verified.sessionGeneration};
-        const auto observed = QDateTime::currentDateTimeUtc().toString(
-            QStringLiteral("yyyy-MM-ddTHH:mm:ss.zzz")).toStdString() + "000+00:00";
         using workbox::original_site::Stage;
         for (const auto& row : result->tasks) {
             // Future or incompletely understood stages cannot discard known
@@ -1138,6 +1154,10 @@ public:
               case Stage::unknown: continue;
             }
             const auto id = row.id.toStdString(), title = row.title.toStdString(), rev = row.revision.toStdString();
+            // A fresh native read ticket orders requests, not site events.
+            // The store accepts only canonical UTC timestamps with six fractional
+            // digits. Date-only or otherwise ambiguous site values do not advance it.
+            const auto observed = orderedSiteTimestamp(row.updated);
             (void)store_.applyOrderedSiteObservation(scope, {id, title, rev, observed, stage});
         }
         return reload();
