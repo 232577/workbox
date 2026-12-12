@@ -4,6 +4,7 @@
 #include <QList>
 #include <QString>
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 
@@ -39,6 +40,31 @@ QString canonicalUsername(const QString& username);
 // The browser filters by material owner before returning this wire reply.
 Snapshot decodeSnapshot(const QJsonObject& reply);
 QList<Task> activeTasks(const Snapshot& snapshot);
+
+// Owned by the native reader on its event thread. Generation and completeness
+// come from native session and pagination, never from the row payload.
+class ReadOnlySnapshotSession {
+public:
+    struct Ticket {
+        std::uint64_t generation;
+        std::uint64_t serial;
+        bool operator==(const Ticket&) const = default;
+    };
+    ReadOnlySnapshotSession() = default;
+    ReadOnlySnapshotSession(const ReadOnlySnapshotSession&) = delete;
+    ReadOnlySnapshotSession& operator=(const ReadOnlySnapshotSession&) = delete;
+    bool select(std::uint64_t nativeGeneration, const Account& independentlyVerified);
+    void revoke();
+    std::optional<Ticket> begin();
+    std::optional<Snapshot> finish(Ticket ticket, const Account& before, const Snapshot& decoded,
+                                   const Account& after, bool completeListing);
+
+private:
+    std::uint64_t generation_{};
+    std::uint64_t serial_{};
+    std::optional<Account> account_;
+    std::optional<Ticket> pending_;
+};
 
 // Opt-in trial: reserve through the fixture journal before the caller may
 // attempt a mock send. No transport or production storage is owned here.

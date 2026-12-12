@@ -130,6 +130,40 @@ void validateEmptyAndMalformedSnapshots()
     rejects(reply(account(), {badTitle}), "A malformed task title was accepted.");
 }
 
+void validateReadOnlySnapshotSession()
+{
+    const auto fixture = decodeSnapshot(reply(account(), {
+        task(QStringLiteral("201"), QStringLiteral("\u6750\u6599\u5b8c\u6210")),
+        task(QStringLiteral("202"), QStringLiteral("future-unknown")),
+    }));
+    const auto actor = *fixture.account;
+    const auto other = *decodeSnapshot(reply(account(QStringLiteral("other")), {})).account;
+    auto changed = actor;
+    changed.version++;
+    ReadOnlySnapshotSession session;
+    require(!session.begin(), "No read before native session selection.");
+    require(session.select(10, actor), "Verified native session failed to select.");
+    const auto first = session.begin().value();
+    const auto second = session.begin().value();
+    require(!session.finish(first, actor, fixture, actor, true), "Superseded read was accepted.");
+    require(!session.finish(second, actor, fixture, changed, true), "Changed account probe was ignored.");
+    require(!session.finish(second, actor, fixture, actor, true), "Rejected ticket was usable.");
+    const auto incomplete = session.begin().value();
+    require(!session.finish(incomplete, actor, fixture, actor, false), "Partial batch was accepted.");
+    const auto wrong = session.begin().value();
+    require(!session.finish(wrong, other, fixture, actor, true), "Different account probe was accepted.");
+    const auto stale = session.begin().value();
+    session.revoke();
+    require(!session.select(10, actor) && !session.begin(), "Revoked native generation was reused.");
+    require(session.select(11, actor), "Fresh native generation failed.");
+    const auto fresh = session.begin().value();
+    require(!session.finish(stale, actor, fixture, actor, true), "Late read crossed a login boundary.");
+    const auto accepted = session.finish(fresh, actor, fixture, actor, true);
+    require(accepted && accepted->tasks.size() == 2 && accepted->tasks.front().stage == Stage::completed,
+            "Unknown row hid a verified completion.");
+    require(!session.finish(fresh, actor, fixture, actor, true), "Accepted ticket was replayed.");
+}
+
 void validateCopiedStartTrial()
 {
     const auto ready = task(QStringLiteral("201"), QStringLiteral("待制作"));
@@ -229,6 +263,7 @@ int main(int argc, char** argv)
         if (argc != 1) return 2;
         validateSnapshot();
         validateEmptyAndMalformedSnapshots();
+        validateReadOnlySnapshotSession();
         validateCopiedStartTrial();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

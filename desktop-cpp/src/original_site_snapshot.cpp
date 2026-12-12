@@ -6,6 +6,7 @@
 #include <QSet>
 
 #include <array>
+#include <limits>
 #include <stdexcept>
 
 namespace workbox::original_site {
@@ -196,6 +197,52 @@ const Task* uniqueTask(const Snapshot& snapshot, const QString& id)
 }
 
 }  // namespace
+
+namespace {
+bool sameReadAccount(const Account& expected, const Account& seen)
+{
+    return expected.role == Role::material && seen.role == Role::material &&
+            expected.version == seen.version && seen.username.isValidUtf16() &&
+            canonicalUsername(expected.username) == canonicalUsername(seen.username);
+}
+}  // namespace
+
+bool ReadOnlySnapshotSession::select(std::uint64_t nativeGeneration, const Account& verified)
+{
+    if (nativeGeneration < generation_ || nativeGeneration == 0) return false;
+    if (nativeGeneration == generation_) return account_ && sameReadAccount(*account_, verified);
+    revoke();
+    generation_ = nativeGeneration;
+    if (verified.role != Role::material || !verified.username.isValidUtf16() ||
+            canonicalUsername(verified.username).isEmpty() ||
+            verified.version < 0 || verified.version > maxSiteInteger) return false;
+    account_ = verified;
+    return true;
+}
+
+void ReadOnlySnapshotSession::revoke()
+{
+    account_.reset();
+    pending_.reset();
+}
+
+std::optional<ReadOnlySnapshotSession::Ticket> ReadOnlySnapshotSession::begin()
+{
+    if (!account_ || serial_ == std::numeric_limits<std::uint64_t>::max()) return std::nullopt;
+    pending_ = Ticket{generation_, ++serial_};
+    return pending_;
+}
+
+std::optional<Snapshot> ReadOnlySnapshotSession::finish(Ticket ticket, const Account& before,
+        const Snapshot& decoded, const Account& after, bool completeListing)
+{
+    if (!account_ || !pending_ || *pending_ != ticket) return std::nullopt;
+    pending_.reset();
+    if (!completeListing || !decoded.account ||
+            !sameReadAccount(*account_, before) || !sameReadAccount(*account_, *decoded.account) ||
+            !sameReadAccount(*account_, after)) return std::nullopt;
+    return decoded;
+}
 
 bool CopiedStartTrial::begin(const Snapshot& readyRead, const QString& taskId,
                             const VerifyLocal& verifyLocal, const Reserve& reserve)
