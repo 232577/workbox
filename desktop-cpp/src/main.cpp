@@ -1,5 +1,10 @@
 #include "prototype_window.hpp"
 #include "tray_session.hpp"
+#ifdef WORKBOX_CPP_NATIVE_BOARD_FIXTURE
+#include "native_board_fixture.hpp"
+#include <QSettings>
+#include <QTemporaryDir>
+#endif
 
 #include <QApplication>
 #include <QCommandLineParser>
@@ -102,6 +107,11 @@ int main(int argc, char* argv[])
     const QCommandLineOption background(QStringLiteral("background"),
         QStringLiteral("Start the prototype in the Windows tray with an explicit database."));
     parser.addOption(background);
+#ifdef WORKBOX_CPP_NATIVE_BOARD_FIXTURE
+    const QCommandLineOption nativeBoardFixture(QStringLiteral("native-board-fixture"),
+        QStringLiteral("Read an anonymous board from a local-only fixture."), QStringLiteral("port"));
+    parser.addOption(nativeBoardFixture);
+#endif
     parser.addPositionalArgument(QStringLiteral("database"), QStringLiteral("匿名 SQLite 数据库路径"),
                                  QStringLiteral("[database]"));
     parser.process(app);
@@ -116,6 +126,18 @@ int main(int argc, char* argv[])
     if (arguments.size() > 1) {
         parser.showHelp(2);
     }
+#ifdef WORKBOX_CPP_NATIVE_BOARD_FIXTURE
+    std::unique_ptr<QTemporaryDir> fixtureSettings;
+    if (parser.isSet(nativeBoardFixture)) {
+        if (arguments.size() != 1 || parser.isSet(background) || parser.isSet(startupProbe) ||
+            !workbox::prototype::validateNativeBoardFixture(arguments.first(), parser.value(nativeBoardFixture))) return 2;
+        fixtureSettings = std::make_unique<QTemporaryDir>();
+        if (!fixtureSettings->isValid()) return 2;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, fixtureSettings->path());
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, fixtureSettings->path());
+    }
+#endif
     const auto source = arguments.isEmpty() ? QFileDialog::getOpenFileName(nullptr,
         QStringLiteral("打开匿名 WorkBox 数据库"), {},
         QStringLiteral("SQLite 数据库 (*.db *.sqlite *.sqlite3);;所有文件 (*)")) : arguments.first();
@@ -144,6 +166,10 @@ int main(int argc, char* argv[])
             return app.exec();
         }
         window->show();
+#ifdef WORKBOX_CPP_NATIVE_BOARD_FIXTURE
+        if (parser.isSet(nativeBoardFixture))
+            return workbox::prototype::readOnlyNativeBoardFixture(*window, source, parser.value(nativeBoardFixture));
+#endif
         return app.exec();
     } catch (const std::exception& error) {
         if (!probePath.isEmpty() || parser.isSet(background)) {
