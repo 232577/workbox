@@ -6,6 +6,7 @@ import pytest
 
 from workbox.desktop.desktop_service import DesktopService
 from workbox.projects.original_site import OriginalSiteProjects
+from workbox.storage.delivery_export import collect_pending_project_names, export_pending_projects
 from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
 
 
@@ -36,6 +37,66 @@ def receipts(service):
                      for table in ('delivery_events', 'project_delivery_archives', 'original_site_deliveries')
                      if con.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',
                                     ('table', table)).fetchone())
+
+
+def test_verified_completion_exits_pending_filter_without_claiming_local_delivery(linked):
+    svc, account, task, pid = linked
+    before = receipts(svc)
+    assert rows(svc)[pid]['status'] == '待开发'
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
+    snapshot = svc.project_workbench_snapshot(status='待开发')
+    assert not snapshot['projects']
+    assert snapshot['status_counts']['待开发'] == snapshot['status_counts']['已交付'] == 0
+    assert snapshot['total_count'] == 1
+    assert not svc.project_workbench_snapshot(status='已交付')['projects']
+    assert rows(svc)[pid]['status'] == '待开发'
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.RETURNED),)))
+    assert [p['id'] for p in svc.project_workbench_snapshot(status='待开发')['projects']] == [pid]
+    assert receipts(svc) == before
+
+
+def test_pending_xlsx_excludes_only_verified_completion_and_restores_on_reopen(linked, tmp_path):
+    from openpyxl import load_workbook
+    svc, account, task, pid = linked
+    svc.db.create_capture('匿名消息', '匿名批次', [('环境监测系统', False)])
+    before = collect_pending_project_names(svc.db)['project_names']
+    assert len(before) == 2 and task.title in before
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
+    path = tmp_path / 'pending.xlsx'
+    exported = export_pending_projects(svc.db, path)
+    assert exported['project_count'] == 1
+    book = load_workbook(path)
+    try:
+        assert [cell.value for cell in book.active['A']] == ['项目名称', '环境监测系统']
+    finally:
+        book.close()
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.RETURNED),)))
+    assert collect_pending_project_names(svc.db)['project_names'] == before
+
+
+def test_compact_badge_and_list_show_web_completion_only_in_all(linked):
+    from PySide6.QtWidgets import QApplication
+    from workbox.desktop.compact_ui import CompactPanel
+    app = QApplication.instance() or QApplication([])
+    svc, account, task, pid = linked
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
+    panel = CompactPanel(svc, project_board_default=False)
+    try:
+        panel.show()
+        app.processEvents()
+        panel.status_buttons['待开发'].click()
+        assert panel.project_list.count() == 0
+        assert panel.status_buttons['待开发'].text() == '待开发\n0'
+        panel.status_buttons[None].click()
+        assert panel.project_list.count() == 1
+        panel.project_list.setCurrentRow(0)
+        assert '网页已完成' in panel.project_list.item(0).text()
+        assert panel.project_status_badge.text() == '网页已完成'
+    finally:
+        panel.document_pane.shutdown()
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
 
 
 def test_completed_is_distinct_from_local_delivery_and_persists_until_positive_reopen(linked):
@@ -72,6 +133,8 @@ def test_uncertain_row_cannot_finalize_or_import(linked, case):
     current = rows(svc)
     assert set(current) == {pid}
     assert not current[pid].get('website_completed')
+    assert collect_pending_project_names(svc.db)['project_names'] == [task.title]
+    assert svc.project_workbench_snapshot(status='待开发')['status_counts']['待开发'] == 1
     assert receipts(svc) == before
 
 

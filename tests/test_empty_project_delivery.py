@@ -58,7 +58,7 @@ def test_context_menu_empty_delivery_requires_default_cancel(tmp_path):
             modal = app.activeModalWidget()
             if isinstance(modal, QMessageBox):
                 rendered.append((modal.defaultButton() is modal.button(QMessageBox.No),
-                                 '不会提交' in modal.text(),
+                                 '不会提交' in modal.text() and '不计入实际文件交付统计' in modal.text(),
                                  modal.button(QMessageBox.Yes).text(), modal.button(QMessageBox.No).text()))
                 modal.grab().save(str(tmp_path / 'empty-delivery-confirmation.png'))
                 modal.button(answer).click()

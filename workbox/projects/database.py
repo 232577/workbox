@@ -17,6 +17,14 @@ from workbox.projects.project_names import project_name_key
 STATUSES = ("待开发", "开发中", "待交付", "已交付")
 DELIVERY_TIMEZONE = timezone(timedelta(hours=8))
 
+
+def project_display_status(project):
+    """网页完成是已验证的显示标记，不改写本机状态，也不代表本机已交付。"""
+    if project.get('website_completed') and project['status'] != '已交付':
+        return '网页已完成'
+    return project['status']
+
+
 SCHEMA = """
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS batches (

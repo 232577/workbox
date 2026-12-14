@@ -15,6 +15,7 @@ from workbox.desktop.theme import (
     DEFAULT_FONT_SCALE, configure_project_vertical_scroll, current_font_scale, font_scale_signal, scale_font_sizes,
     scaled_font_px, theme_signal, tokens,
 )
+from workbox.projects.database import project_display_status as _board_status
 from workbox.projects.project_urgency import board_urgency
 
 
@@ -32,12 +33,6 @@ def _label(text, name):
     label.setTextFormat(Qt.PlainText)
     label.setObjectName(name)
     return label
-
-
-def _board_status(project):
-    if project.get('website_completed') and project['status'] != '已交付':
-        return '网页已完成'
-    return project['status']
 
 
 def _board_project_name(project):

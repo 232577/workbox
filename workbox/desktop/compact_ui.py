@@ -33,7 +33,7 @@ from workbox.desktop.control_styles import control_style
 from workbox.desktop.fluent_views import (WorkbenchListWidget, WorkbenchTableWidget, configure_native_scroll,
                           batch_progress_summary, batch_progress_details, ProjectListDelegate, PROJECT_NAME_ROLE,
                           PROJECT_DETAIL_ROLE, PROJECT_BATCH_MARKERS_ROLE)
-from workbox.projects.database import STATUSES
+from workbox.projects.database import STATUSES, project_display_status
 from workbox.desktop.project_date_filter import ProjectDateFilter
 from workbox.desktop.toolbox_board import ProjectBoard
 from workbox.desktop.floating import DropSurface
@@ -644,7 +644,7 @@ class CompactPanel(DropSurface, QWidget):
         self.pending_export_button = button('导出名单')
         self.pending_export_button.setObjectName('pendingProjectExport')
         self.pending_export_button.setAccessibleName('导出全部待开发项目名称')
-        export_scope = '导出全部未归档、未删除的待开发项目名称。搜索、批次和其他筛选不影响导出。'
+        export_scope = '导出全部未归档、未删除的待开发项目名称，不含网页已完成项目。搜索、批次和其他筛选不影响导出。'
         self.pending_export_button.setToolTip(export_scope)
         self.pending_export_button.setAccessibleDescription(export_scope)
         self.pending_export_button.clicked.connect(self.pending_export_requested)
@@ -1429,7 +1429,7 @@ class CompactPanel(DropSurface, QWidget):
         names = [row.get('copy_name', row['name']) for row in rows]
         if names:
             QApplication.clipboard().setText('\n'.join(names))
-            pending = tuple(row['id'] for row in rows if row['status'] == '待开发')
+            pending = tuple(row['id'] for row in rows if project_display_status(row) == '待开发')
             if pending:
                 self.copied_pending_projects.emit(pending)
 
@@ -1857,8 +1857,9 @@ class CompactPanel(DropSurface, QWidget):
             self.project_status_badge.setVisible(p is not None)
             self.project_metadata.setVisible(p is not None)
             if p is not None:
-                self.project_status_badge.setText(p['status'])
-                self.project_status_badge.setProperty('state', p['status'])
+                visible_status = project_display_status(p)
+                self.project_status_badge.setText(visible_status)
+                self.project_status_badge.setProperty('state', visible_status)
                 self.project_status_badge.style().unpolish(self.project_status_badge)
                 self.project_status_badge.style().polish(self.project_status_badge)
                 markers = item.data(PROJECT_BATCH_MARKERS_ROLE) or []
@@ -2257,7 +2258,7 @@ class CompactPanel(DropSurface, QWidget):
     @staticmethod
     def project_caption(project):
         # 将核心状态/类型和来源信息分行，避免批次挤散“生成材料”等短类型名。
-        status = project['status']
+        status = project_display_status(project)
         metadata = [status, project.get('project_type_name') or '未分类']
         if project['zip_count']:
             metadata.append(f"ZIP {project['zip_count']}")
@@ -2468,7 +2469,7 @@ class CompactPanel(DropSurface, QWidget):
             return
         dialog = QMessageBox(QMessageBox.Question, '确认无文件交付',
             f'将“{project["name"]}”标记为已交付？\n\n'
-            '只更新本机状态。不生成归档，不计入交付统计，也不会提交到网页。',
+            '只更新本机状态和批次进度。不生成归档，不计入实际文件交付统计，也不会提交到网页。',
             QMessageBox.Yes | QMessageBox.No, self)
         dialog.button(QMessageBox.Yes).setText('确认交付')
         dialog.button(QMessageBox.No).setText('取消')

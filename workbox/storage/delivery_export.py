@@ -19,7 +19,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from workbox.projects.archive_facts import delivery_archive_facts
-from workbox.projects.database import DELIVERY_TIMEZONE
+from workbox.projects.database import DELIVERY_TIMEZONE, project_display_status
 from workbox.storage.native_files import ZipLease, cancelled, identity, path_is_within, plain_path
 from workbox.projects.task_groups import read_task_snapshot
 from workbox.projects.project_batches import read_project_batch_index
@@ -140,7 +140,8 @@ def collect_pending_project_names(db, *, cancel_event=None, progress=None):
     with db.connect() as connection:
         connection.execute('PRAGMA query_only=ON')
         connection.execute('BEGIN')
-        projects = db.list_projects(status='待开发', connection=connection)
+        projects = [row for row in db.list_projects(status='待开发', connection=connection)
+                    if project_display_status(row) == '待开发']
         cancelled(cancel_event)
         protected_roots, protected_files = _protected_paths(connection, db)
     names = []

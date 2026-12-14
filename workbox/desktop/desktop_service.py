@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from workbox.app import WorkBox
-from workbox.projects.database import Database, DELIVERY_TIMEZONE, STATUSES
+from workbox.projects.database import Database, DELIVERY_TIMEZONE, STATUSES, project_display_status
 from workbox.projects.project_urgency import board_urgency
 from workbox.storage.managed_archive import ManagedArchive
 from workbox.projects.parser import (
@@ -396,6 +396,7 @@ class DesktopService(WorkBox):
                             if query else None)
             result = []
             status_counts = Counter(dict.fromkeys(STATUSES, 0))
+            total_count = 0
             for project in projects:
                 if filter_board_urgency and not board_urgency(project):
                     continue
@@ -416,8 +417,12 @@ class DesktopService(WorkBox):
                         query.casefold() in str(m[field]).casefold()
                         for m in markers for field in ('key', 'code', 'label')):
                     continue
-                status_counts[project['status']] += 1
-                if status is not None and project['status'] != status:
+                # 网页已完成只计入“全部”，不占用四个本机状态的筛选计数。
+                total_count += 1
+                visible_status = project_display_status(project)
+                if visible_status in status_counts:
+                    status_counts[visible_status] += 1
+                if status is not None and visible_status != status:
                     continue
                 project['batch_markers'] = markers
                 if pid in aliases:
@@ -427,7 +432,7 @@ class DesktopService(WorkBox):
                 result.append(project)
         return dict(projects=result, batch_options=index['options'], added_date_choices=date_choices,
                     warnings=index['warnings'], status_counts=dict(status_counts),
-                    total_count=sum(status_counts.values()), original_batch_progress=original_batch_progress)
+                    total_count=total_count, original_batch_progress=original_batch_progress)
 
     @staticmethod
     def _receipt(row, *, duplicate=False):
