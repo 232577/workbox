@@ -122,6 +122,13 @@ def scenario(probe, config, mode, alternate_port):
                 new_entered.set()
                 assert old_released.wait(7), "old request never reached its release point"
             projects = TASKS + TASKS[:1] if mode == "duplicate" else TASKS
+            if mode in {"cross-duplicate", "foreign-duplicate", "distinct-text-id"}:
+                # Only the foreign row changes. The same owned active and terminal
+                # rows must survive projection, but not necessarily verification.
+                foreign_id = {"cross-duplicate": 203, "foreign-duplicate": "207",
+                              "distinct-text-id": "0203"}[mode]
+                projects = TASKS + [{**TASKS[1], "id": foreign_id},
+                                    {**TASKS[2], "id": "211", "matStatus": "预审退回"}]
             return 200, media, {"projects": projects}
         return 404, media, {}
 
@@ -131,16 +138,32 @@ def scenario(probe, config, mode, alternate_port):
         result = subprocess.run([probe, str(config), str(port)], capture_output=True, timeout=20, env=env)
     observed = [path for method, path in history if method == "GET"]
     assert all(method == "GET" for method, _ in history), (mode, history)
-    if mode in {"matching", "default", "ambiguous", "reload-race", "late-network"}:
+    mixed = mode in {"cross-duplicate", "foreign-duplicate", "distinct-text-id"}
+    if mixed or mode in {"matching", "default", "ambiguous", "reload-race", "late-network"}:
         assert result.returncode == 0, (mode, result, history)
         assert result.stdout.startswith(b"{"), (mode, result, history)
-        expected = {"account": "fixture-a", "tasks": ["201"], "listed": mode in {"matching", "reload-race", "late-network"},
+        expected = {"account": "fixture-a", "tasks": ["201"], "listed": mixed or mode in {"matching", "reload-race", "late-network"},
                     "snapshot": {"account": {"username": "fixture-a", "name": "Alias",
                                              "role": MATERIAL, "version": 1},
                                  "rows": [{"id": "201", "title": "Shared title", "owner": "Alias",
                                            "updated": "2026-12-01", "status": TASKS[0]["matStatus"]}]}}
         actual = json.loads(result.stdout)
-        if expected["listed"]:
+        if mixed:
+            # Returned work remains in the owner's active list even without a verified event.
+            expected["tasks"].append("211")
+            expected["snapshot"]["rows"].append({
+                "id": "211", "title": TASKS[2]["name"], "owner": "Alias",
+                "updated": TASKS[2]["updated"], "status": "预审退回",
+            })
+        if mode in {"cross-duplicate", "foreign-duplicate"}:
+            assert "completionSnapshot" not in actual and "returnSnapshot" not in actual, (mode, actual)
+        elif expected["listed"]:
+            if mixed:
+                assert actual.pop("returnSnapshot", None) == {
+                    "account": expected["snapshot"]["account"],
+                    "rows": [{**expected["snapshot"]["rows"][-1],
+                              "observedAt": "2026-11-30T16:01:20.000000+00:00"}],
+                }, (mode, actual)
             completed = [{
                 "id": source["id"], "title": source["name"], "owner": source["matOwnerName"],
                 "updated": source["updated"], "status": source["matStatus"], "observedAt": observed_at,
@@ -175,10 +198,11 @@ def run(probe):
         valid = Path(scratch) / "profile.json"
         valid.write_text('{"version":1,"locators":{"materialList":"work-items-v2"}}', encoding="utf-8")
         for mode in ("matching", "default", "ambiguous", "signed-out", "wrong-label",
-                     "switched", "expired", "generation", "duplicate", "redirect", "reload-race", "late-network"):
+                     "switched", "expired", "generation", "duplicate", "redirect", "reload-race", "late-network",
+                     "cross-duplicate", "foreign-duplicate", "distinct-text-id"):
             scenario(probe, valid.with_name("missing.json") if mode == "default" else valid, mode, other_port)
         assert other_requests == [], other_requests
-    print("12 native loopback cases; only expected GETs; no cross-origin requests")
+    print("15 native loopback cases; only expected GETs; no cross-origin requests")
 
 
 if __name__ == "__main__":

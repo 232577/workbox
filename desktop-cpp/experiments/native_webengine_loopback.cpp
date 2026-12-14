@@ -91,8 +91,10 @@ QJsonObject verifiedReply(const QString& payload) {
     if (signedIn.role != Role::material || signedIn.name + QStringLiteral(" · 材料") != packet.value("label").toString())
         throw std::invalid_argument("unverified display or role");
     const auto username = canonicalUsername(signedIn.username);
+    const auto projects = packet.value("projects").toArray();
+    const bool completeRead = hasUniqueRawSiteIds(projects);
     QJsonArray inputs;
-    for (const auto& value : packet.value("projects").toArray()) {
+    for (const auto& value : projects) {
         const auto item = value.toObject();
         if (!item.value("matOwner").isString())
             throw std::invalid_argument("invalid owner");
@@ -118,7 +120,8 @@ QJsonObject verifiedReply(const QString& payload) {
                        {"snapshot", QJsonObject{{"account", first}, {"rows", active}}}};
     // Positive completion evidence is separate from tasks eligible for import.
     // An absent/unverified list is not evidence, even when the account responds.
-    if (packet.value("listed").toBool()) {
+    // Duplicate IDs outside our projection invalidate both kinds of status evidence.
+    if (completeRead && packet.value("listed").toBool()) {
         QJsonArray completed, returned;
         for (const auto& task : snapshot.tasks) {
             if (task.stage != Stage::completed && task.stage != Stage::returned) continue;

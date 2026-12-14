@@ -151,7 +151,8 @@ private:
             const auto rows = listing.value("rows").toArray();
             const auto total = listing.value("total");
             const bool complete = listing.value("rows").isArray() && rows.size() <= 200 &&
-                total.isDouble() && total.toDouble() == static_cast<double>(rows.size());
+                total.isDouble() && total.toDouble() == static_cast<double>(rows.size()) &&
+                hasUniqueRawSiteIds(rows);
             if (!complete) {
                 finish(false, true, listing.isEmpty() ? "invalid" : "incomplete", sequence_);
                 return;

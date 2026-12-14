@@ -124,6 +124,28 @@ QString canonicalUsername(const QString& username)
     return username.normalized(QString::NormalizationForm_C).trimmed().toLower();
 }
 
+bool hasUniqueRawSiteIds(const QJsonArray& rows)
+{
+    QSet<QString> seen;
+    for (const auto& row : rows) {
+        const auto id = row.toObject().value(QStringLiteral("id"));
+        // Match String(row.id) for supported site IDs: 203 and "203" collide,
+        // while distinct text such as "0203" must not be re-numbered.
+        QString key;
+        if (id.isString()) {
+            key = id.toString();
+            if (key.isEmpty() || !key.isValidUtf16()) return false;
+        } else {
+            const auto number = id.toInteger(-1);
+            if (number <= 0 || number > maxSiteInteger) return false;
+            key = QString::number(number);
+        }
+        if (seen.contains(key)) return false;
+        seen.insert(key);
+    }
+    return true;
+}
+
 Snapshot decodeSnapshot(const QJsonObject& reply)
 {
     if (reply.contains(QStringLiteral("error"))) {

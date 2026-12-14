@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -36,6 +37,9 @@ struct Snapshot {
 };
 
 QString canonicalUsername(const QString& username);
+
+// Check the entire native response before projecting rows to one owner.
+bool hasUniqueRawSiteIds(const QJsonArray& rows);
 
 // The browser filters by material owner before returning this wire reply.
 Snapshot decodeSnapshot(const QJsonObject& reply);

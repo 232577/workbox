@@ -44,8 +44,10 @@ def run(binary, scenario):
             if scenario == "refresh" and lists > 1:
                 when = {2: "2026-12-12T04:00:00Z", 3: "2026-12-12T06:00:00Z", 4: "2026-12-12T07:00:00Z"}[lists]
                 rows[0].update(updated=when, status="预审退回")
+            if scenario == "cross-duplicate":
+                rows.append({**rows[0], "id": 203, "ownerAccount": "fixture-b"})
             partial = scenario == "partial" or scenario == "refresh" and lists == 3
-            return 200, "application/json", {"account": owner, "rows": rows, "total": 2 if partial else 1}
+            return 200, "application/json", {"account": owner, "rows": rows, "total": len(rows) + int(partial)}
         return 404, "application/json", {}
 
     with tempfile.TemporaryDirectory(prefix="wb-main-board-") as temp, serve(respond) as (port, requests):
@@ -76,6 +78,7 @@ def run(binary, scenario):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         rejection = {
             "partial": ("incomplete", 3),
+            "cross-duplicate": ("incomplete", 3),
             "foreign": ("owner", 3),
             "switch": ("identity", 3),
             "rename": ("identity", 6),
@@ -110,5 +113,6 @@ def run(binary, scenario):
 
 
 if __name__ == "__main__":
-    for name in ("good", "compact-offset", "partial", "foreign", "switch", "rename", "refresh", "timeout"):
+    for name in ("good", "compact-offset", "partial", "foreign", "switch", "rename", "refresh", "timeout",
+                 "cross-duplicate"):
         run(Path(sys.argv[1]), name)
