@@ -118,15 +118,16 @@ QString projectAddedDay(QString timestamp)
 std::string orderedSiteTimestamp(const QString& value)
 {
     static const QRegularExpression format(QStringLiteral(
-        R"(\A([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,6}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z)"));
+        R"(\A([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,6}))?(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])\z)"));
     const auto match = format.match(value);
     if (!match.hasMatch()) return {};
     const auto date = QDate::fromString(match.captured(1), Qt::ISODate);
     const auto time = QTime::fromString(match.captured(2), QStringLiteral("HH:mm:ss"));
     const auto offset = match.captured(4);
-    if (!date.isValid() || !time.isValid() || offset == QStringLiteral("-00:00")) return {};
+    if (!date.isValid() || !time.isValid() ||
+        offset == QStringLiteral("-00:00") || offset == QStringLiteral("-0000")) return {};
     const auto seconds = offset == QStringLiteral("Z") ? 0
-        : (offset.startsWith(u'-') ? -1 : 1) * (offset.mid(1,2).toInt()*3600 + offset.mid(4,2).toInt()*60);
+        : (offset.startsWith(u'-') ? -1 : 1) * (offset.mid(1,2).toInt()*3600 + offset.right(2).toInt()*60);
     const auto utc = QDateTime(date, time, QTimeZone::UTC).addSecs(-seconds);
     if (!utc.isValid() || utc.date().year() < 1 || utc.date().year() > 9999) return {};
     return (utc.toString(QStringLiteral("yyyy-MM-ddTHH:mm:ss")) + u'.' +

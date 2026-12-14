@@ -60,11 +60,11 @@ public:
         page_.settings()->setAttribute(QWebEngineSettings::JavascriptEnabled, false);
         deadline_.setSingleShot(true);
         connect(&deadline_, &QTimer::timeout, this, [this] {
-            ++sequence_;
+            const auto expired = sequence_++;
             next_ = {};
             page_.triggerAction(QWebEnginePage::Stop);
             (void)revokeNativeSiteBoardAccount(window_);
-            finish(false, false);
+            finish(false, false, "timeout", expired);
         });
         connect(&heartbeat_, &QTimer::timeout, this, [this] {
             if (expected_.path() == "/board" && next_) {
@@ -147,28 +147,35 @@ private:
             const auto username = canonicalUsername(before_->username);
             if (!after || after->name != before_->name || after->role != before_->role ||
                 after->version != before_->version ||
-                canonicalUsername(after->username) != username) { revoke(); return; }
+                canonicalUsername(after->username) != username) { revoke("identity"); return; }
             const auto rows = listing.value("rows").toArray();
             const auto total = listing.value("total");
-            bool complete = listing.value("rows").isArray() && rows.size() <= 200 &&
+            const bool complete = listing.value("rows").isArray() && rows.size() <= 200 &&
                 total.isDouble() && total.toDouble() == static_cast<double>(rows.size());
+            if (!complete) {
+                finish(false, true, listing.isEmpty() ? "invalid" : "incomplete", sequence_);
+                return;
+            }
             for (const auto& row : rows) {
                 const auto owner = row.toObject().value("ownerAccount");
-                complete = complete && owner.isString() && canonicalUsername(owner.toString()) == username;
+                if (!owner.isString() || canonicalUsername(owner.toString()) != username) {
+                    finish(false, true, "owner", sequence_);
+                    return;
+                }
             }
-            const auto accepted = ticket_ && complete &&
+            const auto accepted = ticket_ &&
                 finishNativeSiteBoardRead(window_, *ticket_, *before_, decodeSnapshot(listing), *after, true);
-            finish(accepted, true);
+            finish(accepted, true, "snapshot", sequence_);
         } catch (const std::exception&) { revoke(); }
     }
 
-    void revoke()
+    void revoke(const char* reason = "invalid")
     {
         (void)revokeNativeSiteBoardAccount(window_);
-        finish(false, false);
+        finish(false, false, reason, sequence_);
     }
 
-    void finish(bool accepted, bool canContinue)
+    void finish(bool accepted, bool canContinue, const char* reason, std::uint64_t readNumber)
     {
         rounds_.append(QJsonObject{{"accepted", accepted}, {"cards", completedCards(window_)}});
         if (canContinue && rounds_.size() < count_) {
@@ -178,6 +185,10 @@ private:
         heartbeat_.stop();
         QSaveFile report(QDir(QFileInfo(database_).absolutePath()).filePath("result.json"));
         QJsonObject summary{{"websiteCompletedCards", completedCards(window_)}};
+        if (!accepted) {
+            summary.insert("rejection", QString::fromLatin1(reason));
+            summary.insert("read", static_cast<qint64>(readNumber));
+        }
         if (count_ > 1) {
             summary.insert("rounds", rounds_);
             summary.insert("uiTicksWhileReading", uiTicks_);

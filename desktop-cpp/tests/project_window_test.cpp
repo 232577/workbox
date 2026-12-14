@@ -1211,6 +1211,9 @@ void testWebsiteCompletionBoard(const std::filesystem::path& source)
                                     QStringLiteral("2026-12-12T07:00:00.000000"),
                                     QStringLiteral("2026-02-30T07:00:00.000000+00:00"),
                                     QStringLiteral("2026-12-12T15:00:00.000002-00:00"),
+                                    QStringLiteral("2026-12-12T15:00:00.000002-0000"),
+                                    QStringLiteral("2026-12-12T15:00:00.000002+0860"),
+                                    QStringLiteral("2026-12-12T10:30:00.000002+0530"),
                                     QStringLiteral("2026-12-12T13:00:00.000002+08:00")})
             check(readStage(updated,returnedStage) && websiteCards()==1,
                   "An older, ambiguous or contradictory equal site return displaced completion.");
@@ -1222,6 +1225,11 @@ void testWebsiteCompletionBoard(const std::filesystem::path& source)
         check(readStage(QStringLiteral("2026-12-12 13:00:00.00001+08:00"),
                         QStringLiteral("材料完成")) && websiteCards()==1,
               "The newly completed card was not visible before logoff.");
+        check(readStage(QStringLiteral("2026-12-12T01:30:00.000011-0330"), returnedStage) && websiteCards()==0,
+              "A newer compact negative-offset return did not clear completion.");
+        check(readStage(QStringLiteral("2026-12-12T10:30:00.000012+0530"),
+                        QStringLiteral("材料完成")) && websiteCards()==1,
+              "A newer compact positive-offset completion was not visible.");
         const auto late = beginNativeSiteBoardRead(*normal).value();
         auto otherRole = actor;
         otherRole.role = Role::code;

@@ -39,6 +39,8 @@ def run(binary, scenario):
             rows = [{"id": "203", "title": "Already done", "owner": "Alias",
                      "ownerAccount": "fixture-b" if scenario == "foreign" else "fixture-a",
                      "updated": "2026-12-12T05:00:00Z", "status": "材料完成"}]
+            if scenario == "compact-offset":
+                rows[0]["updated"] = "2026-12-12T13:00:00+0800"
             if scenario == "refresh" and lists > 1:
                 when = {2: "2026-12-12T04:00:00Z", 3: "2026-12-12T06:00:00Z", 4: "2026-12-12T07:00:00Z"}[lists]
                 rows[0].update(updated=when, status="预审退回")
@@ -69,8 +71,20 @@ def run(binary, scenario):
         snapshot = hashlib.sha256(source.read_bytes()).digest()
         result = subprocess.run([binary, "--native-board-fixture", str(port), source],
                                 capture_output=True, timeout=18)
-        assert result.returncode == (0 if scenario in ("good", "refresh") else 9), (scenario, result, requests)
-        report = json.loads(source.with_name("result.json").read_text(encoding="utf-8"))
+        report_path = source.with_name("result.json")
+        assert report_path.is_file(), (scenario, result, requests)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        rejection = {
+            "partial": ("incomplete", 3),
+            "foreign": ("owner", 3),
+            "switch": ("identity", 3),
+            "rename": ("identity", 6),
+            "timeout": ("timeout", 5),
+        }.get(scenario)
+        assert result.returncode == (9 if rejection else 0), (scenario, result, requests, report)
+        if rejection:
+            assert (report.get("rejection"), report.get("read")) == rejection, (scenario, report)
+            del report["rejection"], report["read"]
         if scenario == "refresh":
             assert report.pop("uiTicksWhileReading") >= 5, report
             assert report == {"websiteCompletedCards": 0, "rounds": [
@@ -85,7 +99,7 @@ def run(binary, scenario):
                 {"accepted": True, "cards": 1}, {"accepted": False, "cards": 0},
             ]}, report
         else:
-            assert report == {"websiteCompletedCards": int(scenario == "good")}, (scenario, report)
+            assert report == {"websiteCompletedCards": int(scenario in ("good", "compact-offset"))}, (scenario, report)
         cycle = [("GET", route) for route in ("/account", "/board", "/account")]
         expected = cycle * 4 if scenario == "refresh" else cycle + cycle[:2] if scenario == "timeout" else cycle
         if scenario == "rename":
@@ -96,5 +110,5 @@ def run(binary, scenario):
 
 
 if __name__ == "__main__":
-    for name in ("good", "partial", "foreign", "switch", "rename", "refresh", "timeout"):
+    for name in ("good", "compact-offset", "partial", "foreign", "switch", "rename", "refresh", "timeout"):
         run(Path(sys.argv[1]), name)
