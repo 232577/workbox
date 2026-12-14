@@ -37,13 +37,13 @@ def material(tmp_path, name):
 SUFFIXES = ['_操作手册.docx', '_备注.zip']
 
 
-@pytest.mark.parametrize('suffix', ['(1).docx', '_操作手册（1）.pdf', '_备注(1).zip'])
+@pytest.mark.parametrize('suffix', ['(1).docx', '_操作手册（1）.pdf', '_备注(1).zip', '.pdf', '.zip'])
 @pytest.mark.parametrize('new_title,needs_review', [
     ('匿名现场巡检系统V2.0', True),
     ('匿名现场巡检系统 (V1.0)', False),
     ('另一个匿名项目V2.0', False),
 ])
-def test_decorated_intake_after_active_site_rename(batch, tmp_path, suffix, new_title, needs_review):
+def test_material_intake_after_active_site_rename(batch, tmp_path, suffix, new_title, needs_review):
     service, site, owner, tasks = batch
     old = replace(tasks[-1], title='匿名现场巡检系统V1.0', revision='r1',
                   website_verified_revision='r1', website_observed_at='2026-11-26T05:00:00+00:00')
@@ -77,6 +77,37 @@ def test_decorated_intake_after_active_site_rename(batch, tmp_path, suffix, new_
     saved = Path(result['working_zip_path'] if path.suffix == '.zip' else result['file']['path'])
     assert saved.name == path.name and saved.read_bytes() == path.read_bytes() == original
     assert [p['id'] for p in service.list_projects()] == [pid] and not site.pending(owner)
+
+
+@pytest.mark.parametrize('suffix', ['.pdf', '.zip'])
+def test_plain_versioned_material_keeps_independent_local_identity(batch, tmp_path, suffix):
+    service, site, owner, tasks = batch
+    title = '匿名独立巡检系统V1.0'
+    local, = service.receive_text(title)['project_ids']
+    site.sync(owner, [replace(tasks[-1], title='匿名独立巡检系统V2.0')])
+    assert len(service.list_projects()) == 2
+    path = material(tmp_path, title + suffix)
+    if suffix == '.pdf':
+        path.write_bytes(b'%PDF-1.4\n%%EOF\n')
+    result = service.receive_path(path, personal_account=owner.username)
+    assert result.get('project_id', result.get('file', {}).get('project_id')) == local
+    assert not result.get('intake_choice') and not site.pending(owner)
+
+
+def test_explicit_zip_code_is_not_rerouted_by_the_version_of_a_title(batch, tmp_path):
+    service, site, owner, tasks = batch
+    old = replace(tasks[-1], title='WB-000001_匿名巡检平台V1.0')
+    site.sync(owner, [old])
+    pid = site.binding_for_task(owner, old)
+    assert pid == 1
+    new = replace(old, title='WB-000001_匿名巡检平台V2.0', revision='r2',
+                  website_verified_revision='r2', website_observed_at='2026-11-26T06:00:00+00:00')
+    site.sync(owner, [new])
+    assert service.list_projects()[0]['original_task_title'] == new.title
+    path = material(tmp_path, old.title + '.zip')
+    result = service.receive_path(path, personal_account=owner.username)
+    assert not result.get('intake_choice') and result['project_id'] == pid
+    assert Path(result['working_zip_path']).read_bytes() == path.read_bytes() and not site.pending(owner)
 
 
 @pytest.mark.parametrize('first, last, match', [

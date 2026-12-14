@@ -698,14 +698,22 @@ class DesktopService(WorkBox):
         possible = [row for row in all_projects.values()
                     if row['id'] not in confirmed_ids and possible_glued_number_key(row['name']) == plain]
 
-        def review_possible_prefix(named_rows):
-            if not possible:
+        def review_ambiguous_name(named_rows):
+            # Plain PDF/ZIP names bypass the annotated route. A local full-name
+            # match cannot override a different version of the same bound task.
+            ext = source.suffix.casefold()
+            conflict = (ext in ('.pdf', '.zip') and not (ext == '.zip' and ZIP_PROJECT_CODE.search(source.stem))
+                        and any(row.get('original_task_title') and
+                                explicit_project_version_conflicts(plain, row['original_task_title'])
+                                for row in named_rows + inside))
+            if not possible and not conflict:
                 return None
             candidates = {row['id']: row for row in named_rows + inside + possible
                           if not row.get('archived_at') and not row.get('deleted_at')
                           and (not personal_account or row.get('original_account_username') in ('', None, personal_account))}
-            return dict(candidates=list(candidates.values()),
-                        basis='文件名可能省略了项目序号，无法自动确认，请选择原项目', requires_choice=True)
+            return dict(candidates=list(candidates.values()), requires_choice=True,
+                        basis='文件名与已关联的原站任务版本不同，请明确选择' if conflict else
+                              '文件名可能省略了项目序号，无法自动确认，请选择原项目')
 
         def include_numberless(named_rows):
             ids = {row['id'] for row in named_rows}
@@ -722,8 +730,8 @@ class DesktopService(WorkBox):
                 named = match_projects(source.name, list(all_projects.values()))
             original_named = {row['id'] for row in named}
             named, choice = include_numberless(named)
-            if prefix_review := review_possible_prefix(named):
-                return prefix_review
+            if review := review_ambiguous_name(named):
+                return review
             if any(row.get('archived_at') or row.get('deleted_at') for row in named):
                 return dict(candidates=[row for row in named if not row.get('archived_at') and not row.get('deleted_at')],
                     basis='ZIP 名称涉及已归档或已删除项目，请恢复项目或人工选择', requires_choice=True)
@@ -771,8 +779,8 @@ class DesktopService(WorkBox):
         if combined is not named['candidates']:
             named = dict(candidates=combined, requires_choice=bool(choice or named.get('requires_choice')),
                          basis='文件名匹配项目的无编号名称')
-        if prefix_review := review_possible_prefix(named['candidates']):
-            return prefix_review
+        if review := review_ambiguous_name(named['candidates']):
+            return review
         if any(row.get('archived_at') or row.get('deleted_at') for row in named['candidates']):
             return dict(candidates=[row for row in named['candidates'] if not row.get('archived_at') and not row.get('deleted_at')],
                 basis=named['basis'] + '，涉及已归档或已删除项目，请恢复项目或人工选择', requires_choice=True)
