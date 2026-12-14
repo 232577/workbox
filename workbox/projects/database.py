@@ -16,6 +16,26 @@ from workbox.projects.project_names import project_name_key
 
 STATUSES = ("待开发", "开发中", "待交付", "已交付")
 DELIVERY_TIMEZONE = timezone(timedelta(hours=8))
+# Always join the unique active project as o. No binding or a stale revision is not a completion.
+WEBSITE_COMPLETED_SQL = """(o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
+                            AND o.website_completed_revision=o.revision)"""
+LOCAL_EMPTY_DELIVERY_SQL = """(p.status='已交付' AND COALESCE(p.delivered_at,'')=''
+    AND COALESCE(p.delivered_zip_id,0)=0 AND EXISTS (
+        SELECT 1 FROM local_empty_deliveries e WHERE e.project_id=p.id))"""
+
+
+def project_display_status(project):
+    """网页完成是已验证的显示标记，不改写本机状态，也不代表本机已交付。"""
+    if project.get('website_completed') and project['status'] != '已交付':
+        return '网页已完成'
+    return project['status']
+
+
+def project_display_label(project):
+    if project.get('local_empty_delivery'):
+        return '无文件确认'
+    return project_display_status(project)
+
 
 SCHEMA = """
 BEGIN IMMEDIATE;
@@ -64,6 +84,13 @@ CREATE TABLE IF NOT EXISTS project_details (
     due_date TEXT,
     archived_at TEXT
 );
+CREATE TABLE IF NOT EXISTS local_empty_deliveries (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    previous_status TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_local_empty_delivery_project ON local_empty_deliveries(project_id);
 CREATE TABLE IF NOT EXISTS project_deletions (
     project_id INTEGER PRIMARY KEY REFERENCES projects(id),
     deleted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -257,6 +284,7 @@ CREATE TABLE IF NOT EXISTS original_site_bindings (
     source_batch_name TEXT NOT NULL DEFAULT '',
     source_urgency TEXT NOT NULL DEFAULT '',
     source_copy_alias TEXT,
+    source_intake_alias TEXT NOT NULL DEFAULT '',
     website_completed_revision TEXT NOT NULL DEFAULT '',
     website_observed_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (account_username,task_id)
@@ -313,6 +341,9 @@ class Database:
                     connection.execute(f"ALTER TABLE original_site_bindings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             if 'source_copy_alias' not in binding_columns:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN source_copy_alias TEXT")
+            if 'source_intake_alias' not in binding_columns:
+                connection.execute("ALTER TABLE original_site_bindings ADD COLUMN source_intake_alias TEXT NOT NULL DEFAULT ''")
+                connection.execute("UPDATE original_site_bindings SET source_intake_alias=source_copy_alias WHERE available=1 AND source_copy_alias IS NOT NULL")
             if 'website_completed_revision' not in binding_columns:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN website_completed_revision TEXT NOT NULL DEFAULT ''")
             if 'website_observed_at' not in binding_columns:
@@ -345,9 +376,10 @@ class Database:
 
     def count_pending_projects(self) -> int:
         with self.connect() as connection:
-            return connection.execute('''SELECT COUNT(*) FROM projects p
+            return connection.execute(f'''SELECT COUNT(*) FROM projects p
                 LEFT JOIN project_details d ON d.project_id=p.id
-                WHERE p.status!='已交付' AND d.archived_at IS NULL
+                LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
+                WHERE p.status!='已交付' AND d.archived_at IS NULL AND NOT {WEBSITE_COMPLETED_SQL}
                 AND NOT EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
                 AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)''').fetchone()[0]
 
@@ -1553,14 +1585,15 @@ class Database:
             parameters.append(batch_id)
         if urgent_only:
             clauses.append("p.urgent=1")
-        sql = """SELECT p.*, b.name AS batch_name, COALESCE(d.notes,'') AS notes,
+        sql = f"""SELECT p.*, b.name AS batch_name, COALESCE(d.notes,'') AS notes,
             d.due_date, d.archived_at, x.deleted_at,tl.type_id AS project_type_id,
             COALESCE(pb.reason,'') AS block_reason,
             COALESCE(pt.name,'') AS project_type_name,
             COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
             COALESCE(o.title,'') AS original_task_title,
-            (o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
-                AND o.website_completed_revision=o.revision) AS website_completed,
+            COALESCE(o.available,0) AS original_task_available,
+            {WEBSITE_COMPLETED_SQL} AS website_completed,
+            {LOCAL_EMPTY_DELIVERY_SQL} AS local_empty_delivery,
             COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
             COALESCE(o.source_urgency,'') AS original_urgency,
             (SELECT COUNT(*) FROM zip_project_links l WHERE l.project_id=p.id) AS zip_count,
@@ -1582,7 +1615,9 @@ class Database:
             if not main_path or Path(main_path).resolve() != self.path:
                 raise ValueError('项目列表连接不是当前工作箱数据库。')
         with (nullcontext(connection) if supplied_connection else self.connect()) as connection:
-            return [dict(row, website_completed=bool(row['website_completed']))
+            return [dict(row, website_completed=bool(row['website_completed']),
+                         local_empty_delivery=bool(row['local_empty_delivery']),
+                         original_task_available=bool(row['original_task_available']))
                     for row in connection.execute(sql, parameters)]
 
     def list_batches(self) -> list[dict]:
@@ -1597,13 +1632,13 @@ class Database:
 
     def get_project(self, project_id: int) -> dict:
         with self.connect() as connection:
-            row = connection.execute("""
+            row = connection.execute(f"""
                 SELECT p.*, b.name AS batch_name, m.raw_text,
                     COALESCE(d.notes,'') AS notes, d.due_date, d.archived_at, x.deleted_at,
                     tl.type_id AS project_type_id,COALESCE(pt.name,'') AS project_type_name,
                     COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
-                    (o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
-                        AND o.website_completed_revision=o.revision) AS website_completed,
+                    {WEBSITE_COMPLETED_SQL} AS website_completed,
+                    {LOCAL_EMPTY_DELIVERY_SQL} AS local_empty_delivery,
                     COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
                     COALESCE(o.source_urgency,'') AS original_urgency,
                     pm.target_id AS merged_into_id,COALESCE(pb.reason,'') AS block_reason FROM projects p
@@ -1621,6 +1656,7 @@ class Database:
                 raise KeyError("项目不存在，请刷新列表。")
             result = dict(row)
             result['website_completed'] = bool(row['website_completed'])
+            result['local_empty_delivery'] = bool(row['local_empty_delivery'])
             result["zips"] = [dict(item) for item in connection.execute(
                 "SELECT z.* FROM zips z JOIN zip_project_links l ON l.zip_id=z.id WHERE l.project_id=? ORDER BY z.id DESC", (project_id,)
             )]

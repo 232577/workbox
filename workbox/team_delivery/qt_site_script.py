@@ -208,7 +208,14 @@ OPERATE = r'''async ({origin, operation, expected, deadline, remaining, requestK
         const batchById = batches(rows);
         if (operation === 'snapshot')
             return {account, completeRead: rows.length === new Set(rows.map(row => String(row.id))).size,
-                rows: rows.filter(row => owned(row, account)).map(row => data(row, batchById))};
+                rows: rows.filter(row => owned(row, account)).map(row => ({
+                    ...data(row, batchById),
+                    // Keep the legacy updated field for revision and action comparisons.
+                    // Only an explicitly empty operation time may borrow updatedAt for completion.
+                    completionObservedAt: typeof row.lastOperatedAt === 'string'
+                        ? row.lastOperatedAt || (typeof row.updatedAt === 'string' ? row.updatedAt : '')
+                        : '',
+                }))};
         const before = target(rows, account, batchById);
         if (operation === 'target') return {account, target: before};
         if (before.status !== expected.status || before.owner !== expected.owner || before.updated !== expected.updated)

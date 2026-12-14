@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from concurrent.futures import CancelledError
+from contextlib import ExitStack
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from workbox.app import WorkBox
-from workbox.projects.database import Database, DELIVERY_TIMEZONE, STATUSES
+from workbox.projects.database import (
+    Database, DELIVERY_TIMEZONE, LOCAL_EMPTY_DELIVERY_SQL, STATUSES, WEBSITE_COMPLETED_SQL, project_display_status,
+)
 from workbox.projects.project_urgency import board_urgency
 from workbox.storage.managed_archive import ManagedArchive
 from workbox.projects.parser import (
@@ -26,16 +30,22 @@ from workbox.projects.parser import (
 )
 from workbox.storage.workspace_manager import MAX_PROJECTS_PER_WORKSPACE_CALL, WorkspaceManager, _path, _zip_structure
 from workbox.storage.snapshot_manager import SnapshotManager
-from workbox.storage.native_files import ZipLease, cancelled, plain_path, path_is_within
-from workbox.storage.zip_manager import CODE as ZIP_PROJECT_CODE, match_projects
-from workbox.storage.file_matcher import match_work_file_projects, new_file_project_name
+from workbox.storage.native_files import (
+    ZipLease, cancelled, hash_named_streams, hash_stream, identity, path_is_within, plain_path,
+)
+from workbox.storage.zip_manager import CODE as ZIP_PROJECT_CODE, match_zip_project_names
+from workbox.storage.file_matcher import (
+    match_annotated_project_names, match_work_file_projects, new_file_project_name, versioned_material_copy_name,
+)
 from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
 from workbox.projects.site_task_import import import_site_tasks
 from workbox.projects.text_intake import TextProjectConflict, create_intake_message, resolve_text_projects
-from workbox.projects.project_names import (OriginalSiteNameMatch, original_batch_copy_names,
+from workbox.projects.project_names import (OriginalSiteNameMatch, explicit_project_version_conflicts,
+                                            original_batch_copy_names,
                                             original_site_name_match, possible_glued_number_key,
-                                            project_name_key, versionless_project_key)
+                                            project_name_key)
+from workbox.team_delivery.site_attempt import site_account
 from functools import wraps
 
 EXTENSIONS = '''
@@ -123,11 +133,11 @@ def _original_copy_names(connection):
 _EDITION_MATERIAL_TAG = re.compile(r'[^\W_][\w.\-]{0,22}版\Z')
 
 
-def _material_name_keys(source, standard):
+def _material_name_keys(stem, standard):
     """Full name first, followed by at most two explicit comparison-only labels."""
     if not standard:
         return ()
-    full = project_name_key(source.stem)
+    full = project_name_key(stem)
     base, _, tag = full.rpartition('_')
     if not base or not (tag == standard or _EDITION_MATERIAL_TAG.fullmatch(tag)):
         return ()
@@ -138,20 +148,57 @@ def _material_name_keys(source, standard):
     return full, base
 
 
+def _material_version_conflict(stems, title, ordinal_alias=''):
+    # Compare the actual names first; do not erase opposite numeric prefixes.
+    if any(original_site_name_match(stem, title) >= OriginalSiteNameMatch.OMITTED_NUMBER for stem in stems):
+        return False
+    if any(explicit_project_version_conflicts(stem, title) for stem in stems):
+        return True
+    # The ordinal may be omitted only when the current packet proved this alias.
+    return bool(ordinal_alias and project_name_key(ordinal_alias) == possible_glued_number_key(title)
+                and any(explicit_project_version_conflicts(stem, ordinal_alias) for stem in stems))
+
+
 def _annotated_original_route(db, source, rows, inside, account):
     """A documented material label is not part of the source project's identity."""
     ext = source.suffix.casefold()
-    standard = {'.docx': '操作手册', '.zip': '备注'}.get(ext)
-    keys = _material_name_keys(source, standard)
-    if not keys:
+    standard = {'.docx': '操作手册', '.pdf': '操作手册', '.zip': '备注'}.get(ext)
+    if standard is None:
         return None
+    copy_name = versioned_material_copy_name(source.name)
+    keys = ((project_name_key(source.stem), project_name_key(copy_name))
+            if copy_name else _material_name_keys(source.stem, standard))
+    # Counters appended by transfer software describe a material only if an
+    # explicit material label precedes them. Keep literal titles in the race.
+    full = project_name_key(source.stem)
+    counter = re.fullmatch(r'(.+?)\s*\([1-9][0-9]*\)', full)
+    if counter:
+        without_counter = counter[1].rstrip()
+        labeled = _material_name_keys(without_counter, standard)
+        if labeled:
+            keys = (full, *labeled)
+        elif not keys and any(any(value and (project_name_key(value) == without_counter or
+                      possible_glued_number_key(value) == without_counter) for value in
+                      (r['name'], r.get('copy_name'), *r.get('name_aliases', []))) for r in rows):
+            keys = (full, without_counter)
+    if not keys and (not account or not any(
+            possible_glued_number_key(row['name']) == full and not row.get('copy_name')
+            for row in rows)):
+        return None  # Plain local names and already-proved current packets keep the normal fast path.
     if ext == '.zip' and ZIP_PROJECT_CODE.search(source.stem):
         return None  # Explicit project codes have their own routing contract.
     with db.connect() as conn:
         bindings = {}
-        for item in conn.execute('''SELECT c.canonical_id, b.title, b.available, b.account_username
+        for item in conn.execute('''SELECT c.canonical_id, b.title, b.available, b.account_username,
+                                           b.project_id, b.source_intake_alias
                 FROM original_site_bindings b JOIN project_canonical c ON c.project_id=b.project_id'''):
             bindings.setdefault(item['canonical_id'], []).append(item)
+    if not keys:
+        if not account or not any(b['available'] and b['source_intake_alias'] and
+                   possible_glued_number_key(b['title']) == full and project_name_key(b['source_intake_alias']) == full
+                   for group in bindings.values() for b in group):
+            return None
+        keys = (full,)
     if not account and not bindings and keys[0].endswith('_' + standard) and len(keys) == 2:
         return None  # Purely local intake retains its normal provisioning policy.
 
@@ -161,13 +208,17 @@ def _annotated_original_route(db, source, rows, inside, account):
                 (not owners or (bool(account) and all(b['account_username'] == account for b in owners))))
 
     for group in (keys[:1], keys[1:]):
-        named, uncertain = {}, False
+        named, uncertain, version_conflict = {}, False, False
         for row in rows:
             known = [row['name'], row.get('copy_name'), *row.get('name_aliases', [])]
+            sources = bindings.get(row['id'], [])
+            if (len(sources) == 1 and sources[0]['available'] and row.get('original_task_id')
+                    and sources[0]['project_id'] == row['id']
+                    and project_name_key(sources[0]['title']) == project_name_key(row['name'])):
+                known.append(sources[0]['source_intake_alias'])
             exact = any(value and project_name_key(value) in group for value in known)
             # Source/local names may have diverged, or a batch observation may
             # have expired. Neither is sufficient evidence for automatic intake.
-            sources = bindings.get(row['id'], [])
             suspect = any(value and (possible_glued_number_key(value) == key or
                           original_site_name_match(key, value) in (
                               OriginalSiteNameMatch.FULL, OriginalSiteNameMatch.OMITTED_NUMBER))
@@ -175,27 +226,46 @@ def _annotated_original_route(db, source, rows, inside, account):
             if not (exact or suspect):
                 continue
             named[row['id']] = row
+            for binding in sources:
+                title, alias = binding['title'], binding['source_intake_alias']
+                if binding['available'] and binding['account_username'] == account:
+                    version_conflict |= _material_version_conflict(keys, title, alias)
             uncertain |= not exact or (bool(sources) and
                 (len(sources) != 1 or not row.get('original_task_id') or not sources[0]['available']
                  or sources[0]['account_username'] != account))
         if named:
             named.update((r['id'], r) for r in inside)
             visible = [r for r in named.values() if selectable(r)]
-            choice = uncertain or len(named) != 1 or len(visible) != 1
+            choice = version_conflict or uncertain or len(named) != 1 or len(visible) != 1
             return dict(candidates=visible, requires_choice=choice,
-                        basis='材料归属需要选择原项目' if choice else '材料文件名匹配已核实项目')
+                        basis=('文件名与已关联的原站任务版本不同，请明确选择' if version_conflict else
+                               '材料归属需要选择原项目' if choice else '材料文件名匹配已核实项目'))
+    # Preserve the established local identity for explicit underscore
+    # annotations like "Project_APP_备注_V2.0 (2)". This does not bypass
+    # the account/version checks for any website-backed project.
+    if copy_name and not account and not bindings:
+        local = match_annotated_project_names(copy_name, list(rows))
+        if local['candidates']:
+            named = {r['id']: r for r in [*local['candidates'], *inside]}
+            visible = [r for r in named.values() if selectable(r)]
+            return dict(candidates=visible, requires_choice=len(named) != 1 or len(visible) != 1,
+                        basis=local['basis'])
     return dict(candidates=[r for r in inside if selectable(r)], requires_choice=True,
                 basis='材料文件名未对应到已核实项目，请选择原项目')
 
 
 def _read_original_board_metadata(connection):
     # 同一次读取供批次统计与无编号名称使用；归档仍计入，删除不计入。
-    rows = list(connection.execute('''
+    rows = list(connection.execute(f'''
         SELECT p.id, p.name, o.title, o.available, o.account_username AS account,
             o.source_copy_alias, o.source_batch_id AS batch, MAX(NULLIF(TRIM(o.source_batch_name), '')) OVER batch_rows AS label,
             SUM(d.deleted_at IS NULL) OVER batch_rows AS total_count,
             SUM(d.deleted_at IS NULL AND p.status='已交付') OVER batch_rows AS delivered_count,
-            SUM(d.deleted_at IS NULL AND p.status='待交付') OVER batch_rows AS pending_delivery_count
+            SUM(d.deleted_at IS NULL AND {LOCAL_EMPTY_DELIVERY_SQL}) OVER batch_rows AS local_empty_delivery_count,
+            SUM(d.deleted_at IS NULL AND p.status='待交付' AND NOT {WEBSITE_COMPLETED_SQL})
+                OVER batch_rows AS pending_delivery_count,
+            SUM(d.deleted_at IS NULL AND p.status!='已交付' AND {WEBSITE_COMPLETED_SQL})
+                OVER batch_rows AS website_completed_count
         FROM original_site_active_projects o
         JOIN projects p ON p.id=o.active_project_id
         LEFT JOIN project_deletions d ON d.project_id=p.id
@@ -213,6 +283,10 @@ def _read_original_board_metadata(connection):
             pending_delivery_count=row['pending_delivery_count'],
             remaining_count=row['total_count'] - row['delivered_count'],
         )
+        if row['website_completed_count']:
+            progress[batch]['website_completed_count'] = row['website_completed_count']
+        if row['local_empty_delivery_count']:
+            progress[batch]['local_empty_delivery_count'] = row['local_empty_delivery_count']
     return progress, original_batch_copy_names(rows)
 
 
@@ -354,6 +428,7 @@ class DesktopService(WorkBox):
                             if query else None)
             result = []
             status_counts = Counter(dict.fromkeys(STATUSES, 0))
+            total_count = 0
             for project in projects:
                 if filter_board_urgency and not board_urgency(project):
                     continue
@@ -374,8 +449,12 @@ class DesktopService(WorkBox):
                         query.casefold() in str(m[field]).casefold()
                         for m in markers for field in ('key', 'code', 'label')):
                     continue
-                status_counts[project['status']] += 1
-                if status is not None and project['status'] != status:
+                # 网页已完成只计入“全部”，不占用四个本机状态的筛选计数。
+                total_count += 1
+                visible_status = project_display_status(project)
+                if visible_status in status_counts:
+                    status_counts[visible_status] += 1
+                if status is not None and visible_status != status:
                     continue
                 project['batch_markers'] = markers
                 if pid in aliases:
@@ -385,7 +464,7 @@ class DesktopService(WorkBox):
                 result.append(project)
         return dict(projects=result, batch_options=index['options'], added_date_choices=date_choices,
                     warnings=index['warnings'], status_counts=dict(status_counts),
-                    total_count=sum(status_counts.values()), original_batch_progress=original_batch_progress)
+                    total_count=total_count, original_batch_progress=original_batch_progress)
 
     @staticmethod
     def _receipt(row, *, duplicate=False):
@@ -597,6 +676,21 @@ class DesktopService(WorkBox):
         return self.file_routing(path)['candidates']
 
     def file_routing(self, path, *, personal_account=None):
+        account = site_account(personal_account) if personal_account else None
+        routing = self._file_routing(path, account)
+        if not account or routing.get('requires_choice'):
+            return routing
+        candidates = routing['candidates']
+        owned = [row for row in candidates if row.get('original_account_username') in ('', None, account)]
+        if len(owned) != len(candidates):
+            return dict(candidates=owned, requires_choice=True,
+                        basis='文件匹配其他原站账号的项目，请明确选择')
+        if any(row.get('original_account_username') and not row.get('original_task_available') for row in owned):
+            return dict(candidates=owned, requires_choice=True, unavailable_site_match=len(owned) == 1,
+                        basis='文件匹配的原站任务不在当前核实待办中，请明确选择')
+        return routing
+
+    def _file_routing(self, path, personal_account):
         source = plain_path(path, allow_network=True)
         all_projects = {row['id']: row for row in self.list_projects(archived=None, deleted=None)}
         registered = [row for row in self.workspaces.list_workspaces(include_archived=True)
@@ -636,14 +730,20 @@ class DesktopService(WorkBox):
         possible = [row for row in all_projects.values()
                     if row['id'] not in confirmed_ids and possible_glued_number_key(row['name']) == plain]
 
-        def review_possible_prefix(named_rows):
-            if not possible:
+        def review_ambiguous_name(named_rows, recognized=()):
+            # Keep the full stem and any actual match before treating an attachment label as part of the title.
+            stems = (plain, *recognized)
+            conflict = (ext in ('.docx', '.pdf', '.zip') and not (ext == '.zip' and ZIP_PROJECT_CODE.search(source.stem))
+                        and any(row.get('original_task_title') and _material_version_conflict(stems, row['original_task_title'])
+                                for row in named_rows + inside))
+            if not possible and not conflict:
                 return None
             candidates = {row['id']: row for row in named_rows + inside + possible
                           if not row.get('archived_at') and not row.get('deleted_at')
                           and (not personal_account or row.get('original_account_username') in ('', None, personal_account))}
-            return dict(candidates=list(candidates.values()),
-                        basis='文件名可能省略了项目序号，无法自动确认，请选择原项目', requires_choice=True)
+            return dict(candidates=list(candidates.values()), requires_choice=True,
+                        basis='文件名与已关联的原站任务版本不同，请明确选择' if conflict else
+                              '文件名可能省略了项目序号，无法自动确认，请选择原项目')
 
         def include_numberless(named_rows):
             ids = {row['id'] for row in named_rows}
@@ -654,14 +754,22 @@ class DesktopService(WorkBox):
                 row['original_account_username'] != personal_account for row in additional))
             return named_rows + additional, bool(unsafe or len(ids) + len(additional) > 1)
 
-        if source.suffix.casefold() == '.zip':
-            named = match_projects(source.name, retained, include_annotations=False)
+        ext = source.suffix.casefold()
+        if ext == '.zip':
+            named, recognized = match_zip_project_names(source.name, retained, include_annotations=False)
             if not named:
-                named = match_projects(source.name, list(all_projects.values()))
+                named, recognized = match_zip_project_names(source.name, list(all_projects.values()))
             original_named = {row['id'] for row in named}
             named, choice = include_numberless(named)
-            if prefix_review := review_possible_prefix(named):
-                return prefix_review
+            if recognized is None and personal_account and any(
+                    row.get('original_account_username') for row in named + inside):
+                candidates = {row['id']: row for row in named + inside if not row.get('archived_at')
+                              and not row.get('deleted_at')
+                              and row.get('original_account_username') in ('', None, personal_account)}
+                return dict(candidates=list(candidates.values()), requires_choice=True,
+                            basis='ZIP 批次标签与原站项目无法同时核对，请明确选择')
+            if review := review_ambiguous_name(named, recognized or ()):
+                return review
             if any(row.get('archived_at') or row.get('deleted_at') for row in named):
                 return dict(candidates=[row for row in named if not row.get('archived_at') and not row.get('deleted_at')],
                     basis='ZIP 名称涉及已归档或已删除项目，请恢复项目或人工选择', requires_choice=True)
@@ -675,8 +783,8 @@ class DesktopService(WorkBox):
         if not named['candidates']:
             # 明确材料规则仍可纠正已删除的误建名称；开放附注则必须先比较所有长名。
             named = match_work_file_projects(source.name, list(all_projects.values()))
-        if source.suffix.casefold() == '.docx':
-            file_base = versionless_project_key(source.stem)
+        recognized = (named['recognized_name'],) if named['recognized_name'] else ()
+        if ext == '.docx':
             ranked = [(original_site_name_match(source.stem, row['original_task_title']), row)
                       for row in all_projects.values() if row.get('original_task_title')]
             best = max((rank for rank, _ in ranked), default=OriginalSiteNameMatch.NONE)
@@ -698,19 +806,12 @@ class DesktopService(WorkBox):
                         row['original_account_username'] != personal_account for row in original.values()):
                     named.update(requires_choice=True,
                                  basis=basis + '，涉及其他原站账号的项目，请明确选择')
-            if file_base is not None:
-                candidates = {row['id']: row for row in named['candidates'] + inside}
-                if any(not original_site_name_match(source.stem, row['original_task_title'])
-                       and original_site_name_match(file_base, row['original_task_title']) == OriginalSiteNameMatch.OMITTED_VERSION
-                       for row in candidates.values()):
-                    named = dict(candidates=list(candidates.values()), requires_choice=True,
-                                 basis='文件名与已关联的原站任务版本不同，请明确选择')
         combined, choice = include_numberless(named['candidates'])
         if combined is not named['candidates']:
             named = dict(candidates=combined, requires_choice=bool(choice or named.get('requires_choice')),
                          basis='文件名匹配项目的无编号名称')
-        if prefix_review := review_possible_prefix(named['candidates']):
-            return prefix_review
+        if review := review_ambiguous_name(named['candidates'], recognized):
+            return review
         if any(row.get('archived_at') or row.get('deleted_at') for row in named['candidates']):
             return dict(candidates=[row for row in named['candidates'] if not row.get('archived_at') and not row.get('deleted_at')],
                 basis=named['basis'] + '，涉及已归档或已删除项目，请恢复项目或人工选择', requires_choice=True)
@@ -817,6 +918,70 @@ class DesktopService(WorkBox):
                 raise RuntimeError('ZIP 来源在收录期间变化，工作副本未通过核对。')
             return metadata
 
+    def _already_delivered_word(self, source, routing, personal_account, *, project_id=None, cancel_event=None):
+        """An unavailable binding may acknowledge only a proven repeat, never import new bytes."""
+        if source.suffix.casefold() != '.docx' or not routing.get('unavailable_site_match'):
+            return None
+        candidate, = routing['candidates']
+        pid = candidate['id']
+        account = site_account(personal_account)
+        if not account or project_id not in (None, pid) or candidate['original_account_username'] != account:
+            return None
+
+        from workbox.projects.archive_facts import delivery_archive_facts
+        from workbox.projects.original_site import current_confirmed_file_delivery
+
+        with self.db.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            event = current_confirmed_file_delivery(connection, pid, account, candidate['original_task_id'])
+            if event is None:
+                return None
+            fact = delivery_archive_facts(connection, (event,))[event['id']]
+            if not fact['known']:
+                return None
+            archive = connection.execute('SELECT source_root,manifest FROM project_delivery_archives '
+                                         'WHERE id=? AND project_id=?', (fact['source_id'], pid)).fetchone()
+            if archive is None:
+                return None
+            entries = [item for item in json.loads(archive['manifest'])
+                       if item['path'].casefold() == source.name.casefold()
+                       and item.get('is_dir') is not True and item.get('type') != 'directory']
+            if len(entries) != 1:
+                return None
+            entry, = entries
+            digest, size = entry['sha256'], entry['size']
+            original_target = Path(archive['source_root']) / source.name
+            matches = [row for row in connection.execute('''
+                SELECT * FROM work_files w WHERE w.project_id=? AND w.sha256=? AND w.size=?
+                    AND NOT EXISTS (SELECT 1 FROM work_file_supersessions h WHERE h.old_file_id=w.id)
+            ''', (pid, digest, size))
+                if Path(row['path']) == original_target
+                and Path(row['source_path']).name.casefold() == source.name.casefold()]
+            if len(matches) != 1:
+                return None
+            work_file, = matches
+            try:
+                with ExitStack() as leases:
+                    lease = leases.enter_context(ZipLease(source, movable=False))
+                    if (lease.initial.st_size != size
+                            or hash_stream(lease.stream, cancel_event=cancel_event) != (digest, size)):
+                        return None
+                    if hash_named_streams(lease, leases, cancel_event=cancel_event) != entry.get('streams', {}):
+                        return None
+                    if (identity(os.fstat(lease.stream.fileno())) != identity(lease.initial)
+                            or identity(source.stat()) != identity(lease.initial)):
+                        return None
+                    cancelled(cancel_event)
+            except (OSError, RuntimeError, ValueError):
+                # 缺失、占用、可能变化或无法核对的文件仍需选择，不尝试复制。
+                return None
+            self.intake_log.append(source, 'duplicate', project_id=pid, project_name=candidate['name'],
+                target_path=work_file['path'], sha256=digest, work_file_id=work_file['id'],
+                basis='原站同账号同一任务已确认交付相同 Word，未重复收件', candidate_ids=(pid,),
+                manual=False, connection=connection)
+            return dict(kind='delivered_word_duplicate', file=dict(work_file), duplicate=True,
+                        source_preserved=True, created_project_ids=[])
+
     @_serialized_storage
     def receive_path(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None,
                      folder_items=None, personal_account=None):
@@ -843,6 +1008,9 @@ class DesktopService(WorkBox):
                 routing = self.file_routing(source, **account_options)
                 candidates = routing['candidates']
                 if routing.get('requires_choice') or len(candidates) > 1:
+                    duplicate = self._already_delivered_word(source, routing, personal_account, cancel_event=cancel_event)
+                    if duplicate is not None:
+                        return duplicate
                     self.record_file_decision(source, 'needs-choice', routing)
                     return {'intake_choice': str(source), 'routing': routing}
                 if not candidates and not self.workspaces.settings()['auto_create_projects']:
@@ -877,6 +1045,10 @@ class DesktopService(WorkBox):
                     _zip_structure(lease.stream, cancel_event)
             routing = self.file_routing(source, **account_options)
             if routing.get('requires_choice') and (project_id is None or manual is False):
+                duplicate = self._already_delivered_word(source, routing, personal_account,
+                                                        project_id=project_id, cancel_event=cancel_event)
+                if duplicate is not None:
+                    return duplicate
                 failure_status = 'needs-choice'
                 raise ValueError('文件归属未确定，请恢复已归档项目或选择文件对应的项目。')
             if self.is_bundle_candidate(source.name):
@@ -965,6 +1137,44 @@ class DesktopService(WorkBox):
     def archive_work_file(self, project_id, work_file_id, *, confirmed=False, cancel_event=None, progress=None):
         return self.workspaces.archive_existing(project_id, work_file_id,
             confirmed=confirmed, cancel_event=cancel_event)
+
+    def _empty_delivery_project(self, project_id):
+        from workbox.storage.delivery_archive import ProjectDeliveryArchive
+
+        project = self.get_project(project_id)
+        if (project['status'] not in ('待开发', '开发中', '待交付') or any(
+                project.get(key) for key in ('archived_at', 'deleted_at', 'merged_into_id',
+                    'block_reason', 'website_completed', 'delivered_at', 'delivered_zip_id', 'zips'))):
+            raise ValueError('只有没有材料、尚未交付的项目可作本地确认。')
+        with self.db.connect() as connection:
+            if connection.execute('SELECT 1 FROM work_files WHERE project_id=? LIMIT 1', (project_id,)).fetchone():
+                raise ValueError('项目已有登记的工作材料，请核对文件后按正常方式交付。')
+        if project.get('workspace'):
+            root, excluded, _ = ProjectDeliveryArchive._source(self, self.workspaces, project_id)
+            if ProjectDeliveryArchive._files(root, excluded, include_temporary=True):
+                raise ValueError('项目有工作文件，请按正常方式交付。')
+        return project
+
+    def can_confirm_empty_delivery(self, project_id):
+        try:
+            self._empty_delivery_project(project_id)
+        except (KeyError, OSError, ValueError):
+            return False
+        return True
+
+    @_serialized_storage
+    def confirm_empty_delivery(self, project_id, *, confirmed=False):
+        if confirmed is not True:
+            raise ValueError('无文件交付需要你明确确认。')
+        with self.db.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            self.db._assert_projects_editable(connection, project_id)
+            project = self._empty_delivery_project(project_id)
+            connection.execute("""UPDATE projects SET status='已交付',
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?""", (project_id,))
+            connection.execute('INSERT INTO local_empty_deliveries(project_id,previous_status) VALUES (?,?)',
+                               (project_id, project['status']))
+        return project_id
 
     @_serialized_storage
     def confirm_delivery(self, project_id, zip_id=None, *, confirmed=False, cancel_event=None, progress=None):

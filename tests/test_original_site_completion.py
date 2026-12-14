@@ -6,6 +6,7 @@ import pytest
 
 from workbox.desktop.desktop_service import DesktopService
 from workbox.projects.original_site import OriginalSiteProjects
+from workbox.storage.delivery_export import collect_pending_project_names, export_pending_projects
 from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
 
 
@@ -36,6 +37,66 @@ def receipts(service):
                      for table in ('delivery_events', 'project_delivery_archives', 'original_site_deliveries')
                      if con.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',
                                     ('table', table)).fetchone())
+
+
+def test_verified_completion_exits_pending_filter_without_claiming_local_delivery(linked):
+    svc, account, task, pid = linked
+    before = receipts(svc)
+    assert rows(svc)[pid]['status'] == '待开发'
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
+    snapshot = svc.project_workbench_snapshot(status='待开发')
+    assert not snapshot['projects']
+    assert snapshot['status_counts']['待开发'] == snapshot['status_counts']['已交付'] == 0
+    assert snapshot['total_count'] == 1
+    assert not svc.project_workbench_snapshot(status='已交付')['projects']
+    assert rows(svc)[pid]['status'] == '待开发'
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.RETURNED),)))
+    assert [p['id'] for p in svc.project_workbench_snapshot(status='待开发')['projects']] == [pid]
+    assert receipts(svc) == before
+
+
+def test_pending_xlsx_excludes_only_verified_completion_and_restores_on_reopen(linked, tmp_path):
+    from openpyxl import load_workbook
+    svc, account, task, pid = linked
+    svc.db.create_capture('匿名消息', '匿名批次', [('环境监测系统', False)])
+    before = collect_pending_project_names(svc.db)['project_names']
+    assert len(before) == 2 and task.title in before
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
+    path = tmp_path / 'pending.xlsx'
+    exported = export_pending_projects(svc.db, path)
+    assert exported['project_count'] == 1
+    book = load_workbook(path)
+    try:
+        assert [cell.value for cell in book.active['A']] == ['项目名称', '环境监测系统']
+    finally:
+        book.close()
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.RETURNED),)))
+    assert collect_pending_project_names(svc.db)['project_names'] == before
+
+
+def test_compact_badge_and_list_show_web_completion_only_in_all(linked):
+    from PySide6.QtWidgets import QApplication
+    from workbox.desktop.compact_ui import CompactPanel
+    app = QApplication.instance() or QApplication([])
+    svc, account, task, pid = linked
+    svc.sync_personal_site_snapshot(Snapshot(account, (observed(task),)))
+    panel = CompactPanel(svc, project_board_default=False)
+    try:
+        panel.show()
+        app.processEvents()
+        panel.status_buttons['待开发'].click()
+        assert panel.project_list.count() == 0
+        assert panel.status_buttons['待开发'].text() == '待开发\n0'
+        panel.status_buttons[None].click()
+        assert panel.project_list.count() == 1
+        panel.project_list.setCurrentRow(0)
+        assert '网页已完成' in panel.project_list.item(0).text()
+        assert panel.project_status_badge.text() == '网页已完成'
+    finally:
+        panel.document_pane.shutdown()
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
 
 
 def test_completed_is_distinct_from_local_delivery_and_persists_until_positive_reopen(linked):
@@ -72,6 +133,10 @@ def test_uncertain_row_cannot_finalize_or_import(linked, case):
     current = rows(svc)
     assert set(current) == {pid}
     assert not current[pid].get('website_completed')
+    assert collect_pending_project_names(svc.db)['project_names'] == [task.title]
+    assert svc.project_workbench_snapshot(status='待开发')['status_counts']['待开发'] == 1
+    assert svc.db.count_pending_projects() == 1
+    assert not current[pid]['batch_markers'][0].get('website_completed_count')
     assert receipts(svc) == before
 
 
@@ -85,7 +150,11 @@ def test_valid_prior_local_delivery_is_never_replaced(linked):
     assert before[0]
     for tasks in [(observed(task),), (), (observed(task, Stage.RETURNED),)]:
         svc.sync_personal_site_snapshot(Snapshot(account, tasks))
-        assert rows(svc)[pid]['status'] == '已交付'
+        project = rows(svc)[pid]
+        assert project['status'] == '已交付'
+        marker, = project['batch_markers']
+        assert marker['delivered_count'] == 1 and not marker.get('website_completed_count')
+        assert svc.db.count_pending_projects() == 0
         assert receipts(svc) == before
 
 def test_completed_blocks_copy_start_and_delivery_until_authoritative_reopen(linked):
@@ -157,3 +226,68 @@ def test_renamed_active_row_cannot_retract_verified_completion(linked):
     svc.sync_personal_site_snapshot(Snapshot(account, (renamed,)))
     assert rows(svc)[pid]['website_completed']
     assert rows(svc).keys() == {pid}
+
+
+def test_web_completion_updates_both_batch_headers_and_orb_until_reopened(tmp_path):
+    from PySide6.QtWidgets import QApplication, QLabel
+    from workbox.desktop.desktop_controller import FloatingController
+    from workbox.desktop.fluent_views import batch_progress_details
+
+    app = QApplication.instance() or QApplication([])
+    svc = DesktopService(tmp_path / 'workbox.db')
+    account = Account('fixture', '匿名材料员', 'material', 'session', 'fixture-material')
+    titles = ['匿名巡检系统', '匿名监测系统', '匿名台账系统', '匿名回访系统']
+    receipt = svc.receive_text('\n'.join(f'{i}. {title}' for i, title in enumerate(titles, 1)))
+    tasks = tuple(Task(str(i), title, account.id, Stage.READY, f'rev-{i}',
+                       original_batch_id='batch', original_batch_name='匿名批次')
+                  for i, title in enumerate(titles, 1))
+    svc.sync_personal_site_snapshot(Snapshot(account, tasks))
+    first, second, third, fourth = receipt['project_ids']
+    svc.set_status(second, '开发中')
+    for pid in (third, fourth):
+        svc.set_status(pid, '待交付')
+    before = receipts(svc)
+    original = {pid: row['status'] for pid, row in rows(svc).items()}
+    # A status label without verified observation cannot reduce pending work.
+    svc.sync_personal_site_snapshot(Snapshot(account, tuple(replace(t, stage=Stage.COMPLETED) for t in tasks)))
+    assert svc.db.count_pending_projects() == 4
+    svc.sync_personal_site_snapshot(Snapshot(account, (tasks[0], observed(tasks[1]), tasks[2], observed(tasks[3]))))
+    svc = DesktopService(tmp_path / 'workbox.db')
+    controller = FloatingController(svc, tray_enabled=False, project_board_default=True)
+    try:
+        assert controller.start()
+        controller.monitor_timer.stop()
+        controller.show_panel()
+        for completed in (True, False):
+            if not completed:
+                svc.sync_personal_site_snapshot(Snapshot(account, tuple(observed(t, Stage.RETURNED) for t in tasks)))
+                controller.refresh()
+            app.processEvents()
+            lanes = controller.panel.project_board.lanes
+            assert set(lanes['待开发'].project_ids()) == ({first} if completed else {first, second})
+            assert set(lanes['待交付'].project_ids()) == ({third} if completed else {third, fourth})
+            n = 1 if completed else 2
+            details = f'待完成{n}，共4；待交付{n}，已交付0' + ('，网页已完成2' if completed else '')
+            for lane in ('待开发', '待交付'):
+                label, = [item for item in lanes[lane].findChildren(QLabel, 'projectBoardBatchTitle')
+                          if item.isVisible()]
+                assert label.text() == f'匿名批次  共4 项 · 待完成{n}'
+                assert label.toolTip().endswith(details)
+            assert controller.orb.count == 2 * n
+            snapshot = svc.project_workbench_snapshot(query='匿名巡检')
+            marker, = snapshot['batch_options']
+            for item in (marker, snapshot['original_batch_progress']['batch']):
+                assert item['remaining_count'] == 4  # still no local delivery
+                assert batch_progress_details(item) == details
+            assert {pid: row['status'] for pid, row in rows(svc).items()} == original
+            assert receipts(svc) == before
+    finally:
+        controller.shutdown()
+        controller.dispose_ui()
+
+
+@pytest.mark.parametrize('bad_count', [-1, 2, True, None, '1'])
+def test_invalid_web_count_cannot_imply_batch_completion(bad_count):
+    from workbox.desktop.fluent_views import batch_progress_details
+    assert not batch_progress_details(dict(total_count=3, delivered_count=1, remaining_count=2,
+                                          pending_delivery_count=1, website_completed_count=bad_count))

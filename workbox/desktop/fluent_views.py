@@ -40,10 +40,12 @@ def _batch_badge_background(color, mode):
 def _batch_progress_counts(marker):
     counts = tuple(marker.get(field) for field in (
         'total_count', 'delivered_count', 'remaining_count', 'pending_delivery_count'))
-    if (all(type(value) is int and value >= 0 for value in counts)
-            and counts[0] == counts[1] + counts[2] and counts[3] <= counts[2]):
+    website = marker.get('website_completed_count', 0)
+    empty = marker.get('local_empty_delivery_count', 0)
+    if (all(type(value) is int and value >= 0 for value in (*counts, website, empty))
+            and counts[0] == counts[1] + counts[2] and counts[3] + website <= counts[2] and empty <= counts[1]):
         total, delivered, undelivered, pending = counts
-        return total, delivered, pending, undelivered - pending
+        return total, delivered, pending, undelivered - pending - website
     return None
 
 
@@ -61,7 +63,11 @@ def batch_progress_details(marker):
     if counts is None:
         return ''
     _, delivered, pending, _ = counts
-    return f'{batch_progress_summary(marker)}；待交付{pending}，已交付{delivered}'
+    website = marker.get('website_completed_count', 0)
+    suffix = f'，网页已完成{website}' if website else ''
+    empty = marker.get('local_empty_delivery_count', 0)
+    receipt = f'文件已交付{delivered - empty}，无文件确认{empty}' if empty else f'已交付{delivered}'
+    return f'{batch_progress_summary(marker)}；待交付{pending}，{receipt}{suffix}'
 
 
 def _batch_badge_parts(marker):
