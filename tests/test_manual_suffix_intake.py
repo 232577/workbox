@@ -8,7 +8,7 @@ import pytest
 
 from workbox.desktop.desktop_service import DesktopService
 from workbox.projects.original_site import OriginalSiteProjects
-from workbox.team_delivery.contracts import Account, Stage, Task
+from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
 
 
 @pytest.fixture
@@ -77,6 +77,183 @@ def test_material_intake_after_active_site_rename(batch, tmp_path, suffix, new_t
     saved = Path(result['working_zip_path'] if path.suffix == '.zip' else result['file']['path'])
     assert saved.name == path.name and saved.read_bytes() == path.read_bytes() == original
     assert [p['id'] for p in service.list_projects()] == [pid] and not site.pending(owner)
+
+
+@pytest.mark.parametrize('old_title,new_title,suffix,proven_ordinals', [
+    ('匿名巡检系统V1.0', '匿名巡检系统V2.0', '_用户手册.docx', False),
+    ('匿名巡检系统V1.0', '匿名巡检系统V2.0', '_代码（Python）.pdf', False),
+    ('匿名巡检系统V1.0', '匿名巡检系统V2.0', '_现场附件.zip', False),
+    ('匿名巡检系统V1.0', '匿名巡检系统V2.0', ' - final.zip', False),
+    ('2匿名巡检系统 V1.0', '2匿名巡检系统 V2.0', '_操作手册(1).docx', True),
+    ('匿名巡检系统V1.0（2）', '匿名巡检系统V2.0（2）', '_操作手册(1).docx', False),
+])
+def test_receive_file_checks_selected_material_stem_after_rename(
+        batch, tmp_path, old_title, new_title, suffix, proven_ordinals):
+    service, site, owner, tasks = batch
+    old = replace(tasks[-1], title=old_title, revision='r1',
+                  website_verified_revision='r1', website_observed_at='2026-11-26T05:00:00+00:00')
+    new = replace(old, title=new_title, revision='r2',
+                  website_verified_revision='r2', website_observed_at='2026-11-26T06:00:00+00:00')
+    siblings = [replace(tasks[-2], title='1匿名测温平台'), replace(tasks[-3], title='3匿名轨迹平台')] if proven_ordinals else []
+    site.sync(owner, [old, *siblings])
+    pid = site.binding_for_task(owner, old)
+    site.sync(owner, [new, *siblings])
+    assert site.binding_for_task(owner, new) == pid
+    row = next(row for row in service.list_projects() if row['id'] == pid)
+    assert row['name'] == old_title and row['original_task_title'] == new_title
+
+    path = material(tmp_path, old_title + suffix)
+    if path.suffix == '.pdf':
+        path.write_bytes(b'%PDF-1.4\n%%EOF\n')
+    expected = path.read_bytes()
+    options = {'personal_account': owner.username}
+    with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+        with pytest.raises(ValueError, match='文件归属未确定'):
+            service.receive_file(path, **options)
+        result = service.receive_path(path, **options)
+        assert result['intake_choice'] == str(path) and result['routing']['requires_choice']
+        assert [candidate['id'] for candidate in result['routing']['candidates']] == [pid]
+        assert '版本不同' in result['routing']['basis']
+        assert path.read_bytes() == expected and len(service.list_projects()) == 1 + len(siblings)
+        workspace = Path(service.workspaces.get_workspace(pid)['path'])
+        assert not list(workspace.rglob(path.name)) and not service.get_project(pid)['zips']
+        assert service.db.delivery_history()['event_count'] == 0
+        receipt = service.receive_file(path, pid, manual=True, **options)
+        net.assert_not_called()
+    assert receipt.get('project_id', receipt.get('file', {}).get('project_id')) == pid
+    saved = Path(receipt['working_zip_path'] if path.suffix == '.zip' else receipt['file']['path'])
+    assert saved.name == path.name and saved.read_bytes() == path.read_bytes() == expected
+    assert len(service.list_projects()) == 1 + len(siblings) and not site.pending(owner)
+
+
+@pytest.mark.parametrize('suffix', ['.docx', '.pdf', '.zip'])
+def test_receive_file_exact_name_respects_current_account(batch, tmp_path, suffix):
+    service, site, owner, tasks = batch
+    task = replace(tasks[-1], title='匿名精确巡检平台V1.0')
+    site.sync(owner, [task])
+    pid = site.binding_for_task(owner, task)
+    path = material(tmp_path, task.title + suffix)
+    if suffix == '.pdf':
+        path.write_bytes(b'%PDF-1.4\n%%EOF\n')
+    expected = path.read_bytes()
+    workspace = Path(service.workspaces.get_workspace(pid)['path'])
+    with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+        with pytest.raises(ValueError, match='文件归属未确定'):
+            service.receive_file(path, personal_account='other-anonymous-account')
+        result = service.receive_path(path, personal_account='other-anonymous-account')
+        assert result['routing']['requires_choice'] and not result['routing']['candidates']
+        assert '账号' in result['routing']['basis']
+        assert path.read_bytes() == expected and not list(workspace.rglob(path.name))
+        assert not service.get_project(pid)['zips'] and len(service.list_projects()) == 1
+        assert service.db.delivery_history()['event_count'] == 0
+        same = service.receive_file(path, personal_account=owner.username)
+        net.assert_not_called()
+    assert same.get('project_id', same.get('file', {}).get('project_id')) == pid
+    saved = Path(same['working_zip_path'] if path.suffix == '.zip' else same['file']['path'])
+    assert saved.name == path.name and saved.read_bytes() == path.read_bytes() == expected
+    assert len(service.list_projects()) == 1 and not site.pending(owner)
+
+
+@pytest.mark.parametrize('suffix', ['.docx', '.pdf', '.zip'])
+def test_receive_file_missing_from_current_account_requires_choice(batch, tmp_path, suffix):
+    service, site, owner, tasks = batch
+    task = replace(tasks[-1], title='匿名不可用巡检平台V1.0')
+    service.sync_personal_site_snapshot(Snapshot(owner, (task,)))
+    pid = site.binding_for_task(owner, task)
+    assert pid is not None
+    service.sync_personal_site_snapshot(Snapshot(owner))
+    with service.db.connect() as connection:
+        row = connection.execute('SELECT available FROM original_site_active_projects WHERE active_project_id=?',
+                                 (pid,)).fetchone()
+    assert row is not None and row['available'] == 0
+
+    path = material(tmp_path, task.title + suffix)
+    if suffix == '.pdf':
+        path.write_bytes(b'%PDF-1.4\n%%EOF\n')
+    expected = path.read_bytes()
+    workspace = Path(service.workspaces.get_workspace(pid)['path'])
+    with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+        with pytest.raises(ValueError, match='文件归属未确定'):
+            service.receive_file(path, personal_account=owner.username)
+        review = service.receive_path(path, personal_account=owner.username)
+        assert review['routing']['requires_choice'] and '不在当前核实待办' in review['routing']['basis']
+        assert [p['id'] for p in review['routing']['candidates']] == [pid]
+        assert not list(workspace.rglob(path.name)) and not service.get_project(pid)['zips']
+        assert path.read_bytes() == expected and len(service.list_projects()) == 1
+        assert service.db.delivery_history()['event_count'] == 0
+        # In the offline, local-only drop path a former upstream row is still a local project.
+        offline = service.receive_file(path)
+        net.assert_not_called()
+    assert offline.get('project_id', offline.get('file', {}).get('project_id')) == pid
+    saved = Path(offline['working_zip_path'] if suffix == '.zip' else offline['file']['path'])
+    assert saved.name == path.name and saved.read_bytes() == path.read_bytes() == expected
+    assert len(service.list_projects()) == 1 and not site.pending(owner)
+
+
+@pytest.mark.parametrize('label,layout', [
+    ('匿名批次', '{batch}-{title}'), ('匿名批次', '{title}-{batch}'),
+    ('匿名批次', '{batch}-{title} - final'), ('匿名批次', '{title}-{batch} - final'),
+    ('匿名批次（第1组）', '{batch}-{title} - final'), ('【匿名批次】', '{title}-{batch}'),
+])
+@pytest.mark.parametrize('renamed', [False, True])
+def test_zip_matches_batch_label_without_discarding_material_version(batch, tmp_path, label, layout, renamed):
+    service, site, owner, tasks = batch
+    title = '匿名巡检系统V1.0'
+    pid, = service.capture_message(title, label)['project_ids']
+    old = replace(tasks[-1], title=title, revision='r1',
+                  website_verified_revision='r1', website_observed_at='2026-11-26T05:00:00+00:00')
+    new = replace(old, title='匿名巡检系统V2.0' if renamed else title, revision='r2',
+                  website_verified_revision='r2', website_observed_at='2026-11-26T06:00:00+00:00')
+    site.sync(owner, [old])
+    assert site.binding_for_task(owner, old) == pid
+    site.sync(owner, [new])
+    assert site.binding_for_task(owner, new) == pid
+    row, = service.list_projects()
+    assert (row['name'], row['batch_name'], row['original_task_title']) == (title, label, new.title)
+    path = material(tmp_path, layout.format(batch=label, title=title) + '.zip')
+    expected = path.read_bytes()
+    with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+        if renamed:
+            with pytest.raises(ValueError, match='文件归属未确定'):
+                service.receive_file(path, personal_account=owner.username)
+            review = service.receive_path(path, personal_account=owner.username)
+            assert review['routing']['requires_choice'] and '版本不同' in review['routing']['basis']
+            assert [p['id'] for p in review['routing']['candidates']] == [pid]
+            workspace = Path(service.workspaces.get_workspace(pid)['path'])
+            assert not list(workspace.rglob(path.name)) and not service.get_project(pid)['zips']
+            assert not service.db.delivery_history()['event_count']
+            assert path.read_bytes() == expected and len(service.list_projects()) == 1
+        else:
+            receipt = service.receive_file(path, personal_account=owner.username)
+            assert receipt['project_id'] == pid and Path(receipt['working_zip_path']).read_bytes() == expected
+        net.assert_not_called()
+    assert len(service.list_projects()) == 1 and path.read_bytes() == expected and not site.pending(owner)
+
+
+def test_bound_zip_with_unproven_batch_boundary_requires_choice(batch, tmp_path):
+    service, site, owner, tasks = batch
+    title = '匿名批次核对V1.0'
+    pid, = service.capture_message(title, '匿名批次（第1组）')['project_ids']
+    task = replace(tasks[-1], title=title)
+    site.sync(owner, [task])
+    assert site.binding_for_task(owner, task) == pid
+    path = material(tmp_path, '匿名批次第1组-' + title + '.zip')
+    original = path.read_bytes()
+    with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+        with pytest.raises(ValueError, match='文件归属未确定'):
+            service.receive_file(path, personal_account=owner.username)
+        decision = service.receive_path(path, personal_account=owner.username)
+        assert decision['routing']['requires_choice'] and '批次' in decision['routing']['basis']
+        assert [p['id'] for p in decision['routing']['candidates']] == [pid]
+        workspace = Path(service.workspaces.get_workspace(pid)['path'])
+        assert not list(workspace.rglob(path.name)) and not service.get_project(pid)['zips']
+        assert len(service.list_projects()) == 1 and path.read_bytes() == original
+        # The old ZIP comparison remains available when working locally without an upstream identity.
+        offline = service.receive_file(path)
+        net.assert_not_called()
+    assert offline['project_id'] == pid
+    assert Path(offline['working_zip_path']).read_bytes() == path.read_bytes() == original
+    assert not site.pending(owner)
 
 
 @pytest.mark.parametrize('suffix', ['.pdf', '.zip'])

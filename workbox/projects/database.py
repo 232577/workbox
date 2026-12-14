@@ -19,6 +19,9 @@ DELIVERY_TIMEZONE = timezone(timedelta(hours=8))
 # Always join the unique active project as o. No binding or a stale revision is not a completion.
 WEBSITE_COMPLETED_SQL = """(o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
                             AND o.website_completed_revision=o.revision)"""
+LOCAL_EMPTY_DELIVERY_SQL = """(p.status='已交付' AND COALESCE(p.delivered_at,'')=''
+    AND COALESCE(p.delivered_zip_id,0)=0 AND EXISTS (
+        SELECT 1 FROM local_empty_deliveries e WHERE e.project_id=p.id))"""
 
 
 def project_display_status(project):
@@ -26,6 +29,12 @@ def project_display_status(project):
     if project.get('website_completed') and project['status'] != '已交付':
         return '网页已完成'
     return project['status']
+
+
+def project_display_label(project):
+    if project.get('local_empty_delivery'):
+        return '无文件确认'
+    return project_display_status(project)
 
 
 SCHEMA = """
@@ -1582,7 +1591,9 @@ class Database:
             COALESCE(pt.name,'') AS project_type_name,
             COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
             COALESCE(o.title,'') AS original_task_title,
+            COALESCE(o.available,0) AS original_task_available,
             {WEBSITE_COMPLETED_SQL} AS website_completed,
+            {LOCAL_EMPTY_DELIVERY_SQL} AS local_empty_delivery,
             COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
             COALESCE(o.source_urgency,'') AS original_urgency,
             (SELECT COUNT(*) FROM zip_project_links l WHERE l.project_id=p.id) AS zip_count,
@@ -1604,7 +1615,9 @@ class Database:
             if not main_path or Path(main_path).resolve() != self.path:
                 raise ValueError('项目列表连接不是当前工作箱数据库。')
         with (nullcontext(connection) if supplied_connection else self.connect()) as connection:
-            return [dict(row, website_completed=bool(row['website_completed']))
+            return [dict(row, website_completed=bool(row['website_completed']),
+                         local_empty_delivery=bool(row['local_empty_delivery']),
+                         original_task_available=bool(row['original_task_available']))
                     for row in connection.execute(sql, parameters)]
 
     def list_batches(self) -> list[dict]:
@@ -1625,6 +1638,7 @@ class Database:
                     tl.type_id AS project_type_id,COALESCE(pt.name,'') AS project_type_name,
                     COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
                     {WEBSITE_COMPLETED_SQL} AS website_completed,
+                    {LOCAL_EMPTY_DELIVERY_SQL} AS local_empty_delivery,
                     COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
                     COALESCE(o.source_urgency,'') AS original_urgency,
                     pm.target_id AS merged_into_id,COALESCE(pb.reason,'') AS block_reason FROM projects p
@@ -1642,10 +1656,7 @@ class Database:
                 raise KeyError("项目不存在，请刷新列表。")
             result = dict(row)
             result['website_completed'] = bool(row['website_completed'])
-            result['local_empty_delivery'] = bool(
-                row['status'] == '已交付' and not row['delivered_at'] and not row['delivered_zip_id']
-                and connection.execute('SELECT 1 FROM local_empty_deliveries WHERE project_id=? LIMIT 1',
-                                       (project_id,)).fetchone())
+            result['local_empty_delivery'] = bool(row['local_empty_delivery'])
             result["zips"] = [dict(item) for item in connection.execute(
                 "SELECT z.* FROM zips z JOIN zip_project_links l ON l.zip_id=z.id WHERE l.project_id=? ORDER BY z.id DESC", (project_id,)
             )]

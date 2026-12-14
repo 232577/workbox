@@ -760,10 +760,9 @@ class QtSiteGateway:
                 isinstance(row.get('ownerAccount'), str) and
                 _normalized(row['ownerAccount']) == _normalized(account.username) for row in rows)):
             def observation_time(task, row):
-                # Keep the original revision and target comparison independent of this read-only fallback.
-                if task.stage is Stage.COMPLETED and row['updated'] == '':
-                    return _site_timestamp(row.get('completionUpdatedAt'))
-                return _site_timestamp(row['updated'])
+                # The comparable revision timestamp may have a legacy fallback, not completion evidence.
+                stamp = row.get('completionObservedAt') if task.stage is Stage.COMPLETED else row['updated']
+                return _site_timestamp(stamp)
 
             tasks = tuple(replace(task, website_verified_revision=task.revision, website_observed_at=stamp)
                           if task.stage is not Stage.UNKNOWN and ((stamp := observation_time(task, row)) or (

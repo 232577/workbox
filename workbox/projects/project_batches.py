@@ -7,7 +7,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from workbox.projects.database import WEBSITE_COMPLETED_SQL, project_display_status
+from workbox.projects.database import LOCAL_EMPTY_DELIVERY_SQL, WEBSITE_COMPLETED_SQL, project_display_status
 
 
 _COLORS = ('#507080', '#78658A', '#5D8070', '#96734E', '#697AA0', '#887080')
@@ -49,7 +49,8 @@ def read_project_batch_index(connection):
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
     warnings = []
     projects = {r['id']: dict(r) for r in connection.execute(f'''
-        SELECT p.id,p.batch_id,p.status,d.deleted_at,{WEBSITE_COMPLETED_SQL} AS website_completed
+        SELECT p.id,p.batch_id,p.status,d.deleted_at,{WEBSITE_COMPLETED_SQL} AS website_completed,
+            {LOCAL_EMPTY_DELIVERY_SQL} AS local_empty_delivery
         FROM projects p LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
         LEFT JOIN project_deletions d ON d.project_id=p.id''')}
     canonical = {r['project_id']: r['canonical_id'] for r in connection.execute('SELECT project_id,canonical_id FROM project_canonical')}
@@ -153,6 +154,8 @@ def read_project_batch_index(connection):
                 # remaining_count retains its original not-yet-delivered contract.
                 # Presentation subtracts pending delivery and website-only completions.
                 options[key][count_field] += 1
+                if project['local_empty_delivery']:
+                    options[key]['local_empty_delivery_count'] = options[key].get('local_empty_delivery_count', 0) + 1
                 if status == '网页已完成':
                     options[key]['website_completed_count'] = options[key].get('website_completed_count', 0) + 1
                 elif status == '待交付':

@@ -349,7 +349,7 @@ def test_personal_poll_uses_updated_at_for_empty_operation_time(site, tmp_path, 
     after = poll()
     task = next(t for t in after.tasks if t.id == '201')
     raw = execute(worker, gateway._request_target, after.account, task, 'target')
-    assert raw['updated'] == '' and 'completionUpdatedAt' not in raw
+    assert raw['updated'] == '' and 'completionUpdatedAt' not in raw and 'completionObservedAt' not in raw
     assert gateway._task(after.account, raw).revision == task.revision
     assert after.account == before.account and task.website_verified_revision == task.revision
     assert task.website_observed_at == '2026-11-26T06:00:00.000000+00:00'
@@ -368,7 +368,57 @@ def test_personal_poll_uses_updated_at_for_empty_operation_time(site, tmp_path, 
     assert not writes(history)
 
 
+@pytest.mark.parametrize('operation_time', [
+    pytest.param({'lastOperatedAt': 42}, id='number'),
+    pytest.param({'lastOperatedAt': False}, id='boolean'),
+    pytest.param({'lastOperatedAt': {}}, id='object'),
+    pytest.param({'lastOperatedAt': []}, id='array'),
+    pytest.param({'lastOperatedAt': None}, id='null'),
+    pytest.param({}, id='missing'),
+])
+def test_malformed_operation_time_cannot_verify_completion(site, tmp_path, operation_time):
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.desktop.toolbox_board import _board_status
+    from workbox.projects.original_site import OriginalSiteProjects
+
+    _, gateway, worker = open_site(site)
+    rows, history = site[4:6]
+    target, sibling = rows[:2]
+    target.update(name='匿名异地完工核对', lastOperatedAt='2026-11-26T05:00:00Z')
+    # Non-completion rows retain the legacy updatedAt fallback.
+    sibling.update(name='匿名普通项目', updatedAt='2026-11-26T05:01:00Z')
+    service = DesktopService(tmp_path / 'workbox.db')
+    original = OriginalSiteProjects(service.db, service.workspaces)
+    before = execute(worker, gateway.poll_snapshot)
+    service.sync_personal_site_snapshot(before)
+    project_id = original.binding_for_task(before.account, before.tasks[0])
+    assert project_id is not None and _board_status(service.get_project(project_id)) == '待开发'
+
+    latest = '2026-11-26T06:00:00Z'
+    target.update(matStatus='材料完成', updatedAt=latest)
+    del target['lastOperatedAt']
+    target.update(operation_time)
+    packet = execute(worker, gateway.poll_snapshot)
+    assert packet.account == before.account and [task.id for task in packet.tasks] == ['201', '202']
+    task, normal = packet.tasks
+    assert task.stage is Stage.COMPLETED
+    assert normal.website_verified_revision == normal.revision
+    assert normal.website_observed_at == '2026-11-26T05:01:00.000000+00:00'
+    raw = execute(worker, gateway._request_target, packet.account, task, 'target')
+    assert raw['updated'] == latest and not raw['timestampUnavailable']
+    assert set(raw) == {'id', 'title', 'status', 'owner', 'ownerAccount', 'updated',
+                        'timestampUnavailable', 'batchId', 'batchName', 'urgency'}
+    assert gateway._task(packet.account, raw).revision == task.revision
+    service.sync_personal_site_snapshot(packet)
+    project = service.get_project(project_id)
+    assert (task.website_verified_revision, task.website_observed_at, _board_status(project)) == ('', '', '待开发')
+    assert project['status'] == '待开发'
+    assert service.db.delivery_history()['event_count'] == 0
+    assert not writes(history)
+
+
 def test_untimed_completion_applies_only_to_the_bound_account_in_qt(site, tmp_path):
+
     from workbox.desktop.desktop_service import DesktopService
     from workbox.projects.original_site import OriginalSiteProjects
 

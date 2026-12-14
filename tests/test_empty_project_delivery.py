@@ -110,3 +110,86 @@ def test_missing_registered_material_is_not_treated_as_no_files(tmp_path):
         service.confirm_empty_delivery(project_id, confirmed=True)
     assert service.get_project(project_id)['status'] == before
     assert not service.get_project(project_id)['local_empty_delivery']
+
+
+def test_no_file_confirmation_has_distinct_badges_and_batch_counts(tmp_path):
+    from PySide6.QtWidgets import QLabel
+    from workbox.desktop.desktop_controller import FloatingController
+    from workbox.desktop.fluent_views import batch_progress_details
+    from workbox.team_delivery.contracts import Account, Snapshot, Stage, Task
+
+    service = DesktopService(tmp_path / 'workbox.db')
+    titles = ('匿名无材料核对工具', '匿名真实交件系统', '匿名待开发平台')
+    receipt = service.receive_text('\n'.join(f'{i}. {title}' for i, title in enumerate(titles, 1)))
+    project_ids = receipt['project_ids']
+    no_file, actual, pending = project_ids
+    account = Account('anonymous', '匿名账号', 'material', 'anonymous', 'fixture')
+    tasks = tuple(Task(str(701+i), title, account.id, Stage.READY, 'anonymous',
+                       original_batch_id='anon-batch', original_batch_name='匿名原站混合批次')
+                  for i, title in enumerate(titles))
+    service.sync_personal_site_snapshot(Snapshot(account, tasks))
+    assert [service.get_project(pid)['original_task_id'] for pid in project_ids] == ['701', '702', '703']
+
+    def batch_progress():
+        snapshot = service.project_workbench_snapshot()
+        local, = snapshot['batch_options']
+        return [local, snapshot['original_batch_progress']['anon-batch']]
+
+    def details(expected, closed):
+        for batch in batch_progress():
+            assert (batch['total_count'], batch['delivered_count']) == (3, closed)
+            assert batch_progress_details(batch) == expected
+
+    details('待完成3，共3；待交付0，已交付0', 0)
+    service.db.set_urgent(no_file, True)
+    service.db.update_project_details(no_file, '', '2000-01-01')
+    service.confirm_empty_delivery(no_file, confirmed=True)
+    assert service.db.delivery_history()['event_count'] == 0
+    details('待完成2，共3；待交付0，文件已交付0，无文件确认1', 1)
+
+    workspace = Path(service.workspaces.get_workspace(actual)['path'])
+    (workspace / '匿名已交付材料.txt').write_bytes(b'evidence for one real local delivery')
+    service.set_status(actual, '待交付')
+    service.confirm_delivery(actual, confirmed=True)
+    details('待完成1，共3；待交付0，文件已交付1，无文件确认1', 2)
+    assert service.db.delivery_history()['event_count'] == 1
+    rows = {p['id']: p for p in service.list_projects()}
+    assert rows[no_file]['local_empty_delivery'] and not rows[actual]['local_empty_delivery']
+
+    app = QApplication.instance() or QApplication([])
+    controller = FloatingController(service, tray_enabled=False, project_board_default=True)
+    try:
+        assert controller.start()
+        controller.monitor_timer.stop()
+        controller.show_panel()
+        app.processEvents()
+        panel = controller.panel
+        completed = panel.project_board.lanes['已完成']
+        assert set(completed.project_ids()) == {no_file, actual}
+        assert '无文件确认' in completed.rows[no_file].accessibleName()
+        assert '无文件确认' not in completed.rows[actual].accessibleName()
+        assert any('文件已交付1，无文件确认1' in label.toolTip() for label in
+                   panel.findChildren(QLabel, 'projectBoardBatchTitle') if label.isVisible())
+    finally:
+        controller.shutdown()
+        controller.dispose_ui()
+
+    from workbox.desktop.compact_ui import CompactPanel
+    panel = CompactPanel(service, project_board_default=False)
+    try:
+        panel.show()
+        app.processEvents()
+        panel.status_buttons['已交付'].click()
+        assert panel.project_list.count() == 2
+        assert panel.status_buttons['已交付'].text() == '已交付\n2'
+        row, = [i for i in range(panel.project_list.count()) if titles[0] in panel.project_list.item(i).text()]
+        panel.project_list.setCurrentRow(row)
+        caption = panel.project_list.item(row).text()
+        assert '无文件确认' in caption and '逾期' not in caption and not caption.startswith('加急')
+        assert panel.project_status_badge.text() == '无文件确认'
+        assert panel.project_status_badge.property('state') == '已交付'
+    finally:
+        panel.document_pane.shutdown()
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()

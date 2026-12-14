@@ -15,7 +15,7 @@ from workbox.desktop.theme import (
     DEFAULT_FONT_SCALE, configure_project_vertical_scroll, current_font_scale, font_scale_signal, scale_font_sizes,
     scaled_font_px, theme_signal, tokens,
 )
-from workbox.projects.database import project_display_status as _board_status
+from workbox.projects.database import project_display_label, project_display_status as _board_status
 from workbox.projects.project_urgency import board_urgency
 
 
@@ -440,7 +440,8 @@ class ProjectLane(QFrame):
     @staticmethod
     def _project_title(entry, board, selected_ids):
         pid, name, urgency, status, archived, _ = entry
-        title = ProjectTitle(pid, name, urgency, progress=status if status in ('开发中', '网页已完成') else '',
+        progress = status if status in ('开发中', '网页已完成', '无文件确认') else ''
+        title = ProjectTitle(pid, name, urgency, progress=progress,
                              draggable=status not in ('待开发', '网页已完成') and not archived)
         title.setChecked(pid in selected_ids)
         title.selection_requested.connect(board.select_title)
@@ -517,7 +518,7 @@ class ProjectLane(QFrame):
             if duplicates[name] > 1:
                 label = f"原站 #{project['original_task_id']}" if project.get('original_task_id') else f'工作箱 #{pid}'
                 name = f'{name} · {label}'
-            entries.append((pid, name, board_urgency(project), _board_status(project), archived,
+            entries.append((pid, name, board_urgency(project), project_display_label(project), archived,
                             batch_info[pid] if batch_info is not None else None))
         signature = tuple(entries)
         if signature == self._signature:

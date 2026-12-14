@@ -88,19 +88,58 @@ def _key(value: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKC", value).casefold() if ch.isalnum())
 
 
+def _batch_subjects(batch: str, name: str, variants: dict[str, str]):
+    """Recover the subject from the actual filename, using the already matched batch boundary."""
+    label = unicodedata.normalize("NFKC", batch).strip().casefold()
+    group, subject = _key(batch), _key(name)
+    if not group or not subject:
+        return
+    for key, prefix in ((group + subject, True), (subject + group, False)):
+        if stem := variants.get(key):
+            stem = unicodedata.normalize("NFKC", stem).strip().casefold()
+            if prefix and stem.startswith(label):
+                material = stem[len(label):].lstrip(" _.-")
+            elif not prefix and stem.endswith(label):
+                material = stem[:-len(label)].rstrip(" _.-")
+            else:
+                continue
+            if _key(material) == subject:
+                yield material
+
+
+def _matched_batch_subjects(rows, variants, *, aliases=False):
+    subjects = {}
+    for row in rows:
+        names = row.get('name_aliases', []) if aliases else (row['name'],)
+        matches = tuple(material for name in names if isinstance(name, str)
+                        for material in _batch_subjects(row['batch_name'], name, variants))
+        if not matches:
+            # The legacy key may still match after disregarding punctuation.
+            # No safely recoverable subject proves the version of this filename.
+            return None
+        subjects.update(dict.fromkeys(matches))
+    return tuple(subjects)
+
+
 def match_projects(filename: str, projects: list[dict], *, include_annotations=True) -> list[dict]:
     """Return all equally strongest candidates, not a guessed winner."""
+    candidates, _ = match_zip_project_names(filename, projects, include_annotations=include_annotations)
+    return candidates
+
+
+def match_zip_project_names(filename: str, projects: list[dict], *, include_annotations=True):
+    """Return matching projects and the filename forms used to match them."""
     stem = Path(filename).stem
     codes = {int(value) for value in CODE.findall(stem)}
     if codes:
-        return [project for project in projects if project["id"] in codes or
-                any(type(value) is int and value in codes for value in project.get('merged_project_ids', []))]
-    variants = set()
+        return ([project for project in projects if project["id"] in codes or
+                 any(type(value) is int and value in codes for value in project.get('merged_project_ids', []))], ())
+    variants = {}
     while True:
-        variants.add(_key(stem))
+        variants.setdefault(_key(stem), stem)
         direct = [project for project in projects if _key(project["name"]) == _key(stem)]
         if direct:
-            return direct
+            return direct, (stem,)
         copy = DOWNLOAD_COPY.fullmatch(unicodedata.normalize("NFKC", stem))
         if copy is None:
             break
@@ -109,7 +148,7 @@ def match_projects(filename: str, projects: list[dict], *, include_annotations=T
         shorter = SUFFIX.sub("", stem)
         if shorter == stem:
             break
-        variants.add(_key(shorter))
+        variants.setdefault(_key(shorter), shorter)
         stem = shorter
     with_batch = [
         project for project in projects
@@ -119,22 +158,25 @@ def match_projects(filename: str, projects: list[dict], *, include_annotations=T
         )
     ]
     if with_batch:
-        return with_batch
+        return with_batch, _matched_batch_subjects(with_batch, variants)
     current = [project for project in projects if _key(project["name"]) in variants]
     if current:
-        return current
+        return current, tuple(dict.fromkeys(variants[_key(project['name'])] for project in current))
     # 沿用 ZIP 的完整正规化规则，旧名仅在所有当前名称规则无结果时兜底。
     aliases_with_batch = [project for project in projects if project.get('batch_name') and any(
         isinstance(alias, str) and (_key(project['batch_name'] + alias) in variants
             or _key(alias + project['batch_name']) in variants)
         for alias in project.get('name_aliases', []))]
     if aliases_with_batch:
-        return aliases_with_batch
+        return aliases_with_batch, _matched_batch_subjects(aliases_with_batch, variants, aliases=True)
     aliases = [project for project in projects if any(isinstance(alias, str) and _key(alias) in variants
                for alias in project.get('name_aliases', []))]
     if aliases:
-        return aliases
+        return aliases, tuple(dict.fromkeys(
+            variants[_key(alias)] for project in aliases for alias in project.get('name_aliases', [])
+            if isinstance(alias, str) and _key(alias) in variants))
     # 末尾件数仍交给合包检查，不能把多项目 ZIP 当成一个项目的普通附注。
     if include_annotations and not bundle_hint(filename):
-        return match_annotated_project_names(Path(filename).stem, projects)['candidates']
-    return []
+        match = match_annotated_project_names(Path(filename).stem, projects)
+        return match['candidates'], (match['recognized_name'],) if match['recognized_name'] else ()
+    return [], ()

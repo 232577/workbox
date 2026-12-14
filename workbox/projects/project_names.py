@@ -128,9 +128,19 @@ def original_site_name_match(local_name: str, title: str) -> OriginalSiteNameMat
 
 def explicit_project_version_conflicts(material_title: str, source_title: str) -> bool:
     """Require a shared project name and two demonstrably different versions."""
-    material = _VERSION_SUFFIX.fullmatch(project_name_key(material_title))
-    source = _VERSION_SUFFIX.fullmatch(project_name_key(source_title))
-    if not (material and source):
+    def split_version(title):
+        name = project_name_key(title)
+        if version := _VERSION_SUFFIX.fullmatch(name):
+            return version, ''
+        # An existing "(2)" after the version belongs to the project, not the copy counter.
+        numbered = re.fullmatch(r'(?P<name>.+?)\s*(?P<number>\([0-9]+\))', name)
+        if numbered:
+            return _VERSION_SUFFIX.fullmatch(numbered['name']), numbered['number']
+        return None, ''
+
+    material, material_number = split_version(material_title)
+    source, source_number = split_version(source_title)
+    if not (material and source and material_number == source_number):
         return False
     if original_site_name_match(material['base'], source['base']) < OriginalSiteNameMatch.OMITTED_NUMBER:
         return False

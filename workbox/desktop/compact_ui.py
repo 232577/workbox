@@ -33,7 +33,7 @@ from workbox.desktop.control_styles import control_style
 from workbox.desktop.fluent_views import (WorkbenchListWidget, WorkbenchTableWidget, configure_native_scroll,
                           batch_progress_summary, batch_progress_details, ProjectListDelegate, PROJECT_NAME_ROLE,
                           PROJECT_DETAIL_ROLE, PROJECT_BATCH_MARKERS_ROLE)
-from workbox.projects.database import STATUSES, project_display_status
+from workbox.projects.database import STATUSES, project_display_label, project_display_status
 from workbox.desktop.project_date_filter import ProjectDateFilter
 from workbox.desktop.toolbox_board import ProjectBoard
 from workbox.desktop.floating import DropSurface
@@ -1858,7 +1858,7 @@ class CompactPanel(DropSurface, QWidget):
             self.project_metadata.setVisible(p is not None)
             if p is not None:
                 visible_status = project_display_status(p)
-                self.project_status_badge.setText(visible_status)
+                self.project_status_badge.setText(project_display_label(p))
                 self.project_status_badge.setProperty('state', visible_status)
                 self.project_status_badge.style().unpolish(self.project_status_badge)
                 self.project_status_badge.style().polish(self.project_status_badge)
@@ -2259,7 +2259,7 @@ class CompactPanel(DropSurface, QWidget):
     def project_caption(project):
         # 将核心状态/类型和来源信息分行，避免批次挤散“生成材料”等短类型名。
         status = project_display_status(project)
-        metadata = [status, project.get('project_type_name') or '未分类']
+        metadata = [project_display_label(project), project.get('project_type_name') or '未分类']
         if project['zip_count']:
             metadata.append(f"ZIP {project['zip_count']}")
         state = ' · '.join(metadata)
