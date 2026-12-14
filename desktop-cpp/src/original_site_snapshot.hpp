@@ -41,6 +41,11 @@ QString canonicalUsername(const QString& username);
 // Check the entire native response before projecting rows to one owner.
 bool hasUniqueRawSiteIds(const QJsonArray& rows);
 
+// The account and its document generation come from an independent native
+// observation. Neither a state row nor an API response may select an account.
+bool matchesSiteIdentity(const Account& visible, const QJsonObject& me);
+std::optional<Snapshot> decodeCompleteSiteState(const Account& verified, const QJsonObject& state);
+
 // The browser filters by material owner before returning this wire reply.
 Snapshot decodeSnapshot(const QJsonObject& reply);
 QList<Task> activeTasks(const Snapshot& snapshot);

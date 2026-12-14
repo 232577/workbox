@@ -146,6 +146,52 @@ bool hasUniqueRawSiteIds(const QJsonArray& rows)
     return true;
 }
 
+bool matchesSiteIdentity(const Account& visible, const QJsonObject& me)
+{
+    const auto user = me.value("user").toObject();
+    const auto name = user.value("name").toString();
+    const auto username = canonicalUsername(user.value("account").toString());
+    return !me.contains("error") && user.value("mustChange") == QJsonValue(false) &&
+            visible.version >= 0 && visible.version <= maxSiteInteger &&
+            visible.role == Role::material && user.value("role").toString() == QStringLiteral("材料") &&
+            !username.isEmpty() && username == canonicalUsername(visible.username) &&
+            !name.trimmed().isEmpty() && name == visible.name &&
+            (!user.contains("version") || user.value("version").toInteger(-1) == visible.version);
+}
+
+std::optional<Snapshot> decodeCompleteSiteState(const Account& verified, const QJsonObject& state)
+{
+    const auto username = canonicalUsername(verified.username);
+    const auto rows = state.value("projects");
+    if (verified.role != Role::material || username.isEmpty() || !rows.isArray() || state.contains("error"))
+        return std::nullopt;
+    const auto projects = rows.toArray();
+    if ((state.contains("total") && state.value("total").toInteger(-1) != projects.size()) ||
+            (state.contains("completeRead") && state.value("completeRead") != QJsonValue(true)) ||
+            (state.contains("hasMore") && state.value("hasMore") != QJsonValue(false)) ||
+            !hasUniqueRawSiteIds(projects)) return std::nullopt;
+
+    Snapshot result{verified, {}};
+    for (const auto& value : projects) {
+        const auto project = value.toObject();
+        const auto owner = project.value("matOwner").toString();
+        if (canonicalUsername(owner) != username) continue;
+        const auto id = project.value("id");
+        const auto label = project.value("matOwnerName");
+        const auto operation = project.value("lastOperatedAt");
+        if ((!label.isUndefined() && !label.isNull() && !label.isString()) ||
+            (!operation.isUndefined() && !operation.isNull() && !operation.isString())) return std::nullopt;
+        // Keep the exact action revision. Only the board normalizes an
+        // event time, and a malformed or blank string cannot fall back.
+        const auto updated = operation.isString() ? operation.toString() : project.value("updatedAt").toString();
+        result.tasks.append(readTask({
+            {"id", id.isString() ? id.toString() : QString::number(id.toInteger())},
+            {"title", project.value("name")}, {"status", project.value("matStatus")},
+            {"owner", label.toString().isEmpty() ? owner : label.toString()}, {"updated", updated}}, username));
+    }
+    return result;
+}
+
 Snapshot decodeSnapshot(const QJsonObject& reply)
 {
     if (reply.contains(QStringLiteral("error"))) {

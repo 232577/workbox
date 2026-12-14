@@ -11,6 +11,7 @@
 #include <QSaveFile>
 #include <QTimer>
 #include <QThread>
+#include <QWebEngineLoadingInfo>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineSettings>
@@ -25,17 +26,50 @@ namespace workbox::prototype {
 namespace {
 class LocalReadOnlyRequests final : public QWebEngineUrlRequestInterceptor {
 public:
-    explicit LocalReadOnlyRequests(QString port) : port_(port.toInt()) {}
+    LocalReadOnlyRequests(const QString& port, bool api) : port_(port.toInt()), api_(api) {}
     void interceptRequest(QWebEngineUrlRequestInfo& request) override
     {
         const auto url = request.requestUrl();
+        const bool route = url.path() == "/account" ||
+            (api_ ? url.path() == "/api/me" || url.path() == "/api/state" : url.path() == "/board");
+        if (api_) request.setHttpHeader("Cache-Control", "no-store");
         request.block(request.requestMethod() != "GET" || url.scheme() != "http" ||
             url.host() != "127.0.0.1" || url.port() != port_ || !url.userInfo().isEmpty() ||
-            url.hasQuery() || url.hasFragment() || (url.path() != "/account" && url.path() != "/board"));
+            url.hasQuery() || url.hasFragment() || !route ||
+            request.resourceType() != QWebEngineUrlRequestInfo::ResourceTypeMainFrame ||
+            request.navigationType() == QWebEngineUrlRequestInfo::NavigationTypeRedirect);
     }
 private:
     int port_;
+    bool api_;
 };
+
+class LocalPage final : public QWebEnginePage {
+public:
+    using QWebEnginePage::QWebEnginePage;
+    QUrl expected;
+protected:
+    bool acceptNavigationRequest(const QUrl& url, NavigationType type, bool mainFrame) override
+    {
+        return mainFrame && url == expected && type != NavigationTypeRedirect;
+    }
+};
+
+bool isJsonResponse(const QWebEngineLoadingInfo& info)
+{
+    if (info.status() != QWebEngineLoadingInfo::LoadSucceededStatus || info.errorCode() != 200 ||
+        info.isErrorPage()) return false;
+    const auto headers = info.responseHeaders();
+    int types = 0;
+    for (auto it = headers.cbegin(); it != headers.cend(); ++it) {
+        const auto key = it.key().toLower();
+        if (key == "content-range") return false;
+        if (key != "content-type") continue;
+        if (it.value().split(';').first().trimmed().toLower() != "application/json") return false;
+        ++types;
+    }
+    return types == 1;
+}
 
 int completedCards(QWidget& window)
 {
@@ -54,9 +88,11 @@ public:
     BoardFixtureRunner(QWidget& window, QString database, const QString& port)
         : window_(window), database_(std::move(database)), base_(QStringLiteral("http://127.0.0.1:") + port),
           count_(QFileInfo(database_).fileName() == "anonymous-browser-board-refresh.db" ? 4 : 1),
-          requests_(port), page_(&profile_)
+          api_(QFileInfo(database_).fileName() == "anonymous-browser-board-api.db"),
+          requests_(port, api_), page_(&profile_)
     {
         profile_.setUrlRequestInterceptor(&requests_);
+        if (api_) profile_.setHttpCacheType(QWebEngineProfile::NoCache);
         page_.settings()->setAttribute(QWebEngineSettings::JavascriptEnabled, false);
         deadline_.setSingleShot(true);
         connect(&deadline_, &QTimer::timeout, this, [this] {
@@ -67,14 +103,16 @@ public:
             finish(false, false, "timeout", expired);
         });
         connect(&heartbeat_, &QTimer::timeout, this, [this] {
-            if (expected_.path() == "/board" && next_) {
+            if ((page_.expected.path() == "/board" || page_.expected.path() == "/api/state") && next_) {
                 if (QThread::currentThread()->loopLevel() != 1) return;
                 ++uiTicks_;
             }
         });
-        connect(&page_, &QWebEnginePage::loadFinished, this, [this](bool ok) {
-            if (!next_) return;
-            if (!ok || page_.url() != expected_) { deliver({}); return; }
+        connect(&page_, &QWebEnginePage::loadingChanged, this, [this](const QWebEngineLoadingInfo& info) {
+            if (!next_ || info.status() == QWebEngineLoadingInfo::LoadStartedStatus) return;
+            if (api_ && (!isJsonResponse(info) || info.url() != page_.expected)) { revoke(); return; }
+            if (info.status() != QWebEngineLoadingInfo::LoadSucceededStatus ||
+                page_.url() != page_.expected) { deliver({}); return; }
             const auto read = sequence_;
             const QPointer<BoardFixtureRunner> owner(this);
             page_.toPlainText([owner, read, live = live_](const QString& data) {
@@ -105,10 +143,10 @@ private:
     void read(const char* route, Callback callback)
     {
         ++sequence_;
-        expected_ = QUrl(base_ + QString::fromLatin1(route));
+        page_.expected = QUrl(base_ + QString::fromLatin1(route));
         next_ = std::move(callback);
         deadline_.start(4000);
-        page_.load(expected_);
+        page_.load(page_.expected);
     }
 
     void deliver(QJsonObject json)
@@ -123,6 +161,15 @@ private:
         return original_site::decodeSnapshot({{"account", json}, {"rows", QJsonArray{}}}).account;
     }
 
+    void verifyApiIdentity(std::function<void()> next)
+    {
+        if (!api_) { next(); return; }
+        read("/api/me", [this, next = std::move(next)](const QJsonObject& me) {
+            if (!original_site::matchesSiteIdentity(*before_, me)) { revoke("identity"); return; }
+            next();
+        });
+    }
+
     void startRound()
     {
         read("/account", [this](const QJsonObject& json) {
@@ -130,9 +177,14 @@ private:
                 before_ = account(json);
                 if (!before_ || !selectNativeSiteBoardAccount(window_, 1, *before_)) { revoke(); return; }
                 ticket_ = beginNativeSiteBoardRead(window_);
-                read("/board", [this](QJsonObject listing) {
-                    read("/account", [this, listing = std::move(listing)](const QJsonObject& after) {
-                        accept(listing, after);
+                if (!ticket_) { revoke(); return; }
+                // /account is the fixture's independent native identity, not
+                // a user selected by the untrusted list or its owner labels.
+                verifyApiIdentity([this] {
+                    read(api_ ? "/api/state" : "/board", [this](QJsonObject listing) {
+                        verifyApiIdentity([this, listing = std::move(listing)] {
+                            read("/account", [this, listing](const QJsonObject& after) { accept(listing, after); });
+                        });
                     });
                 });
             } catch (const std::exception&) { revoke(); }
@@ -148,6 +200,15 @@ private:
             if (!after || after->name != before_->name || after->role != before_->role ||
                 after->version != before_->version ||
                 canonicalUsername(after->username) != username) { revoke("identity"); return; }
+            if (api_) {
+                const auto decoded = listing.value("projects").toArray().size() <= 200
+                    ? decodeCompleteSiteState(*before_, listing) : std::nullopt;
+                if (!decoded) { finish(false, true, "incomplete", sequence_); return; }
+                const bool accepted = ticket_ &&
+                    finishNativeSiteBoardRead(window_, *ticket_, *before_, *decoded, *after, true);
+                finish(accepted, true, "snapshot", sequence_);
+                return;
+            }
             const auto rows = listing.value("rows").toArray();
             const auto total = listing.value("total");
             const bool complete = listing.value("rows").isArray() && rows.size() <= 200 &&
@@ -172,6 +233,8 @@ private:
 
     void revoke(const char* reason = "invalid")
     {
+        deadline_.stop();
+        next_ = {};
         (void)revokeNativeSiteBoardAccount(window_);
         finish(false, false, reason, sequence_);
     }
@@ -203,11 +266,11 @@ private:
     QString database_;
     QString base_;
     int count_;
+    bool api_;
     LocalReadOnlyRequests requests_;
     QWebEngineProfile profile_;
-    QWebEnginePage page_;
+    LocalPage page_;
     QTimer deadline_, heartbeat_;
-    QUrl expected_;
     Callback next_;
     std::shared_ptr<bool> live_ = std::make_shared<bool>(true);
     std::uint64_t sequence_{};
@@ -227,7 +290,8 @@ bool validateNativeBoardFixture(const QString& database, const QString& port)
     const QDir owner(file.absolutePath());
     return numeric && parsed >= 1024 && parsed <= 65535 && QString::number(parsed) == port &&
         file.isFile() && !file.isSymLink() &&
-        (file.fileName() == "anonymous-browser-board.db" || file.fileName() == "anonymous-browser-board-refresh.db") &&
+        (file.fileName() == "anonymous-browser-board.db" || file.fileName() == "anonymous-browser-board-refresh.db" ||
+         file.fileName() == "anonymous-browser-board-api.db") &&
         owner.dirName().startsWith("wb-main-board-") &&
         file.canonicalPath() == owner.absolutePath() &&
         QFileInfo(owner.absolutePath()).canonicalPath() == QDir(QDir::tempPath()).canonicalPath() &&

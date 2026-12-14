@@ -130,6 +130,62 @@ void validateEmptyAndMalformedSnapshots()
     rejects(reply(account(), {badTitle}), "A malformed task title was accepted.");
 }
 
+void validateSiteApiRead()
+{
+    const Account visible{QStringLiteral("fixture-a"), QStringLiteral("Alias"), Role::material, 3};
+    const QJsonObject user{{"account", "Fixture-A"}, {"name", "Alias"}, {"role", "材料"},
+                           {"mustChange", false}};
+    require(matchesSiteIdentity(visible, {{"user", user}}), "The native identity did not match /api/me.");
+    for (const auto& change : {QJsonObject{{"account", "other"}}, QJsonObject{{"name", "Alias B"}},
+                               QJsonObject{{"role", "代码"}}, QJsonObject{{"mustChange", true}},
+                               QJsonObject{{"version", 4}}}) {
+        auto changed = user;
+        changed.insert(change.begin().key(), change.begin().value());
+        require(!matchesSiteIdentity(visible, {{"user", changed}}), "Unverified API identity was accepted.");
+    }
+    const QJsonObject own{{"id", 203}, {"name", "Already done"}, {"matOwner", " Fixture-A "},
+                          {"matOwnerName", "Alias"}, {"matStatus", "材料完成"},
+                          {"lastOperatedAt", "2026-12-12T13:00:00.000002+0800"},
+                          {"updatedAt", "2026-12-12T05:00:00Z"}, {"updated", "not a site field"}};
+    auto other = own;
+    other.insert("matOwner", "fixture-b");
+    other.insert("id", "0203");
+    const auto decode = [&](const QJsonArray& rows) {
+        return decodeCompleteSiteState(visible, {{"projects", rows}});
+    };
+    const auto projected = decode({other, own});
+    require(projected && projected->tasks.size() == 1 &&
+            projected->tasks.first().id == QStringLiteral("203") &&
+            projected->tasks.first().stage == Stage::completed &&
+            projected->tasks.first().revision == QStringLiteral(
+                "observed-ff25351e91e661aff0a61d7cb6ff9395242088281931034d705d7294a49916f6"),
+            "Raw API identity, owner projection, or unnormalized Python revision changed.");
+    other.insert("id", "203");
+    require(!decode({own, other}) && !decode({other, other}),
+            "Filtering another owner hid a duplicate in the complete state.");
+    require(!decodeCompleteSiteState(visible, {{"projects", QJsonArray{own}}, {"total", 2}}) &&
+            !decodeCompleteSiteState(visible, {{"projects", QJsonArray{own}}, {"hasMore", true}}) &&
+            !decodeCompleteSiteState(visible, {{"projects", QJsonArray{own}}, {"completeRead", false}}) &&
+            !decodeCompleteSiteState(visible, {{"rows", QJsonArray{own}}}),
+            "A partial or non-API packet became complete evidence.");
+    auto fallback = own;
+    fallback.remove("lastOperatedAt");
+    fallback.remove("matOwnerName");
+    const auto secondary = decode({fallback});
+    require(secondary && secondary->tasks.size() == 1 &&
+            secondary->tasks.first().updated == QStringLiteral("2026-12-12T05:00:00Z") &&
+            secondary->tasks.first().owner == QStringLiteral(" Fixture-A "),
+            "Missing primary timestamp or owner label did not use the original site fields.");
+    fallback.insert("lastOperatedAt", "invalid");
+    require(decode({fallback}).value().tasks.first().updated == QStringLiteral("invalid"),
+            "A malformed primary timestamp silently borrowed a different event's time.");
+    fallback.insert("lastOperatedAt", "");
+    require(decode({fallback}).value().tasks.first().updated.isEmpty(),
+            "A blank raw action identity was rewritten.");
+    fallback.insert("lastOperatedAt", 123);
+    require(!decode({fallback}), "A malformed primary timestamp authorized an unrelated time.");
+}
+
 void validateReadOnlySnapshotSession()
 {
     const auto fixture = decodeSnapshot(reply(account(), {
@@ -284,6 +340,7 @@ int main(int argc, char** argv)
         if (argc != 1) return 2;
         validateSnapshot();
         validateEmptyAndMalformedSnapshots();
+        validateSiteApiRead();
         validateReadOnlySnapshotSession();
         validateCopiedStartTrial();
     } catch (const std::exception& error) {
