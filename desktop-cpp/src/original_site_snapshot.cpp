@@ -202,7 +202,8 @@ namespace {
 bool sameReadAccount(const Account& expected, const Account& seen)
 {
     return expected.role == Role::material && seen.role == Role::material &&
-            expected.version == seen.version && seen.username.isValidUtf16() &&
+            expected.name == seen.name && expected.version == seen.version &&
+            seen.username.isValidUtf16() &&
             canonicalUsername(expected.username) == canonicalUsername(seen.username);
 }
 }  // namespace
@@ -215,6 +216,7 @@ bool ReadOnlySnapshotSession::select(std::uint64_t nativeGeneration, const Accou
     generation_ = nativeGeneration;
     if (verified.role != Role::material || !verified.username.isValidUtf16() ||
             canonicalUsername(verified.username).isEmpty() ||
+            !verified.name.isValidUtf16() || verified.name.trimmed().isEmpty() ||
             verified.version < 0 || verified.version > maxSiteInteger) return false;
     account_ = verified;
     return true;

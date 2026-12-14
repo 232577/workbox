@@ -145,7 +145,8 @@ private:
         try {
             const auto after = account(last);
             const auto username = canonicalUsername(before_->username);
-            if (!after || after->role != before_->role || after->version != before_->version ||
+            if (!after || after->name != before_->name || after->role != before_->role ||
+                after->version != before_->version ||
                 canonicalUsername(after->username) != username) { revoke(); return; }
             const auto rows = listing.value("rows").toArray();
             const auto total = listing.value("total");

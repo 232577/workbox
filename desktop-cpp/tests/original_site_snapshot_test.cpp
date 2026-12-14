@@ -143,6 +143,27 @@ void validateReadOnlySnapshotSession()
     ReadOnlySnapshotSession session;
     require(!session.begin(), "No read before native session selection.");
     require(session.select(10, actor), "Verified native session failed to select.");
+    auto renamed = actor;
+    renamed.name += QStringLiteral("B");
+    require(!session.select(10, renamed), "A changed display name reused the native generation.");
+    auto renamedListing = fixture;
+    renamedListing.account = renamed;
+    require(!session.finish(session.begin().value(), renamed, fixture, actor, true),
+            "A changed display name before the listing was accepted.");
+    require(!session.finish(session.begin().value(), actor, renamedListing, actor, true),
+            "A changed display name on the listing was accepted.");
+    const auto mismatch = session.begin().value();
+    require(!session.finish(mismatch, actor, fixture, renamed, true),
+            "A changed display name after the listing was accepted.");
+    require(!session.finish(mismatch, actor, fixture, actor, true), "A rejected read was replayed.");
+    auto sameUser = actor;
+    sameUser.username = canonicalUsername(actor.username);
+    require(session.finish(session.begin().value(), sameUser, fixture, actor, true).has_value(),
+            "Matching names with canonical usernames were rejected.");
+    auto blank = actor;
+    blank.name = QStringLiteral("  ");
+    ReadOnlySnapshotSession invalid;
+    require(!invalid.select(1, blank) && !invalid.begin(), "Blank display name opened a session.");
     const auto first = session.begin().value();
     const auto second = session.begin().value();
     require(!session.finish(first, actor, fixture, actor, true), "Superseded read was accepted.");

@@ -27,6 +27,8 @@ def run(binary, scenario):
         if path == "/account":
             probes += 1
             actor = {**owner, "username": "fixture-b"} if scenario == "switch" and probes == 2 else owner
+            if scenario == "rename" and probes == 4:
+                actor = {**owner, "name": "Alias B"}
             return 200, "application/json", actor
         if path == "/board":
             lists += 1
@@ -45,7 +47,7 @@ def run(binary, scenario):
         return 404, "application/json", {}
 
     with tempfile.TemporaryDirectory(prefix="wb-main-board-") as temp, serve(respond) as (port, requests):
-        source = Path(temp) / ("anonymous-browser-board-refresh.db" if scenario in ("refresh", "timeout")
+        source = Path(temp) / ("anonymous-browser-board-refresh.db" if scenario in ("refresh", "timeout", "rename")
                                else "anonymous-browser-board.db")
         create_fixture(source)
         with closing(sqlite3.connect(source)) as db, db:
@@ -75,8 +77,10 @@ def run(binary, scenario):
                 {"accepted": True, "cards": 1}, {"accepted": True, "cards": 1},
                 {"accepted": False, "cards": 1}, {"accepted": True, "cards": 0},
             ]}, report
-        elif scenario == "timeout":
-            assert report.pop("uiTicksWhileReading") >= 20, report
+        elif scenario in ("timeout", "rename"):
+            ticks = report.pop("uiTicksWhileReading")
+            if scenario == "timeout":
+                assert ticks >= 20, report
             assert report == {"websiteCompletedCards": 0, "rounds": [
                 {"accepted": True, "cards": 1}, {"accepted": False, "cards": 0},
             ]}, report
@@ -84,11 +88,13 @@ def run(binary, scenario):
             assert report == {"websiteCompletedCards": int(scenario == "good")}, (scenario, report)
         cycle = [("GET", route) for route in ("/account", "/board", "/account")]
         expected = cycle * 4 if scenario == "refresh" else cycle + cycle[:2] if scenario == "timeout" else cycle
+        if scenario == "rename":
+            expected = cycle * 2
         assert requests == expected, requests
         assert hashlib.sha256(source.read_bytes()).digest() == snapshot
         assert not any(path.exists() for path in sidecars)
 
 
 if __name__ == "__main__":
-    for name in ("good", "partial", "foreign", "switch", "refresh", "timeout"):
+    for name in ("good", "partial", "foreign", "switch", "rename", "refresh", "timeout"):
         run(Path(sys.argv[1]), name)
