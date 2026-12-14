@@ -1256,6 +1256,9 @@ class FloatingController(QObject):
                 message += ' 合包先核对全部项目，待核对时不修改项目状态。'
             elif worker.result.get('project_id') is None:
                 message += ' 归档后可在 ZIP 库选择对应项目。'
+        elif isinstance(worker.result, dict) and worker.result.get('kind') == 'delivered_word_duplicate':
+            message = '这份 Word 已收过并交付，未重复处理。原件保留。'
+            notice_kind = 'intake-success'
         elif isinstance(worker.result, dict) and 'file' in worker.result:
             project = self.service.db.get_project(worker.result['file']['project_id'])
             status = '已设为待交付' if project['status'] == '待交付' else '项目当前' + project['status']

@@ -1,4 +1,5 @@
 """The office is never configured in this end-to-end test of the two desktop entry points."""
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -220,12 +221,52 @@ def test_drop_then_confirm_submits_only_the_bound_original_task(site, target, nu
         until(lambda: not desktop.personal_site.projects.pending(client.current_personal_snapshot().account))
         assert writes(history) == [('/api/start-material', {'ids': [55]}),
                                    ('/api/complete-material', {'ids': [55]})]
-        assert service.db.delivery_history()['event_count'] == 1
+        original_writes = writes(history)
+        project_ids = {row['id'] for row in service.list_projects()}
+        delivery_events = service.db.delivery_history(project_id=project_id)['events']
+        event, = delivery_events
+        archive = Path(event['archive_path']) / path.name
+        assert archive.read_bytes() == original
+
+        def material_records():
+            with service.db.connect() as connection:
+                return tuple(tuple(tuple(row) for row in connection.execute(
+                    f'SELECT * FROM {table} WHERE project_id=? ORDER BY id', (project_id,)))
+                    for table in ('work_files', 'project_delivery_archives'))
+
+        def intake_records():
+            with service.db.connect() as connection:
+                return [dict(row) for row in connection.execute('SELECT * FROM file_intake_events ORDER BY id')]
+
+        original_materials = material_records()
+        original_intake = intake_records()
+        copied, = [record for record in original_intake if record['status'] == 'copied'
+                   and record['project_id'] == project_id and Path(record['source_path']) == path]
+        unexpected = []
+
+        def unexpected_choice(title):
+            unexpected.append(title)
+            return None
+
+        # Fail the test on an unexpected modal request rather than wait in its nested event loop.
+        monkeypatch.setattr(desktop.panel, 'choose_file_project', unexpected_choice)
         desktop.panel.intake.emit({'kind': 'files', 'paths': [str(path)]})
-        until(lambda: not desktop.busy)
+        until(lambda: unexpected or not desktop.busy)
+        assert not unexpected, f'Repeated delivery material requested manual selection: {unexpected}'
+        assert not desktop.errors
+        checked_intake = intake_records()
+        assert len(checked_intake) == len(original_intake) + 1 and checked_intake[:-1] == original_intake
+        duplicate = checked_intake[-1]
+        assert (duplicate['status'], duplicate['project_id'], duplicate['manual']) == ('duplicate', project_id, 0)
+        assert Path(duplicate['source_path']) == path and Path(duplicate['target_path']) == stored
+        assert duplicate['work_file_id'] == copied['work_file_id'] and duplicate['work_file_id'] is not None
+        assert duplicate['sha256'] == copied['sha256'] == sha256(original).hexdigest()
         assert service.get_project(project_id)['status'] == '已交付'
-        assert len(service.list_projects()) == 2
-        assert len(writes(history)) == 2
+        assert {row['id'] for row in service.list_projects()} == project_ids and len(project_ids) == 2
+        assert service.db.delivery_history(project_id=project_id)['events'] == delivery_events
+        assert material_records() == original_materials
+        assert archive.read_bytes() == path.read_bytes() == original
+        assert writes(history) == original_writes
     finally:
         desktop.shutdown()
 

@@ -100,7 +100,8 @@ def is_original_site_project(connection, project_id):
 
 def _latest_event(connection, project_id):
     return connection.execute('''
-        SELECT e.id,e.kind,e.occurred_at FROM delivery_events e JOIN projects p ON p.id=e.project_id
+        SELECT e.id,e.kind,e.occurred_at,e.project_id,e.zip_id,e.archive_path,e.archive_signature
+        FROM delivery_events e JOIN projects p ON p.id=e.project_id
         WHERE p.id=? AND p.status='已交付' AND p.delivered_at=e.occurred_at
           AND NOT COALESCE((SELECT a.voided FROM delivery_event_actions a
                             WHERE a.event_id=e.id ORDER BY a.id DESC LIMIT 1),0)
@@ -108,6 +109,21 @@ def _latest_event(connection, project_id):
                           WHERE m.target_id=p.id AND m.created_at>=e.occurred_at)
         ORDER BY e.id DESC LIMIT 1
     ''', (project_id,)).fetchone()
+
+
+def current_confirmed_file_delivery(connection, project_id, account_username, task_id):
+    """Read only the current real file delivery with a same-task, same-round site receipt."""
+    event = _latest_event(connection, project_id)
+    if (event is None or event['kind'] != 'manual-files' or event['zip_id'] is not None
+            or not _editable(connection, project_id)):
+        return None
+    proof = connection.execute(_DELIVERY + '''
+        WHERE s.event_id=? AND s.status='completed' AND s.receipt_id!=''
+          AND a.active_project_id=e.project_id AND b.project_id=e.project_id
+          AND b.account_username=? AND b.task_id=? AND b.available=0
+          AND s.round=b.round AND s.return_revision=b.return_revision AND s.title=b.title
+    ''', (event['id'], account_username, task_id)).fetchone()
+    return event if proof is not None and proof['receipt_id'].strip() else None
 
 
 def _remote_blocked(connection, row):

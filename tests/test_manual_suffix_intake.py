@@ -553,3 +553,74 @@ def test_significant_parenthesized_suffixes_do_not_collapse(batch, tmp_path, suf
     assert r.get('intake_choice') and r['routing']['requires_choice'], r
     assert {p['id'] for p in service.list_projects()} == ids
     assert not site.pending(owner)
+
+
+@pytest.mark.parametrize('case', [
+    'exact-path', 'exact-file', 'changed-bytes', 'wrong-account', 'no-receipt',
+    'never-received', 'archive-has-different-bytes',
+])
+def test_completed_original_word_redrop_needs_exact_received_and_delivered_bytes(batch, tmp_path, case):
+    service, site, owner, tasks = batch
+    task = replace(tasks[-1], title='匿名原站重复收件', stage=Stage.WORKING)
+    service.sync_personal_site_snapshot(Snapshot(owner, (task,)))
+    pid = site.binding_for_task(owner, task)
+    assert pid is not None
+
+    source = material(tmp_path, task.title + '.docx')
+    original = source.read_bytes()
+    workspace = Path(service.workspaces.get_workspace(pid)['path'])
+    stored = workspace / source.name
+    if case == 'never-received':
+        stored.write_bytes(original)
+        work_file = None
+    else:
+        work_file = service.receive_file(source, personal_account=owner.username)['file']
+    if case == 'archive-has-different-bytes':
+        with ZipFile(stored, 'a') as package:
+            package.writestr('anonymous-archive-variation.txt', 'only the altered material was delivered')
+    delivered = service.confirm_delivery(pid, confirmed=True)
+    event_id = delivered['event_id']
+    archive = Path(delivered['archive']['path']) / source.name
+    received_for_delivery = stored.read_bytes()
+    assert archive.read_bytes() == received_for_delivery
+    if case != 'no-receipt':
+        assert site.record_receipt(event_id, account_username=owner.username, task_id=task.id,
+                                   delivery_id='anonymous-success-receipt')
+
+    service.sync_personal_site_snapshot(Snapshot(owner))
+    row, = service.list_projects()
+    assert row['id'] == pid and not row['original_task_available']
+    assert row['original_account_username'] == owner.username and row['original_task_id'] == task.id
+    snapshot = service.db.delivery_events_for_project(pid)
+    if case == 'changed-bytes':
+        with ZipFile(source, 'a') as package:
+            package.writestr('anonymous-variation.txt', 'differs from the delivered material')
+    expected = source.read_bytes()
+    account = 'different-anonymous-account' if case == 'wrong-account' else owner.username
+
+    with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+        if case in ('exact-path', 'exact-file'):
+            receive = service.receive_path if case == 'exact-path' else service.receive_file
+            result = receive(source, personal_account=account)
+            assert result.get('duplicate') is True and not result.get('intake_choice'), result
+            assert result['file']['id'] == work_file['id'] and not result.get('created_project_ids')
+        else:
+            review = service.receive_path(source, personal_account=account)
+            assert review.get('intake_choice') and review['routing']['requires_choice'], review
+            if case == 'wrong-account':
+                assert not review['routing']['candidates'] and '账号' in review['routing']['basis']
+            else:
+                assert [item['id'] for item in review['routing']['candidates']] == [pid]
+            with pytest.raises(ValueError, match='文件归属未确定'):
+                service.receive_file(source, personal_account=account)
+        net.assert_not_called()
+
+    assert source.read_bytes() == expected
+    assert archive.read_bytes() == stored.read_bytes() == received_for_delivery
+    assert len(service.list_projects()) == 1 and service.get_project(pid)['status'] == '已交付'
+    assert service.db.delivery_events_for_project(pid) == snapshot
+    with service.db.connect() as connection:
+        assert connection.execute('SELECT count(*) FROM work_files').fetchone()[0] == (case != 'never-received')
+        assert connection.execute('SELECT count(*) FROM project_delivery_archives').fetchone()[0] == 1
+    receipt = site.delivery_for_event(event_id)
+    assert (receipt.status == 'completed') is (case != 'no-receipt')

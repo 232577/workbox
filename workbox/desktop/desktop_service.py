@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from concurrent.futures import CancelledError
+from contextlib import ExitStack
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -28,7 +30,9 @@ from workbox.projects.parser import (
 )
 from workbox.storage.workspace_manager import MAX_PROJECTS_PER_WORKSPACE_CALL, WorkspaceManager, _path, _zip_structure
 from workbox.storage.snapshot_manager import SnapshotManager
-from workbox.storage.native_files import ZipLease, cancelled, plain_path, path_is_within
+from workbox.storage.native_files import (
+    ZipLease, cancelled, hash_named_streams, hash_stream, identity, path_is_within, plain_path,
+)
 from workbox.storage.zip_manager import CODE as ZIP_PROJECT_CODE, match_zip_project_names
 from workbox.storage.file_matcher import (
     match_annotated_project_names, match_work_file_projects, new_file_project_name, versioned_material_copy_name,
@@ -682,7 +686,7 @@ class DesktopService(WorkBox):
             return dict(candidates=owned, requires_choice=True,
                         basis='文件匹配其他原站账号的项目，请明确选择')
         if any(row.get('original_account_username') and not row.get('original_task_available') for row in owned):
-            return dict(candidates=owned, requires_choice=True,
+            return dict(candidates=owned, requires_choice=True, unavailable_site_match=len(owned) == 1,
                         basis='文件匹配的原站任务不在当前核实待办中，请明确选择')
         return routing
 
@@ -914,6 +918,70 @@ class DesktopService(WorkBox):
                 raise RuntimeError('ZIP 来源在收录期间变化，工作副本未通过核对。')
             return metadata
 
+    def _already_delivered_word(self, source, routing, personal_account, *, project_id=None, cancel_event=None):
+        """An unavailable binding may acknowledge only a proven repeat, never import new bytes."""
+        if source.suffix.casefold() != '.docx' or not routing.get('unavailable_site_match'):
+            return None
+        candidate, = routing['candidates']
+        pid = candidate['id']
+        account = site_account(personal_account)
+        if not account or project_id not in (None, pid) or candidate['original_account_username'] != account:
+            return None
+
+        from workbox.projects.archive_facts import delivery_archive_facts
+        from workbox.projects.original_site import current_confirmed_file_delivery
+
+        with self.db.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            event = current_confirmed_file_delivery(connection, pid, account, candidate['original_task_id'])
+            if event is None:
+                return None
+            fact = delivery_archive_facts(connection, (event,))[event['id']]
+            if not fact['known']:
+                return None
+            archive = connection.execute('SELECT source_root,manifest FROM project_delivery_archives '
+                                         'WHERE id=? AND project_id=?', (fact['source_id'], pid)).fetchone()
+            if archive is None:
+                return None
+            entries = [item for item in json.loads(archive['manifest'])
+                       if item['path'].casefold() == source.name.casefold()
+                       and item.get('is_dir') is not True and item.get('type') != 'directory']
+            if len(entries) != 1:
+                return None
+            entry, = entries
+            digest, size = entry['sha256'], entry['size']
+            original_target = Path(archive['source_root']) / source.name
+            matches = [row for row in connection.execute('''
+                SELECT * FROM work_files w WHERE w.project_id=? AND w.sha256=? AND w.size=?
+                    AND NOT EXISTS (SELECT 1 FROM work_file_supersessions h WHERE h.old_file_id=w.id)
+            ''', (pid, digest, size))
+                if Path(row['path']) == original_target
+                and Path(row['source_path']).name.casefold() == source.name.casefold()]
+            if len(matches) != 1:
+                return None
+            work_file, = matches
+            try:
+                with ExitStack() as leases:
+                    lease = leases.enter_context(ZipLease(source, movable=False))
+                    if (lease.initial.st_size != size
+                            or hash_stream(lease.stream, cancel_event=cancel_event) != (digest, size)):
+                        return None
+                    if hash_named_streams(lease, leases, cancel_event=cancel_event) != entry.get('streams', {}):
+                        return None
+                    if (identity(os.fstat(lease.stream.fileno())) != identity(lease.initial)
+                            or identity(source.stat()) != identity(lease.initial)):
+                        return None
+                    cancelled(cancel_event)
+            except (OSError, RuntimeError, ValueError):
+                # 缺失、占用、可能变化或无法核对的文件仍需选择，不尝试复制。
+                return None
+            self.intake_log.append(source, 'duplicate', project_id=pid, project_name=candidate['name'],
+                target_path=work_file['path'], sha256=digest, work_file_id=work_file['id'],
+                basis='原站同账号同一任务已确认交付相同 Word，未重复收件', candidate_ids=(pid,),
+                manual=False, connection=connection)
+            return dict(kind='delivered_word_duplicate', file=dict(work_file), duplicate=True,
+                        source_preserved=True, created_project_ids=[])
+
     @_serialized_storage
     def receive_path(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None,
                      folder_items=None, personal_account=None):
@@ -940,6 +1008,9 @@ class DesktopService(WorkBox):
                 routing = self.file_routing(source, **account_options)
                 candidates = routing['candidates']
                 if routing.get('requires_choice') or len(candidates) > 1:
+                    duplicate = self._already_delivered_word(source, routing, personal_account, cancel_event=cancel_event)
+                    if duplicate is not None:
+                        return duplicate
                     self.record_file_decision(source, 'needs-choice', routing)
                     return {'intake_choice': str(source), 'routing': routing}
                 if not candidates and not self.workspaces.settings()['auto_create_projects']:
@@ -974,6 +1045,10 @@ class DesktopService(WorkBox):
                     _zip_structure(lease.stream, cancel_event)
             routing = self.file_routing(source, **account_options)
             if routing.get('requires_choice') and (project_id is None or manual is False):
+                duplicate = self._already_delivered_word(source, routing, personal_account,
+                                                        project_id=project_id, cancel_event=cancel_event)
+                if duplicate is not None:
+                    return duplicate
                 failure_status = 'needs-choice'
                 raise ValueError('文件归属未确定，请恢复已归档项目或选择文件对应的项目。')
             if self.is_bundle_candidate(source.name):
