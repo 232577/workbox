@@ -295,6 +295,79 @@ def test_completed_bound_project_survives_real_stage_and_unrelated_row(site, tmp
     assert not writes(history)
 
 
+@pytest.mark.parametrize('website_status', ['材料完成', '已完成'])
+def test_personal_poll_uses_updated_at_for_empty_operation_time(site, tmp_path, website_status):
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.desktop.toolbox_board import _board_status
+    from workbox.projects.original_site import OriginalSiteProjects
+
+    _, gateway, worker = open_site(site)
+    rows, history = site[4:6]
+    target = rows[0]
+    target.update(name='匿名异地完成', lastOperatedAt='2026-11-26T05:00:00Z')
+    service = DesktopService(tmp_path / 'workbox.db')
+    original = OriginalSiteProjects(service.db, service.workspaces)
+
+    def poll():
+        packet = execute(worker, gateway.poll_snapshot)
+        service.sync_personal_site_snapshot(packet)
+        return packet
+
+    before = poll()
+    project_id = original.binding_for_task(before.account, before.tasks[0])
+    assert project_id is not None
+    assert _board_status(service.get_project(project_id)) == '待开发'
+    target.update(matStatus=website_status, lastOperatedAt='', updatedAt='2026-11-26T06:00:00Z')
+    rows.remove(target)
+    assert all(task.id != '201' for task in poll().tasks)
+    assert _board_status(service.get_project(project_id)) == '待开发'
+    rows.insert(0, target)
+    target['matOwner'] = 'another'
+    assert all(task.id != '201' for task in poll().tasks)
+    assert _board_status(service.get_project(project_id)) == '待开发'
+    target['matOwner'] = 'fixture'
+    target['name'] += '更名'
+    poll()
+    assert _board_status(service.get_project(project_id)) == '待开发'
+    target['name'] = '匿名异地完成'
+    for bad in ('invalid', ' ', '2026-11-26T06:00:00', '2026-02-31T06:00:00Z'):
+        target['lastOperatedAt'] = bad
+        task = next(t for t in poll().tasks if t.id == '201')
+        assert not task.website_verified_revision
+        assert _board_status(service.get_project(project_id)) == '待开发'
+
+    target['lastOperatedAt'] = ''
+    for stamp in ('2026-11-26T04:00:00Z', '2026-11-26T05:00:00Z', 'invalid'):
+        target['updatedAt'] = stamp
+        poll()
+        assert _board_status(service.get_project(project_id)) == '待开发'
+    target.update(lastOperatedAt='2026-11-26T04:00:00Z', updatedAt='2026-11-26T06:00:00Z')
+    poll()
+    assert _board_status(service.get_project(project_id)) == '待开发'
+
+    target['lastOperatedAt'] = ''
+    after = poll()
+    task = next(t for t in after.tasks if t.id == '201')
+    raw = execute(worker, gateway._request_target, after.account, task, 'target')
+    assert raw['updated'] == '' and 'completionUpdatedAt' not in raw
+    assert gateway._task(after.account, raw).revision == task.revision
+    assert after.account == before.account and task.website_verified_revision == task.revision
+    assert task.website_observed_at == '2026-11-26T06:00:00.000000+00:00'
+    assert _board_status(service.get_project(project_id)) == '网页已完成'
+    target.update(matStatus='待制作', updatedAt='2026-11-26T07:00:00Z')
+    assert not next(t for t in poll().tasks if t.id == '201').website_verified_revision
+    target.update(lastOperatedAt='2026-11-26T05:30:00Z')
+    poll()
+    project = service.get_project(project_id)
+    assert _board_status(project) == '网页已完成'
+    assert project['status'] == '待开发'
+    with service.db.connect() as connection:
+        assert connection.execute('SELECT COUNT(*) FROM zips').fetchone()[0] == 0
+        assert connection.execute('SELECT COUNT(*) FROM delivery_events').fetchone()[0] == 0
+        assert connection.execute('SELECT COUNT(*) FROM original_site_deliveries').fetchone()[0] == 0
+    assert not writes(history)
+
+
 def test_untimed_completion_applies_only_to_the_bound_account_in_qt(site, tmp_path):
     from workbox.desktop.desktop_service import DesktopService
     from workbox.projects.original_site import OriginalSiteProjects

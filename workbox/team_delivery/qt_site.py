@@ -759,8 +759,14 @@ class QtSiteGateway:
         if (result.get('completeRead') is True and all(
                 isinstance(row.get('ownerAccount'), str) and
                 _normalized(row['ownerAccount']) == _normalized(account.username) for row in rows)):
+            def observation_time(task, row):
+                # Keep the original revision and target comparison independent of this read-only fallback.
+                if task.stage is Stage.COMPLETED and row['updated'] == '':
+                    return _site_timestamp(row.get('completionUpdatedAt'))
+                return _site_timestamp(row['updated'])
+
             tasks = tuple(replace(task, website_verified_revision=task.revision, website_observed_at=stamp)
-                          if task.stage is not Stage.UNKNOWN and ((stamp := _site_timestamp(row['updated'])) or (
+                          if task.stage is not Stage.UNKNOWN and ((stamp := observation_time(task, row)) or (
                               task.stage is Stage.COMPLETED and row.get('timestampUnavailable') is True))
                           else task for row, task in zip(rows, tasks))
         return Snapshot(account, tasks)
