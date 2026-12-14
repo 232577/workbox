@@ -7,6 +7,8 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+from workbox.projects.database import WEBSITE_COMPLETED_SQL, project_display_status
+
 
 _COLORS = ('#507080', '#78658A', '#5D8070', '#96734E', '#697AA0', '#887080')
 _LOCAL_ZONE = timezone(timedelta(hours=8))
@@ -46,8 +48,9 @@ def read_project_batch_index(connection):
         raise ValueError('项目批次共用连接需要已开始的读取事务。')
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
     warnings = []
-    projects = {r['id']: dict(r) for r in connection.execute('''
-        SELECT p.id,p.batch_id,p.status,d.deleted_at FROM projects p
+    projects = {r['id']: dict(r) for r in connection.execute(f'''
+        SELECT p.id,p.batch_id,p.status,d.deleted_at,{WEBSITE_COMPLETED_SQL} AS website_completed
+        FROM projects p LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
         LEFT JOIN project_deletions d ON d.project_id=p.id''')}
     canonical = {r['project_id']: r['canonical_id'] for r in connection.execute('SELECT project_id,canonical_id FROM project_canonical')}
     batches = {r['id']: dict(r) for r in connection.execute('SELECT id,created_at FROM batches')}
@@ -139,7 +142,8 @@ def read_project_batch_index(connection):
     options = {}
     for pid, refs in by_project.items():
         project = projects[pid]
-        count_field = 'delivered_count' if project['status'] == '已交付' else 'remaining_count'
+        status = project_display_status(project)
+        count_field = 'delivered_count' if status == '已交付' else 'remaining_count'
         for key, marker in refs.items():
             if key not in options:
                 options[key] = dict(marker, total_count=0, delivered_count=0, remaining_count=0,
@@ -147,9 +151,11 @@ def read_project_batch_index(connection):
             if project['deleted_at'] is None:
                 options[key]['total_count'] += 1
                 # remaining_count retains its original not-yet-delivered contract.
-                # Presentation subtracts pending delivery to show unfinished work.
+                # Presentation subtracts pending delivery and website-only completions.
                 options[key][count_field] += 1
-                if project['status'] == '待交付':
+                if status == '网页已完成':
+                    options[key]['website_completed_count'] = options[key].get('website_completed_count', 0) + 1
+                elif status == '待交付':
                     options[key]['pending_delivery_count'] += 1
 
     # 同批项目共用日期和排序依据；只在本次读取内复用，后续读取重新统计。

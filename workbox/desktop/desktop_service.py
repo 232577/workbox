@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from workbox.app import WorkBox
-from workbox.projects.database import Database, DELIVERY_TIMEZONE, STATUSES, project_display_status
+from workbox.projects.database import Database, DELIVERY_TIMEZONE, STATUSES, WEBSITE_COMPLETED_SQL, project_display_status
 from workbox.projects.project_urgency import board_urgency
 from workbox.storage.managed_archive import ManagedArchive
 from workbox.projects.parser import (
@@ -242,12 +242,15 @@ def _annotated_original_route(db, source, rows, inside, account):
 
 def _read_original_board_metadata(connection):
     # 同一次读取供批次统计与无编号名称使用；归档仍计入，删除不计入。
-    rows = list(connection.execute('''
+    rows = list(connection.execute(f'''
         SELECT p.id, p.name, o.title, o.available, o.account_username AS account,
             o.source_copy_alias, o.source_batch_id AS batch, MAX(NULLIF(TRIM(o.source_batch_name), '')) OVER batch_rows AS label,
             SUM(d.deleted_at IS NULL) OVER batch_rows AS total_count,
             SUM(d.deleted_at IS NULL AND p.status='已交付') OVER batch_rows AS delivered_count,
-            SUM(d.deleted_at IS NULL AND p.status='待交付') OVER batch_rows AS pending_delivery_count
+            SUM(d.deleted_at IS NULL AND p.status='待交付' AND NOT {WEBSITE_COMPLETED_SQL})
+                OVER batch_rows AS pending_delivery_count,
+            SUM(d.deleted_at IS NULL AND p.status!='已交付' AND {WEBSITE_COMPLETED_SQL})
+                OVER batch_rows AS website_completed_count
         FROM original_site_active_projects o
         JOIN projects p ON p.id=o.active_project_id
         LEFT JOIN project_deletions d ON d.project_id=p.id
@@ -265,6 +268,8 @@ def _read_original_board_metadata(connection):
             pending_delivery_count=row['pending_delivery_count'],
             remaining_count=row['total_count'] - row['delivered_count'],
         )
+        if row['website_completed_count']:
+            progress[batch]['website_completed_count'] = row['website_completed_count']
     return progress, original_batch_copy_names(rows)
 
 

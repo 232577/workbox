@@ -16,6 +16,9 @@ from workbox.projects.project_names import project_name_key
 
 STATUSES = ("待开发", "开发中", "待交付", "已交付")
 DELIVERY_TIMEZONE = timezone(timedelta(hours=8))
+# Always join the unique active project as o. No binding or a stale revision is not a completion.
+WEBSITE_COMPLETED_SQL = """(o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
+                            AND o.website_completed_revision=o.revision)"""
 
 
 def project_display_status(project):
@@ -364,9 +367,10 @@ class Database:
 
     def count_pending_projects(self) -> int:
         with self.connect() as connection:
-            return connection.execute('''SELECT COUNT(*) FROM projects p
+            return connection.execute(f'''SELECT COUNT(*) FROM projects p
                 LEFT JOIN project_details d ON d.project_id=p.id
-                WHERE p.status!='已交付' AND d.archived_at IS NULL
+                LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
+                WHERE p.status!='已交付' AND d.archived_at IS NULL AND NOT {WEBSITE_COMPLETED_SQL}
                 AND NOT EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
                 AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)''').fetchone()[0]
 
@@ -1572,14 +1576,13 @@ class Database:
             parameters.append(batch_id)
         if urgent_only:
             clauses.append("p.urgent=1")
-        sql = """SELECT p.*, b.name AS batch_name, COALESCE(d.notes,'') AS notes,
+        sql = f"""SELECT p.*, b.name AS batch_name, COALESCE(d.notes,'') AS notes,
             d.due_date, d.archived_at, x.deleted_at,tl.type_id AS project_type_id,
             COALESCE(pb.reason,'') AS block_reason,
             COALESCE(pt.name,'') AS project_type_name,
             COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
             COALESCE(o.title,'') AS original_task_title,
-            (o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
-                AND o.website_completed_revision=o.revision) AS website_completed,
+            {WEBSITE_COMPLETED_SQL} AS website_completed,
             COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
             COALESCE(o.source_urgency,'') AS original_urgency,
             (SELECT COUNT(*) FROM zip_project_links l WHERE l.project_id=p.id) AS zip_count,
@@ -1616,13 +1619,12 @@ class Database:
 
     def get_project(self, project_id: int) -> dict:
         with self.connect() as connection:
-            row = connection.execute("""
+            row = connection.execute(f"""
                 SELECT p.*, b.name AS batch_name, m.raw_text,
                     COALESCE(d.notes,'') AS notes, d.due_date, d.archived_at, x.deleted_at,
                     tl.type_id AS project_type_id,COALESCE(pt.name,'') AS project_type_name,
                     COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
-                    (o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
-                        AND o.website_completed_revision=o.revision) AS website_completed,
+                    {WEBSITE_COMPLETED_SQL} AS website_completed,
                     COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
                     COALESCE(o.source_urgency,'') AS original_urgency,
                     pm.target_id AS merged_into_id,COALESCE(pb.reason,'') AS block_reason FROM projects p
