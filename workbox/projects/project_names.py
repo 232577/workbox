@@ -124,3 +124,18 @@ def original_site_name_match(local_name: str, title: str) -> OriginalSiteNameMat
     if local == base or _list_number_match(local, base):
         return OriginalSiteNameMatch.OMITTED_VERSION
     return OriginalSiteNameMatch.NONE
+
+
+def explicit_project_version_conflicts(material_title: str, source_title: str) -> bool:
+    """Require a shared project name and two demonstrably different versions."""
+    material = _VERSION_SUFFIX.fullmatch(project_name_key(material_title))
+    source = _VERSION_SUFFIX.fullmatch(project_name_key(source_title))
+    if not (material and source):
+        return False
+    if original_site_name_match(material['base'], source['base']) < OriginalSiteNameMatch.OMITTED_NUMBER:
+        return False
+
+    def version(match):
+        return tuple(part.lstrip('0') for part in re.findall(r'[0-9]+', match.string[match.end('base'):]))
+
+    return version(material) != version(source)

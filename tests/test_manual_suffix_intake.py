@@ -37,6 +37,48 @@ def material(tmp_path, name):
 SUFFIXES = ['_操作手册.docx', '_备注.zip']
 
 
+@pytest.mark.parametrize('suffix', ['(1).docx', '_操作手册（1）.pdf', '_备注(1).zip'])
+@pytest.mark.parametrize('new_title,needs_review', [
+    ('匿名现场巡检系统V2.0', True),
+    ('匿名现场巡检系统 (V1.0)', False),
+    ('另一个匿名项目V2.0', False),
+])
+def test_decorated_intake_after_active_site_rename(batch, tmp_path, suffix, new_title, needs_review):
+    service, site, owner, tasks = batch
+    old = replace(tasks[-1], title='匿名现场巡检系统V1.0', revision='r1',
+                  website_verified_revision='r1', website_observed_at='2026-11-26T05:00:00+00:00')
+    new = replace(old, title=new_title, revision='r2',
+                  website_verified_revision='r2', website_observed_at='2026-11-26T06:00:00+00:00')
+    site.sync(owner, [old])
+    pid = site.binding_for_task(owner, old)
+    site.sync(owner, [new])
+    assert site.binding_for_task(owner, new) == pid
+    row, = service.list_projects()
+    assert row['name'] == old.title and row['original_task_title'] == new.title
+    path = material(tmp_path, old.title + suffix)
+    if path.suffix == '.pdf':
+        path.write_bytes(b'%PDF-1.4\n%%EOF\n')
+    original = path.read_bytes()
+    with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')) as net:
+        result = service.receive_path(path, personal_account=owner.username)
+        if needs_review:
+            assert result.get('intake_choice') and result['routing']['requires_choice'], result
+            assert '版本不同' in result['routing']['basis']
+            assert [candidate['id'] for candidate in result['routing']['candidates']] == [pid]
+            assert not result.get('file') and not result.get('created_project_ids')
+            # Cancel is the absence of an explicit second call; no materials are registered.
+            assert not service.get_project(pid)['zips']
+            assert not list(Path(service.workspaces.get_workspace(pid)['path']).rglob(path.name))
+            assert [p['id'] for p in service.list_projects()] == [pid]
+            result = service.receive_path(path, project_id=pid, manual=True, personal_account=owner.username)
+        net.assert_not_called()
+    assert not result.get('intake_choice') and not result.get('created_project_ids')
+    assert result.get('project_id', result.get('file', {}).get('project_id')) == pid
+    saved = Path(result['working_zip_path'] if path.suffix == '.zip' else result['file']['path'])
+    assert saved.name == path.name and saved.read_bytes() == path.read_bytes() == original
+    assert [p['id'] for p in service.list_projects()] == [pid] and not site.pending(owner)
+
+
 @pytest.mark.parametrize('first, last, match', [
     ('4、匿名设备统计', '6、匿名抄表平台', False),
     ('4型匿名设备统计', '6、匿名抄表平台', False),

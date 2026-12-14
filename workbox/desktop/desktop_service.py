@@ -35,7 +35,8 @@ from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
 from workbox.projects.site_task_import import import_site_tasks
 from workbox.projects.text_intake import TextProjectConflict, create_intake_message, resolve_text_projects
-from workbox.projects.project_names import (OriginalSiteNameMatch, original_batch_copy_names,
+from workbox.projects.project_names import (OriginalSiteNameMatch, explicit_project_version_conflicts,
+                                            original_batch_copy_names,
                                             original_site_name_match, possible_glued_number_key,
                                             project_name_key, versionless_project_key)
 from functools import wraps
@@ -189,7 +190,7 @@ def _annotated_original_route(db, source, rows, inside, account):
                 (not owners or (bool(account) and all(b['account_username'] == account for b in owners))))
 
     for group in (keys[:1], keys[1:]):
-        named, uncertain = {}, False
+        named, uncertain, version_conflict = {}, False, False
         for row in rows:
             known = [row['name'], row.get('copy_name'), *row.get('name_aliases', [])]
             sources = bindings.get(row['id'], [])
@@ -207,15 +208,24 @@ def _annotated_original_route(db, source, rows, inside, account):
             if not (exact or suspect):
                 continue
             named[row['id']] = row
+            for binding in sources:
+                title, alias = binding['title'], binding['source_intake_alias']
+                if binding['available'] and binding['account_username'] == account:
+                    # A current, proved ordinal is removable; a stale alias is not.
+                    current = alias if alias and project_name_key(alias) == possible_glued_number_key(title) else title
+                    if not any(original_site_name_match(key, current) >= OriginalSiteNameMatch.OMITTED_NUMBER
+                               for key in group):
+                        version_conflict |= any(explicit_project_version_conflicts(key, current) for key in keys)
             uncertain |= not exact or (bool(sources) and
                 (len(sources) != 1 or not row.get('original_task_id') or not sources[0]['available']
                  or sources[0]['account_username'] != account))
         if named:
             named.update((r['id'], r) for r in inside)
             visible = [r for r in named.values() if selectable(r)]
-            choice = uncertain or len(named) != 1 or len(visible) != 1
+            choice = version_conflict or uncertain or len(named) != 1 or len(visible) != 1
             return dict(candidates=visible, requires_choice=choice,
-                        basis='材料归属需要选择原项目' if choice else '材料文件名匹配已核实项目')
+                        basis=('文件名与已关联的原站任务版本不同，请明确选择' if version_conflict else
+                               '材料归属需要选择原项目' if choice else '材料文件名匹配已核实项目'))
     # Preserve the established local identity for explicit underscore
     # annotations like "Project_APP_备注_V2.0 (2)". This does not bypass
     # the account/version checks for any website-backed project.
