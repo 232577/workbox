@@ -1,0 +1,36 @@
+name: WorkBox clean install and shortcuts
+
+on:
+  push:
+    branches: ['qa/workbox-clean-start-20261214-r1']
+
+permissions:
+  contents: read
+
+jobs:
+  clean-shortcuts:
+    if: github.repository == '232577/workbox' && github.ref == 'refs/heads/qa/workbox-clean-start-20261214-r1'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      # GitHub only exposes draft-release bytes to an identity with push access.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch exact draft asset without publishing it
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'wb-clean-input'
+          New-Item -Path $dir -ItemType Directory | Out-Null
+          $asset = Join-Path $dir 'WorkBox-1.0.0-Setup-x64-20261214-r1.exe'
+          gh api 'repos/232577/workbox/releases/assets/878313221' -H 'Accept: application/octet-stream' > $asset
+          if ($LASTEXITCODE -ne 0) { throw 'Draft download failed' }
+          if ((Get-Item -LiteralPath $asset).Length -ne 135535374 -or (Get-FileHash -LiteralPath $asset).Hash -ne 'c0c192f1e45f6ed0d23d16d841420b1d55be756df02e030a89383c068bfcf9f6') { throw 'Draft bytes do not match approved installer' }
+      - name: Verify real desktop and Start shortcuts
+        shell: pwsh
+        run: ./scripts/verify-clean-shortcuts.ps1
