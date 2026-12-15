@@ -28,11 +28,58 @@ $startLinks = @(Get-ChildItem -LiteralPath $programs -Recurse -File -Filter $lin
 if($startLinks.Count -ne 1) { throw 'Expected one user Start link' }
 $desktopLink = Join-Path $desktop $linkName
 $startLink = $startLinks[0].FullName
-$wsh = New-Object -ComObject WScript.Shell
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+using System.Threading;
+
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+class ShellLink {}
+
+[ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IShellLinkNative {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int max, IntPtr findData, uint flags);
+    void GetIDList(out IntPtr item);
+    void SetIDList(IntPtr item);
+    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder text, int max);
+    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int max);
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int max);
+}
+public static class ReadWorkBoxShortcut {
+    public static string[] Read(string file) {
+        string[] fields = null; Exception error = null;
+        var task = new Thread(() => {
+            object shell = null;
+            try {
+                shell = new ShellLink();
+                ((IPersistFile)shell).Load(file, 0);
+                var link = (IShellLinkNative)shell;
+                var target = new StringBuilder(32768);
+                var work = new StringBuilder(32768);
+                var args = new StringBuilder(32768);
+                link.GetPath(target,target.Capacity,IntPtr.Zero,0);
+                link.GetWorkingDirectory(work,work.Capacity);
+                link.GetArguments(args,args.Capacity);
+                fields = new [] {target.ToString(),work.ToString(),args.ToString()};
+            } catch(Exception ex) { error = ex; }
+            finally { if(shell != null) Marshal.FinalReleaseComObject(shell); }
+        });
+        task.SetApartmentState(ApartmentState.STA);
+        task.Start(); task.Join();
+        if(error != null) throw error;
+        return fields;
+    }
+}
+'@
 $linkViolations = @()
 foreach($link in @($desktopLink,$startLink)){
   if(-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw 'Missing shortcut' }
-  $l = $wsh.CreateShortcut($link)
+  $fields = [ReadWorkBoxShortcut]::Read($link)
+  $l = [pscustomobject]@{TargetPath=$fields[0];WorkingDirectory=$fields[1];Arguments=$fields[2]}
   function Normalize-LinkPath([string]$p) {
     if([string]::IsNullOrWhiteSpace($p)){return ''}
     return [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($p)).TrimEnd('\')
