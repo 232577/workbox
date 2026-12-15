@@ -19,14 +19,14 @@ WorkBox 是 Windows 上的项目工作箱。个人项目、材料和交付记录
 升级前备份 data、工作目录、归档目录及已登记的历史文稿目录。可在「高级设置 → 检查更新」获取新版；无法内置更新时，参照[安装指南](https://workbox.ltxiangzi.dpdns.org/guide.html#installation)使用完整安装包。[更新恢复](docs/UPDATE-RECOVERY.md)
 
 <details>
-<summary>2026-12-11 r1 安装包与校验信息</summary>
+<summary>2026-12-14 r1 安装包与校验信息</summary>
 
-[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261211.1)
+[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261214.1)
 
-- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261211-r1.exe`，135,510,760 字节。
-- 本次更新提供完整安装包，不提供增量包。 原站页面加载失败或显示异常时，可在 WorkBox 窗口重新加载，不必退出工作箱。
-- SHA-256 `4efb37926fd7d8bfa155350afdb03d01db1250d08caeec05695afc076c2b6c9b`
-- 来源提交 `f6373aa6bf504249d92f50b74c9fd7679114e666`
+- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261214-r1.exe`，135,535,374 字节。
+- 本次更新提供完整安装包，不提供增量包。已核实的网页完成项目不再留在待开发；Word、PDF 与 ZIP 收件保留真实版本，无文件确认仅记在本机。
+- SHA-256 `c0c192f1e45f6ed0d23d16d841420b1d55be756df02e030a89383c068bfcf9f6`
+- 来源提交 `46bc52d59d5f11823a14ea99c529d151e7c960ca`
 - 来源及载荷校验信息见该 Release 的 `BUILD_PROVENANCE.json` 与 `PACKAGE_CONTENTS.sha256`。构建验证范围见发布说明。
 
 </details>

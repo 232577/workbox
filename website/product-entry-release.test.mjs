@@ -4,11 +4,11 @@ import { readFile } from 'node:fs/promises';
 import { documents } from './public-documents.test-helper.mjs';
 import { handleRequest, release, releaseAssets, releases } from './worker.mjs';
 
-const source = 'f6373aa6bf504249d92f50b74c9fd7679114e666';
-const tag = 'v1.0.0.20261211.1';
-const filename = 'WorkBox-1.0.0-Setup-x64-20261211-r1.exe';
-const size = 135510760;
-const sha256 = '4efb37926fd7d8bfa155350afdb03d01db1250d08caeec05695afc076c2b6c9b';
+const source = '46bc52d59d5f11823a14ea99c529d151e7c960ca';
+const tag = 'v1.0.0.20261214.1';
+const filename = 'WorkBox-1.0.0-Setup-x64-20261214-r1.exe';
+const size = 135535374;
+const sha256 = 'c0c192f1e45f6ed0d23d16d841420b1d55be756df02e030a89383c068bfcf9f6';
 
 const expectedDeltas = [
   {
@@ -39,7 +39,7 @@ test('原站个人交付说明区分本机收件、提交状态和办公室交�
   assert.match(personal, /同名[^<]*编号/);
   assert.match(personal, /拖入[^<]*Word[^<]*待交付/);
   assert.match(personal, /「交付」[^<]*本机归档[^<]*材料完成/);
-  assert.match(personal, /可省略列表序号和版本号/);
+  assert.match(personal, /可省略确认属于冗余的列表序号，真实版本号请保留/);
   assert.match(personal, /Word 原件保留在本机/);
   const releasePage = documents['/releases.html'];
   assert.ok(releasePage.includes('/guide.html#personal-site-delivery'));
@@ -78,7 +78,7 @@ test('首页、指南及发布说明的下载入口和校验值绑定同一个�
   assert.equal(release.sha256, sha256);
   assert.equal(release.version, '1.0.0');
   assert.equal(release.edition, '正式安装版');
-  assert.equal(release.date, '2026-12-11');
+  assert.equal(release.date, '2026-12-14');
   assert.notEqual(release.sha256, releases[1].sha256, '新安装包不能复用旧摘要');
   const home = documents['/index.html'];
   assert.equal([...home.matchAll(/class="[^\"]*download-link[^\"]*" href="([^"#]+)"/g)]
@@ -93,7 +93,8 @@ test('首页、指南及发布说明的下载入口和校验值绑定同一个�
   assert.equal(readme.match(/<summary>([^<]+) 安装包与校验信息<\/summary>/)?.[1], `${release.date} r${revision}`);
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const currentNotes = notes.replaceAll('\r\n', '\n').split('\n---\n')[0];
-  assert.ok(currentNotes.includes('8098fbb8fb7c5808c4b8890349ca1e77c3ef555d4b6bcc6c898c0c7df104a557'));
+  assert.ok(currentNotes.includes('7c9abb8df990a389d156034a2520b7855b1a7727510155463d23b674e2b7d375'));
+  assert.ok(notes.includes('8098fbb8fb7c5808c4b8890349ca1e77c3ef555d4b6bcc6c898c0c7df104a557'));
   assert.ok(notes.includes('3ebfb581818f485f59d341827caebd1b709fba37c1398ff4ee7d0587accb8f84'));
   for (const text of [readme, currentNotes]) {
     for (const value of [source, tag, filename, release.sha256, release.size.toLocaleString('en-US')]) assert.ok(text.includes(value), value);
@@ -163,7 +164,7 @@ test('当前摘要、指南和更新源说明键盘确认、批量交付及工�
   assert.match(page, /改名后仍归原批次/);
   assert.match(page, /合并.*沿用保留项目的工作目录/);
   assert.match(page, /完整安装包.*原安装目录/);
-  assert.match(page, /查看 54 个历史安装包/);
+  assert.match(page, /查看 55 个历史安装包/);
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261123-r1.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r2.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r1.exe'));
