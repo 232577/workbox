@@ -29,6 +29,7 @@ if($startLinks.Count -ne 1) { throw 'Expected one user Start link' }
 $desktopLink = Join-Path $desktop $linkName
 $startLink = $startLinks[0].FullName
 $wsh = New-Object -ComObject WScript.Shell
+$linkViolations = @()
 foreach($link in @($desktopLink,$startLink)){
   if(-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw 'Missing shortcut' }
   $l = $wsh.CreateShortcut($link)
@@ -41,8 +42,15 @@ foreach($link in @($desktopLink,$startLink)){
   $argsEmpty = [string]::IsNullOrWhiteSpace([string]$l.Arguments)
   $which = if($link -eq $desktopLink){'Desktop'}else{'Start'}
   Write-Host "$which shortcut: exact_target=$targetOK exact_working_directory=$workDirOK no_arguments=$argsEmpty"
-  if(-not ($targetOK -and $workDirOK -and $argsEmpty)) { throw "$which shortcut failed the installed path and argument contract" }
+  if(-not ($targetOK -and $workDirOK -and $argsEmpty)) {
+    $profile = [Environment]::GetFolderPath('UserProfile')
+    $report = [ordered]@{ kind=$which; expected=$app; target=[string]$l.TargetPath; workdir=[string]$l.WorkingDirectory; linkSize=(Get-Item -LiteralPath $link).Length }
+    $sanitized = ($report | ConvertTo-Json -Compress).Replace($profile.Replace('\','\\'), '<runner-profile>')
+    Write-Host $sanitized
+    $linkViolations += $which
+  }
 }
+if($linkViolations.Count){throw ('Shortcut contract failed: ' + ($linkViolations -join ', '))}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 function Get-ExactAppPids {
   @(Get-Process -Name WorkBox -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app } | ForEach-Object Id)
