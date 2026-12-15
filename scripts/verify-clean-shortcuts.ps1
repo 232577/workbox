@@ -127,11 +127,14 @@ function Invoke-Button([string]$accessible,[string]$fallback) {
 if(@(Get-ExactAppPids).Count) {throw 'Silent Setup unexpectedly launched WorkBox'}
 Start-Process -FilePath $desktopLink
 $null = Wait-Element '欢迎使用 WorkBox · 首次设置'
-$null = Wait-Element '第 1 步，共 3 步 · 选择保存位置'
+$null = Wait-Element '项目工作根目录'
+$null = Wait-Element 'ZIP 归档根目录'
 Invoke-Button '首次设置下一步' '下一步'
-$null = Wait-Element '第 2 步，共 3 步 · 选择工作模式'
+$null = Wait-Element '通用模式（推荐）'
+$null = Wait-Element '自动交付模式'
 Invoke-Button '首次设置下一步' '下一步'
-$null = Wait-Element '第 3 步，共 3 步 · 开始使用'
+$null = Wait-Element '首次设置确认摘要'
+$null = Wait-Element '完成首次设置'
 Invoke-Button '完成首次设置' '完成设置'
 $deadline = [DateTime]::UtcNow.AddSeconds(10)
 while((Find-Element '欢迎使用 WorkBox · 首次设置') -and [DateTime]::UtcNow -lt $deadline){Start-Sleep -Milliseconds 300}
