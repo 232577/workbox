@@ -32,7 +32,16 @@ $wsh = New-Object -ComObject WScript.Shell
 foreach($link in @($desktopLink,$startLink)){
   if(-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw 'Missing shortcut' }
   $l = $wsh.CreateShortcut($link)
-  if($l.TargetPath -ne $app -or $l.WorkingDirectory -ne $target -or $l.Arguments) { throw 'Unexpected shortcut target, work dir or arguments' }
+  function Normalize-LinkPath([string]$p) {
+    if([string]::IsNullOrWhiteSpace($p)){return ''}
+    return [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($p)).TrimEnd('\')
+  }
+  $targetOK = (Normalize-LinkPath $l.TargetPath) -eq (Normalize-LinkPath $app)
+  $workDirOK = (Normalize-LinkPath $l.WorkingDirectory) -eq (Normalize-LinkPath $target)
+  $argsEmpty = [string]::IsNullOrWhiteSpace([string]$l.Arguments)
+  $which = if($link -eq $desktopLink){'Desktop'}else{'Start'}
+  Write-Host "$which shortcut: exact_target=$targetOK exact_working_directory=$workDirOK no_arguments=$argsEmpty"
+  if(-not ($targetOK -and $workDirOK -and $argsEmpty)) { throw "$which shortcut failed the installed path and argument contract" }
 }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 function Get-ExactAppPids {
