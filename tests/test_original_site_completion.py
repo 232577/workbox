@@ -187,6 +187,61 @@ def test_delayed_or_same_time_conflict_cannot_invert_verified_transitions(linked
         assert rows(svc)[pid]['website_completed'] is expected
 
 
+@pytest.mark.parametrize('first, other', [
+    ('site-local:2026-12-09 06:00:00', '2026-12-10T07:00:00.000000+00:00'),
+    ('2026-12-09T06:00:00.000000+00:00', 'site-local:2026-12-10 07:00:00'),
+])
+@pytest.mark.parametrize('initial, opposite', [(Stage.READY, Stage.COMPLETED), (Stage.COMPLETED, Stage.RETURNED)])
+def test_unrelated_clocks_cannot_change_verified_state(linked, first, other, initial, opposite):
+    svc, account, task, pid = linked
+    original = observed(task, initial, website_observed_at=first)
+    conflict = observed(task, opposite, website_observed_at=other)
+    svc.sync_personal_site_snapshot(Snapshot(account, (original,)))
+    assert svc.sync_personal_site_snapshot(Snapshot(account, (conflict,))) == 0
+    assert rows(svc)[pid]['website_completed'] is (initial is Stage.COMPLETED)
+
+
+def test_site_clock_controls_counts_delivery_and_reopen_but_leaves_legacy_columns_empty(linked):
+    svc, account, task, pid = linked
+    before = receipts(svc)
+    complete = observed(task, website_observed_at='site-local:2026-12-09 06:00:00')
+    active = observed(task, Stage.RETURNED, website_observed_at='site-local:2026-12-09 07:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (complete,)))
+    svc = DesktopService(svc.db.path)
+    with svc.db.connect() as con:
+        assert tuple(con.execute('''SELECT website_completed_revision, website_observed_at
+            FROM original_site_bindings WHERE project_id=?''', (pid,)).fetchone()) == ('', '')
+    for early in ('site-local:2026-12-09 05:00:00', complete.website_observed_at):
+        svc.sync_personal_site_snapshot(Snapshot(account, (replace(active, website_observed_at=early),)))
+    assert rows(svc)[pid]['website_completed']
+    assert svc.db.count_pending_projects() == 0
+    assert not collect_pending_project_names(svc.db)['project_names']
+    assert svc.db.start_copied_projects((pid,)) == ()
+    with pytest.raises(ValueError, match='原站已完成'):
+        svc.confirm_delivery(pid, confirmed=True)
+    with pytest.raises(ValueError, match='原站已完成'):
+        svc.confirm_project_deliveries([pid], confirmed=True)
+    svc.sync_personal_site_snapshot(Snapshot(account, (active,)))
+    svc.sync_personal_site_snapshot(Snapshot(account, (complete,)))
+    assert svc.db.count_pending_projects() == 1
+    assert svc.db.start_copied_projects((pid,)) == (pid,)
+    assert receipts(svc) == before
+
+
+def test_legacy_binding_changes_invalidate_site_clock_even_after_an_aba(linked):
+    svc, account, task, pid = linked
+    complete = observed(task, website_observed_at='site-local:2026-12-09 06:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (complete,)))
+    assert rows(svc)[pid]['website_completed']
+    # Simulate an older writer changing the binding, then returning to identical display fields.
+    with svc.db.connect() as con:
+        con.execute('UPDATE original_site_bindings SET revision=? WHERE project_id=?', ('other', pid))
+        con.execute('UPDATE original_site_bindings SET revision=? WHERE project_id=?', (task.revision, pid))
+    svc = DesktopService(svc.db.path)
+    assert not rows(svc)[pid]['website_completed']
+    assert svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.RETURNED),))) == 1
+
+
 def test_first_verified_import_orders_late_completion_even_across_restart(tmp_path):
     path = tmp_path / 'workbox.db'
     svc = DesktopService(path)

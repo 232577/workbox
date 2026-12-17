@@ -4,9 +4,10 @@ from dataclasses import dataclass
 from re import fullmatch
 from uuid import uuid4
 
+from workbox.projects.database import SITE_OPERATION_SQL
 from workbox.projects.project_names import original_batch_copy_names, original_site_name_match
 from workbox.projects.site_task_import import create_site_task_project, import_site_tasks, source_project_links
-from workbox.team_delivery.contracts import Account, MATERIAL_PREPARATION_STAGES, Stage, Task
+from workbox.team_delivery.contracts import Account, MATERIAL_PREPARATION_STAGES, SITE_LOCAL_CLOCK_PREFIX, Stage, Task
 from workbox.team_delivery.site_attempt import site_account
 
 
@@ -311,8 +312,8 @@ class OriginalSiteProjects:
         with self.db.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             existing = {row['task_id']: row for row in connection.execute(
-                '''SELECT b.*, a.active_project_id FROM original_site_bindings b
-                   LEFT JOIN original_site_active_projects a ON a.project_id=b.project_id
+                f'''SELECT b.*, o.active_project_id, {SITE_OPERATION_SQL} AS site_clock FROM original_site_bindings b
+                   LEFT JOIN original_site_active_projects o ON o.project_id=b.project_id
                    WHERE b.account_username=?''', (username,)
             )}
             for task_id, row in existing.items():
@@ -338,24 +339,30 @@ class OriginalSiteProjects:
                     continue
                 # A newer, verified active rename keeps the same account/task binding.
                 # A renamed completion or reopen still cannot change completion evidence.
-                active_rename = (row is not None and not row['website_completed_revision']
+                previous = (row['site_clock'] or row['website_observed_at']) if row else ''
+                completed = row and (row['website_completed_revision'] or (
+                    row['site_clock'] and row['stage'] == Stage.COMPLETED.value))
+                active_rename = (row is not None and not completed
                                  and bool(task.website_observed_at)
                                  and task.stage in MATERIAL_PREPARATION_STAGES)
                 verified = (task.website_verified_revision == task.revision
                             and (row is None or (row['active_project_id'] is not None
                                                 and (row['title'] == task.title or active_rename))))
                 if verified and not task.website_observed_at and (
-                        task.stage is not Stage.COMPLETED or (row and row['website_observed_at'])):
+                        task.stage is not Stage.COMPLETED or previous):
                     continue  # Unordered completion cannot replace an ordered website observation.
-                if row and row['website_completed_revision'] and not row['website_observed_at']:
+                if completed and not previous:
                     # Neither a new phase nor an old timestamp can safely anchor an unordered completion.
                     continue
-                if (row and verified and row['website_observed_at'] and
-                        (task.website_observed_at < row['website_observed_at'] or
-                         (task.website_observed_at == row['website_observed_at'] and
-                          (task.stage.value, task.revision, task.title) != (row['stage'], row['revision'], row['title'])))):
-                    continue  # A delayed observation cannot invert a newer verified transition.
-                if row and (row['website_observed_at'] or row['website_completed_revision']) and not (verified and (
+                current = task.website_observed_at
+                site_clock = current.startswith(SITE_LOCAL_CLOCK_PREFIX)
+                if verified and previous:
+                    if site_clock != bool(row['site_clock']):
+                        continue  # No reliable order between a site wall clock and UTC.
+                    if current < previous or (current == previous and
+                            (task.stage.value, task.revision, task.title) != (row['stage'], row['revision'], row['title'])):
+                        continue  # A delayed observation cannot invert a newer verified transition.
+                if (previous or completed) and not (verified and (
                         task.stage is Stage.COMPLETED or task.stage in MATERIAL_PREPARATION_STAGES)):
                     # An omitted, unchecked or renamed record cannot retract verified completion.
                     continue
@@ -375,7 +382,16 @@ class OriginalSiteProjects:
                         '''UPDATE original_site_bindings SET source_intake_alias=?
                            WHERE account_username=? AND task_id=? AND source_intake_alias!=?''',
                         (intake_alias, username, task_id, intake_alias)).rowcount)
-                if verified:
+                if verified and site_clock:
+                    if current != previous:
+                        active_id = row['active_project_id'] if row else project_id
+                        connection.execute('''INSERT OR REPLACE INTO original_site_operation_clock
+                            (task_id,project_id,active_project_id,account_username,title,revision,stage,round,
+                             return_revision,observed_at)
+                            SELECT task_id,project_id,?,account_username,title,revision,stage,round,return_revision,?
+                            FROM original_site_bindings WHERE project_id=?''', (active_id, current, project_id))
+                        observed_change = 1
+                elif verified:
                     marker = task.revision if task.stage is Stage.COMPLETED else ''
                     marker_change = connection.execute('''UPDATE original_site_bindings
                         SET website_completed_revision=?, website_observed_at=? WHERE project_id=?
