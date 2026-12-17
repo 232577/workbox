@@ -4,11 +4,11 @@ import { readFile } from 'node:fs/promises';
 import { documents } from './public-documents.test-helper.mjs';
 import { handleRequest, release, releaseAssets, releases } from './worker.mjs';
 
-const source = '46bc52d59d5f11823a14ea99c529d151e7c960ca';
-const tag = 'v1.0.0.20261214.1';
-const filename = 'WorkBox-1.0.0-Setup-x64-20261214-r1.exe';
-const size = 135535374;
-const sha256 = 'c0c192f1e45f6ed0d23d16d841420b1d55be756df02e030a89383c068bfcf9f6';
+const source = '6bdc4cfb4ee3110bce0f37c29c65d49300237a47';
+const tag = 'v1.0.0.20261217.1';
+const filename = 'WorkBox-1.0.0-Setup-x64-20261217-r1.exe';
+const size = 135525624;
+const sha256 = 'ebc78f021fb495f1eab5f4d73b1d6f682040243de1519ced3517296560b15edb';
 
 const expectedDeltas = [
   {
@@ -78,7 +78,7 @@ test('首页、指南及发布说明的下载入口和校验值绑定同一个�
   assert.equal(release.sha256, sha256);
   assert.equal(release.version, '1.0.0');
   assert.equal(release.edition, '正式安装版');
-  assert.equal(release.date, '2026-12-14');
+  assert.equal(release.date, '2026-12-17');
   assert.notEqual(release.sha256, releases[1].sha256, '新安装包不能复用旧摘要');
   const home = documents['/index.html'];
   assert.equal([...home.matchAll(/class="[^\"]*download-link[^\"]*" href="([^"#]+)"/g)]
@@ -93,7 +93,7 @@ test('首页、指南及发布说明的下载入口和校验值绑定同一个�
   assert.equal(readme.match(/<summary>([^<]+) 安装包与校验信息<\/summary>/)?.[1], `${release.date} r${revision}`);
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const currentNotes = notes.replaceAll('\r\n', '\n').split('\n---\n')[0];
-  assert.ok(currentNotes.includes('7c9abb8df990a389d156034a2520b7855b1a7727510155463d23b674e2b7d375'));
+  assert.ok(currentNotes.includes('f1dd58bc21689619859922a3fdd963a8bc16cb42b843abcc46bbff48f9faad64'));
   assert.ok(notes.includes('8098fbb8fb7c5808c4b8890349ca1e77c3ef555d4b6bcc6c898c0c7df104a557'));
   assert.ok(notes.includes('3ebfb581818f485f59d341827caebd1b709fba37c1398ff4ee7d0587accb8f84'));
   for (const text of [readme, currentNotes]) {
@@ -164,7 +164,7 @@ test('当前摘要、指南和更新源说明键盘确认、批量交付及工�
   assert.match(page, /改名后仍归原批次/);
   assert.match(page, /合并.*沿用保留项目的工作目录/);
   assert.match(page, /完整安装包.*原安装目录/);
-  assert.match(page, /查看 55 个历史安装包/);
+  assert.match(page, /查看 56 个历史安装包/);
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261123-r1.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r2.exe'));
   assert.ok(page.includes('/download/WorkBox-1.0.0-Setup-x64-20261120-r1.exe'));
