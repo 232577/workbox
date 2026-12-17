@@ -18,11 +18,12 @@ STATUSES = ("待开发", "开发中", "待交付", "已交付")
 DELIVERY_TIMEZONE = timezone(timedelta(hours=8))
 # Keep local-clock evidence out of the legacy UTC ordering/marker columns. A
 # downgraded client must still be able to accept a fresh absolute observation.
-SITE_OPERATION_SQL = """(SELECT c.observed_at FROM original_site_operation_clock c
-    WHERE c.task_id=o.task_id AND c.project_id=o.project_id AND c.active_project_id=o.active_project_id
+SITE_OPERATION_MATCH_SQL = """c.task_id=o.task_id AND c.project_id=o.project_id
       AND c.account_username=o.account_username AND c.title=o.title AND c.revision=o.revision
       AND c.stage=o.stage AND c.round=o.round AND c.return_revision=o.return_revision
-      AND o.website_observed_at='' AND o.website_completed_revision='')"""
+      AND o.website_observed_at='' AND o.website_completed_revision=''"""
+SITE_OPERATION_SQL = f"""(SELECT c.observed_at FROM original_site_operation_clock c
+    WHERE c.active_project_id=o.active_project_id AND {SITE_OPERATION_MATCH_SQL})"""
 # Always join the unique active project as o. No binding or a stale revision is not a completion.
 WEBSITE_COMPLETED_SQL = f"""((o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
                              AND o.website_completed_revision=o.revision)
@@ -384,6 +385,18 @@ class Database:
                      IS NOT (NEW.account_username, NEW.task_id, NEW.project_id, NEW.title, NEW.revision, NEW.stage,
                              NEW.round, NEW.return_revision, NEW.website_completed_revision, NEW.website_observed_at)
                          OR (NEW.available=1 AND project_id!=NEW.project_id));
+                END''')
+            # An explicitly confirmed merge can change the canonical project
+            # without changing the remote task. Carry only the surviving unique
+            # binding, in the merge transaction, even for a downgraded writer.
+            connection.execute(f'''CREATE TRIGGER IF NOT EXISTS original_site_clock_merge
+                AFTER INSERT ON project_merges
+                BEGIN
+                    UPDATE original_site_operation_clock SET active_project_id=NEW.target_id
+                    WHERE active_project_id=NEW.source_id AND project_id IN (
+                        SELECT c.project_id FROM original_site_active_projects o
+                        JOIN original_site_operation_clock c ON {SITE_OPERATION_MATCH_SQL}
+                        WHERE o.active_project_id=NEW.target_id);
                 END''')
             self._migrate_delivery_events(connection)
             self._migrate_project_type_presets(connection)
