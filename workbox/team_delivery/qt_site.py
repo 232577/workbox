@@ -20,7 +20,9 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 from shiboken6 import delete
 
-from workbox.team_delivery.contracts import Account, ActionUncertain, GatewayError, Snapshot, Stage, Task
+from workbox.team_delivery.contracts import (
+    Account, ActionUncertain, GatewayError, SITE_LOCAL_CLOCK_PREFIX, Snapshot, Stage, Task,
+)
 from workbox.team_delivery.qt_site_login_script import SAVED_LOGIN
 from workbox.team_delivery.qt_site_script import OBSERVE, OPERATE
 
@@ -65,11 +67,13 @@ def _metadata_text(value):
     return text if len(text) <= 200 and text.isprintable() else ''
 
 
-def _site_timestamp(value):
+def _site_timestamp(value, *, explicit_operation=False):
     try:
         moment = datetime.fromisoformat(value)
         if moment.tzinfo is not None:
             return moment.astimezone(timezone.utc).isoformat(timespec='microseconds')
+        if explicit_operation and value == moment.isoformat(sep=' ', timespec='seconds'):
+            return SITE_LOCAL_CLOCK_PREFIX + value
     except (TypeError, ValueError, OverflowError):
         pass
     return ''
@@ -760,13 +764,18 @@ class QtSiteGateway:
                 isinstance(row.get('ownerAccount'), str) and
                 _normalized(row['ownerAccount']) == _normalized(account.username) for row in rows)):
             def observation_time(task, row):
-                # The comparable revision timestamp may have a legacy fallback, not completion evidence.
-                stamp = row.get('completionObservedAt') if task.stage is Stage.COMPLETED else row['updated']
-                return _site_timestamp(stamp)
+                completion = row.get('completionObservedAt')
+                stamp = completion if task.stage is Stage.COMPLETED else row['updated']
+                # OPERATE's two fallback paths never populate both fields. Only an
+                # explicit, nonempty lastOperatedAt can prove a site-local timestamp.
+                explicit = (row.get('timestampUnavailable') is False and
+                            bool(completion) and completion == row['updated'])
+                return _site_timestamp(stamp, explicit_operation=explicit)
 
             tasks = tuple(replace(task, website_verified_revision=task.revision, website_observed_at=stamp)
                           if task.stage is not Stage.UNKNOWN and ((stamp := observation_time(task, row)) or (
-                              task.stage is Stage.COMPLETED and row.get('timestampUnavailable') is True))
+                              task.stage is Stage.COMPLETED and row.get('timestampUnavailable') is True
+                              and row.get('completionObservedAt') == row['updated'] == ''))
                           else task for row, task in zip(rows, tasks))
         return Snapshot(account, tasks)
 

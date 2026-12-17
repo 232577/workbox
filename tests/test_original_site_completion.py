@@ -187,6 +187,124 @@ def test_delayed_or_same_time_conflict_cannot_invert_verified_transitions(linked
         assert rows(svc)[pid]['website_completed'] is expected
 
 
+@pytest.mark.parametrize('first, other', [
+    ('site-local:2026-12-09 06:00:00', '2026-12-10T07:00:00.000000+00:00'),
+    ('2026-12-09T06:00:00.000000+00:00', 'site-local:2026-12-10 07:00:00'),
+])
+@pytest.mark.parametrize('initial, opposite', [(Stage.READY, Stage.COMPLETED), (Stage.COMPLETED, Stage.RETURNED)])
+def test_unrelated_clocks_cannot_change_verified_state(linked, first, other, initial, opposite):
+    svc, account, task, pid = linked
+    original = observed(task, initial, website_observed_at=first)
+    conflict = observed(task, opposite, website_observed_at=other)
+    svc.sync_personal_site_snapshot(Snapshot(account, (original,)))
+    assert svc.sync_personal_site_snapshot(Snapshot(account, (conflict,))) == 0
+    assert rows(svc)[pid]['website_completed'] is (initial is Stage.COMPLETED)
+
+
+def test_site_clock_controls_counts_delivery_and_reopen_but_leaves_legacy_columns_empty(linked):
+    svc, account, task, pid = linked
+    before = receipts(svc)
+    complete = observed(task, website_observed_at='site-local:2026-12-09 06:00:00')
+    active = observed(task, Stage.RETURNED, website_observed_at='site-local:2026-12-09 07:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (complete,)))
+    svc = DesktopService(svc.db.path)
+    with svc.db.connect() as con:
+        assert tuple(con.execute('''SELECT website_completed_revision, website_observed_at
+            FROM original_site_bindings WHERE project_id=?''', (pid,)).fetchone()) == ('', '')
+    for early in ('site-local:2026-12-09 05:00:00', complete.website_observed_at):
+        svc.sync_personal_site_snapshot(Snapshot(account, (replace(active, website_observed_at=early),)))
+    assert rows(svc)[pid]['website_completed']
+    assert svc.db.count_pending_projects() == 0
+    assert not collect_pending_project_names(svc.db)['project_names']
+    assert svc.db.start_copied_projects((pid,)) == ()
+    with pytest.raises(ValueError, match='原站已完成'):
+        svc.confirm_delivery(pid, confirmed=True)
+    with pytest.raises(ValueError, match='原站已完成'):
+        svc.confirm_project_deliveries([pid], confirmed=True)
+    svc.sync_personal_site_snapshot(Snapshot(account, (active,)))
+    svc.sync_personal_site_snapshot(Snapshot(account, (complete,)))
+    assert svc.db.count_pending_projects() == 1
+    assert svc.db.start_copied_projects((pid,)) == (pid,)
+    assert receipts(svc) == before
+
+
+def test_legacy_binding_changes_invalidate_site_clock_even_after_an_aba(linked):
+    svc, account, task, pid = linked
+    complete = observed(task, website_observed_at='site-local:2026-12-09 06:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (complete,)))
+    assert rows(svc)[pid]['website_completed']
+    # Simulate an older writer changing the binding, then returning to identical display fields.
+    with svc.db.connect() as con:
+        con.execute('UPDATE original_site_bindings SET revision=? WHERE project_id=?', ('other', pid))
+        con.execute('UPDATE original_site_bindings SET revision=? WHERE project_id=?', (task.revision, pid))
+    svc = DesktopService(svc.db.path)
+    assert not rows(svc)[pid]['website_completed']
+    assert svc.sync_personal_site_snapshot(Snapshot(account, (observed(task, Stage.RETURNED),))) == 1
+
+
+@pytest.mark.parametrize('operation', ['catalog', 'native'])
+def test_verified_site_clock_follows_unique_merged_project_without_repoll(linked, operation):
+    svc, account, task, source = linked
+    target, = svc.capture_message('匿名保留项目', '保留批次')['project_ids']
+    before = receipts(svc)
+    completed = observed(task, website_observed_at='site-local:2026-12-09 06:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (completed,)))
+    assert rows(svc)[source]['website_completed']
+    plan = svc.preview_project_rename(source, '匿名保留项目')
+    assert plan['kind'] == 'merge'
+    if operation == 'native':
+        svc.rename_project(source, '匿名保留项目', expected_token=plan['token'],
+                           merge_target_id=target, confirmed_merge=True)
+    else:
+        with svc.db.connect() as con:
+            for commit in (False, True):
+                con.execute('BEGIN IMMEDIATE')
+                svc.db._merge_project_records(con, source, target, operation_id='anonymous-merge',
+                                              result_status=plan['result_status'], snapshot={})
+                assert con.execute('SELECT active_project_id FROM original_site_operation_clock').fetchone()[0] == target
+                if not commit:
+                    con.rollback()
+                    assert rows(svc)[source]['website_completed']
+    # The unchanged remote snapshot may be deduplicated indefinitely.
+    assert rows(svc)[target]['website_completed']
+    svc = DesktopService(svc.db.path)
+    assert set(rows(svc)) == {target}
+    assert svc.db.count_pending_projects() == 0
+    assert svc.db.start_copied_projects((target,)) == ()
+    with pytest.raises(ValueError, match='原站已完成'):
+        svc.confirm_delivery(target, confirmed=True)
+    with pytest.raises(ValueError, match='原站已完成'):
+        svc.confirm_project_deliveries([target], confirmed=True)
+    stale = observed(task, Stage.RETURNED, website_observed_at='site-local:2026-12-09 05:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (stale,)))
+    assert rows(svc)[target]['website_completed']
+    reopened = replace(stale, website_observed_at='site-local:2026-12-09 07:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (reopened,)))
+    assert OriginalSiteProjects(svc.db, svc.workspaces).binding_for_task(account, reopened) == target
+    assert not rows(svc)[target]['website_completed']
+    assert svc.db.count_pending_projects() == 1
+    assert receipts(svc) == before
+
+
+@pytest.mark.parametrize('conflict', ['link', 'task_id', 'account_username', 'revision'])
+def test_merge_does_not_move_ambiguous_or_unrelated_clock(linked, conflict):
+    svc, account, task, source = linked
+    target, = svc.capture_message('匿名保留项目', '保留批次')['project_ids']
+    completed = observed(task, website_observed_at='site-local:2026-12-09 06:00:00')
+    svc.sync_personal_site_snapshot(Snapshot(account, (completed,)))
+    with svc.db.connect() as con:
+        # Exercise the trigger even if an older writer bypasses the current merge preflight.
+        if conflict == 'link':
+            con.execute('INSERT INTO site_task_project_links VALUES (?,?)', ('foreign', target))
+        else:
+            con.execute(f'UPDATE original_site_operation_clock SET {conflict}=?', ('foreign',))
+        con.execute('INSERT INTO project_merges(source_id,target_id,operation_id,snapshot_json) VALUES (?,?,?,?)',
+                    (source, target, 'anonymous-merge', '{}'))
+        assert not con.execute('SELECT 1 FROM original_site_operation_clock WHERE active_project_id=?',
+                               (target,)).fetchone()
+    assert not rows(svc)[target]['website_completed']
+
+
 def test_first_verified_import_orders_late_completion_even_across_restart(tmp_path):
     path = tmp_path / 'workbox.db'
     svc = DesktopService(path)

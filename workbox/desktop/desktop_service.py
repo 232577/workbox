@@ -1199,9 +1199,9 @@ class DesktopService(WorkBox):
         selection = tuple(pid for pid in project_ids if type(pid) is int and pid > 0)
         if selection:
             with self.db.connect() as connection:
-                if any(connection.execute('''SELECT 1 FROM original_site_active_projects o
+                if any(connection.execute(f'''SELECT 1 FROM original_site_active_projects o
                         JOIN projects p ON p.id=o.active_project_id WHERE o.active_project_id=?
-                        AND o.website_completed_revision != '' AND o.website_completed_revision=o.revision
+                        AND {WEBSITE_COMPLETED_SQL}
                         AND p.status!='已交付' ''', (pid,)).fetchone() for pid in selection):
                     raise ValueError('原站已完成；不能作为新的本机交付重复办理。')
 

@@ -417,6 +417,59 @@ def test_malformed_operation_time_cannot_verify_completion(site, tmp_path, opera
     assert not writes(history)
 
 
+def test_explicit_site_clock_recovers_both_lanes_without_changing_revision(site, tmp_path):
+    from pathlib import Path
+    from workbox.desktop.desktop_service import DesktopService
+    from workbox.projects.database import project_display_status
+    from workbox.projects.original_site import OriginalSiteProjects
+
+    _, gateway, worker = open_site(site)
+    rows, history = site[4:6]
+    rows[0]['name'], rows[1]['name'] = '匿名本地待交付', '匿名本地待开发'
+    service = DesktopService(tmp_path / 'workbox.db')
+    original = OriginalSiteProjects(service.db, service.workspaces)
+    pending = execute(worker, gateway.poll_snapshot)
+    service.sync_personal_site_snapshot(pending)
+    ids = [original.binding_for_task(pending.account, task) for task in pending.tasks]
+    assert len(ids) == 2 and None not in ids and ids[0] != ids[1]
+    file = Path(service.workspaces.get_workspace(ids[0])['path']) / '匿名材料.txt'
+    file.write_bytes(b'anonymous')
+    service.set_status(ids[0], '待交付')
+
+    def statuses():
+        return [project_display_status(service.get_project(pid)) for pid in ids]
+
+    stamp = '2026-11-26 06:00:00'
+    rows[0].update(matStatus='已完成', updatedAt=stamp)
+    rows[1].update(matStatus='材料完成', updatedAt=stamp)
+    rows[2].update(matStatus='已完成', lastOperatedAt=stamp)
+    for invalid in ('', '2026-02-30 06:00:00', '2026-11-26T06:00:00', '2026-11-26 06:00:00.0', None):
+        for row in rows[:2]:
+            row['lastOperatedAt'] = invalid
+        previous = execute(worker, gateway.poll_snapshot)
+        assert not any(task.website_verified_revision for task in previous.tasks)
+        service.sync_personal_site_snapshot(previous)
+        assert statuses() == ['待交付', '待开发']
+
+    for row in rows[:2]:
+        row['lastOperatedAt'] = stamp
+    confirmed = execute(worker, gateway.poll_snapshot)
+    # A real operation can match the old updatedAt fallback, even in the digest.
+    assert confirmed.tasks == previous.tasks and confirmed != previous
+    assert all(t.website_verified_revision == t.revision for t in confirmed.tasks)
+    assert service.sync_personal_site_snapshot(confirmed) == 2
+    assert service.sync_personal_site_snapshot(confirmed) == 0
+    service = DesktopService(tmp_path / 'workbox.db')
+    assert statuses() == ['网页已完成', '网页已完成']
+    assert [service.get_project(pid)['status'] for pid in ids] == ['待交付', '待开发']
+    assert service.db.count_pending_projects() == 0
+    assert file.read_bytes() == b'anonymous'
+    with service.db.connect() as connection:
+        for table in ('delivery_events', 'original_site_deliveries', 'zips'):
+            assert connection.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0
+    assert not writes(history)
+
+
 def test_untimed_completion_applies_only_to_the_bound_account_in_qt(site, tmp_path):
 
     from workbox.desktop.desktop_service import DesktopService

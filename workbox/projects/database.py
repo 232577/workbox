@@ -16,9 +16,18 @@ from workbox.projects.project_names import project_name_key
 
 STATUSES = ("待开发", "开发中", "待交付", "已交付")
 DELIVERY_TIMEZONE = timezone(timedelta(hours=8))
+# Keep local-clock evidence out of the legacy UTC ordering/marker columns. A
+# downgraded client must still be able to accept a fresh absolute observation.
+SITE_OPERATION_MATCH_SQL = """c.task_id=o.task_id AND c.project_id=o.project_id
+      AND c.account_username=o.account_username AND c.title=o.title AND c.revision=o.revision
+      AND c.stage=o.stage AND c.round=o.round AND c.return_revision=o.return_revision
+      AND o.website_observed_at='' AND o.website_completed_revision=''"""
+SITE_OPERATION_SQL = f"""(SELECT c.observed_at FROM original_site_operation_clock c
+    WHERE c.active_project_id=o.active_project_id AND {SITE_OPERATION_MATCH_SQL})"""
 # Always join the unique active project as o. No binding or a stale revision is not a completion.
-WEBSITE_COMPLETED_SQL = """(o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
-                            AND o.website_completed_revision=o.revision)"""
+WEBSITE_COMPLETED_SQL = f"""((o.website_completed_revision IS NOT NULL AND o.website_completed_revision != ''
+                             AND o.website_completed_revision=o.revision)
+                         OR (o.stage='材料完成' AND {SITE_OPERATION_SQL} IS NOT NULL))"""
 LOCAL_EMPTY_DELIVERY_SQL = """(p.status='已交付' AND COALESCE(p.delivered_at,'')=''
     AND COALESCE(p.delivered_zip_id,0)=0 AND EXISTS (
         SELECT 1 FROM local_empty_deliveries e WHERE e.project_id=p.id))"""
@@ -290,6 +299,23 @@ CREATE TABLE IF NOT EXISTS original_site_bindings (
     PRIMARY KEY (account_username,task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_original_site_bindings_task ON original_site_bindings(task_id);
+CREATE TABLE IF NOT EXISTS original_site_operation_clock (
+    task_id TEXT PRIMARY KEY NOT NULL,
+    project_id INTEGER NOT NULL UNIQUE REFERENCES original_site_bindings(project_id) ON DELETE CASCADE,
+    active_project_id INTEGER NOT NULL,
+    account_username TEXT NOT NULL,
+    title TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    return_revision TEXT NOT NULL,
+    observed_at TEXT NOT NULL CHECK(observed_at!='')
+);
+-- INSERT also fires on REPLACE, even with recursive_triggers off.
+CREATE TRIGGER IF NOT EXISTS original_site_clock_new_binding AFTER INSERT ON original_site_bindings
+BEGIN
+    DELETE FROM original_site_operation_clock WHERE task_id=NEW.task_id OR project_id=NEW.project_id;
+END;
 CREATE VIEW IF NOT EXISTS original_site_active_projects AS
     WITH candidates AS (
         SELECT b.*, c.canonical_id AS active_project_id
@@ -348,6 +374,30 @@ class Database:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN website_completed_revision TEXT NOT NULL DEFAULT ''")
             if 'website_observed_at' not in binding_columns:
                 connection.execute("ALTER TABLE original_site_bindings ADD COLUMN website_observed_at TEXT NOT NULL DEFAULT ''")
+            # Also invalidate after an older writer changes the generation and
+            # changes it back. Install only after upgrading pre-observation DBs.
+            connection.execute('''CREATE TRIGGER IF NOT EXISTS original_site_clock_changed_binding
+                AFTER UPDATE ON original_site_bindings
+                BEGIN
+                    DELETE FROM original_site_operation_clock WHERE task_id IN (OLD.task_id, NEW.task_id)
+                    AND ((OLD.account_username, OLD.task_id, OLD.project_id, OLD.title, OLD.revision, OLD.stage,
+                          OLD.round, OLD.return_revision, OLD.website_completed_revision, OLD.website_observed_at)
+                     IS NOT (NEW.account_username, NEW.task_id, NEW.project_id, NEW.title, NEW.revision, NEW.stage,
+                             NEW.round, NEW.return_revision, NEW.website_completed_revision, NEW.website_observed_at)
+                         OR (NEW.available=1 AND project_id!=NEW.project_id));
+                END''')
+            # An explicitly confirmed merge can change the canonical project
+            # without changing the remote task. Carry only the surviving unique
+            # binding, in the merge transaction, even for a downgraded writer.
+            connection.execute(f'''CREATE TRIGGER IF NOT EXISTS original_site_clock_merge
+                AFTER INSERT ON project_merges
+                BEGIN
+                    UPDATE original_site_operation_clock SET active_project_id=NEW.target_id
+                    WHERE active_project_id=NEW.source_id AND project_id IN (
+                        SELECT c.project_id FROM original_site_active_projects o
+                        JOIN original_site_operation_clock c ON {SITE_OPERATION_MATCH_SQL}
+                        WHERE o.active_project_id=NEW.target_id);
+                END''')
             self._migrate_delivery_events(connection)
             self._migrate_project_type_presets(connection)
             self._migrate_default_project_type(connection)
@@ -1746,14 +1796,14 @@ class Database:
             connection.execute('BEGIN IMMEDIATE')
             changed = []
             for pid in ids:
-                result = connection.execute("""UPDATE projects
+                result = connection.execute(f"""UPDATE projects
                     SET status='开发中', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
                     WHERE id=? AND status='待开发' AND delivered_at IS NULL AND delivered_zip_id IS NULL
                     AND NOT EXISTS (SELECT 1 FROM project_details WHERE project_id=? AND archived_at IS NOT NULL)
                     AND NOT EXISTS (SELECT 1 FROM project_deletions WHERE project_id=?)
                     AND NOT EXISTS (SELECT 1 FROM project_change_blocks WHERE project_id=?)
-                    AND NOT EXISTS (SELECT 1 FROM original_site_active_projects
-                        WHERE active_project_id=? AND website_completed_revision != '' AND website_completed_revision=revision)""",
+                    AND NOT EXISTS (SELECT 1 FROM original_site_active_projects o
+                        WHERE o.active_project_id=? AND {WEBSITE_COMPLETED_SQL})""",
                     (pid, pid, pid, pid, pid))
                 if result.rowcount:
                     changed.append(pid)

@@ -15,6 +15,8 @@ class Stage(str, Enum):
 
 
 MATERIAL_PREPARATION_STAGES = (Stage.READY, Stage.WORKING, Stage.RETURNED)
+# A site wall clock has no offset. Never sort it against an absolute UTC instant.
+SITE_LOCAL_CLOCK_PREFIX = 'site-local:'
 
 
 class Outcome(str, Enum):
