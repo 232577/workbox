@@ -1429,7 +1429,8 @@ class CompactPanel(DropSurface, QWidget):
         names = [row.get('copy_name', row['name']) for row in rows]
         if names:
             QApplication.clipboard().setText('\n'.join(names))
-            pending = tuple(row['id'] for row in rows if project_display_status(row) == '待开发')
+            pending = tuple(row['id'] for row in rows
+                            if row['status'] == '待开发' and project_display_status(row) == '待开发')
             if pending:
                 self.copied_pending_projects.emit(pending)
 
@@ -1859,12 +1860,19 @@ class CompactPanel(DropSurface, QWidget):
             if p is not None:
                 visible_status = project_display_status(p)
                 self.project_status_badge.setText(project_display_label(p))
+                self.project_status_badge.setToolTip(
+                    '先按原站任务编号核对。确定要重做时右键选择“作为新项目重做”；不自动开工或重发。'
+                    if p.get('website_ready_review') else '')
                 self.project_status_badge.setProperty('state', visible_status)
                 self.project_status_badge.style().unpolish(self.project_status_badge)
                 self.project_status_badge.style().polish(self.project_status_badge)
                 markers = item.data(PROJECT_BATCH_MARKERS_ROLE) or []
                 codes = [marker.get('code', '') for marker in markers if marker.get('code')]
                 metadata = '类型：' + (p.get('project_type_name') or '未分类')
+                if p.get('local_rework_round'):
+                    metadata += f' · 本机重做第{p["local_rework_round"]}轮（#{pid}）'
+                if p.get('reworked_as_id'):
+                    metadata += f' · 历史原站 #{p["historical_task_id"]} · 已另建 #{p["reworked_as_id"]}'
                 added_date = item.data(PROJECT_ADDED_DATE_ROLE)
                 if added_date:
                     metadata += '  ·  新增：' + added_date
@@ -2137,6 +2145,8 @@ class CompactPanel(DropSurface, QWidget):
                        and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason')))
         delivery.setToolTip('选择归档项目工作文件，或明确指定一个 ZIP 版本；首次交付计入当天统计，补交只保留记录。')
         original_task_id = project.get('original_task_id')
+        if not batch_ids and editable and project.get('website_ready_review') == 1:
+            add(menu, '作为新项目重做…', lambda: self.request_site_rework(project_id))
         if not batch_ids and editable and project['status'] == '开发中' and original_task_id:
             action = add(menu, '补同步开工到这是家',
                          lambda: self.site_start_sync_requested.emit(project_id))
@@ -2145,7 +2155,7 @@ class CompactPanel(DropSurface, QWidget):
                 and project['status'] in ('待开发', '开发中', '待交付')):
             add(menu, '确认无文件交付…', lambda: self.confirm_empty_delivery(project_id))
         if (not batch_ids and editable and project['status'] == '已交付' and original_task_id
-                and not project.get('local_empty_delivery')):
+                and not project.get('local_empty_delivery') and not project.get('website_ready_review')):
             add(menu, '补同步到这是家…',
                 lambda: self.site_delivery_sync_requested.emit(project_id, original_task_id))
         positions = menu._positions_menu = QMenu('ZIP 位置', menu)
@@ -2164,6 +2174,25 @@ class CompactPanel(DropSurface, QWidget):
             if not batch_ids:
                 add(menu, '删除项目…', lambda: self.delete_project(project_id), active)
         return menu
+
+    def request_site_rework(self, project_id):
+        try:
+            token = self.service.preview_site_rework(project_id)
+            text = (f'原站 #{token.task_id} · {token.title}\n本机已交付项目 #{project_id}。\n\n'
+                    '建立独立的新项目和空工作目录？旧项目、归档和工作量保留，不会补发旧材料。')
+            with transient_dialog(QMessageBox(QMessageBox.Question, '作为新项目重做', text,
+                                              QMessageBox.Yes | QMessageBox.No, self)) as dialog:
+                dialog.setTextFormat(Qt.PlainText)
+                dialog.setDefaultButton(QMessageBox.No)
+                dialog.button(QMessageBox.Yes).setText('建立新项目')
+                if dialog.exec() != QMessageBox.Yes:
+                    return
+            new = self.service.create_site_rework(token, confirmed=True)
+        except (ValueError, OSError, KeyError, sqlite3.Error) as error:
+            self.show_notice(str(error))
+            return
+        self.refresh()
+        self.show_notice(f'已建立独立重做项目 #{new}，原项目 #{project_id} 保留。')
 
     def show_project_context_menu(self, project_id, position):
         menu = self.project_context_menu(project_id)

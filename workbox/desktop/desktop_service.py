@@ -14,7 +14,8 @@ from pathlib import Path
 
 from workbox.app import WorkBox
 from workbox.projects.database import (
-    Database, DELIVERY_TIMEZONE, LOCAL_EMPTY_DELIVERY_SQL, STATUSES, WEBSITE_COMPLETED_SQL, project_display_status,
+    Database, DELIVERY_TIMEZONE, LOCAL_EMPTY_DELIVERY_SQL, STATUSES, WEBSITE_COMPLETED_SQL,
+    WEBSITE_READY_REVIEW_SQL, project_display_status,
 )
 from workbox.projects.project_urgency import board_urgency
 from workbox.storage.managed_archive import ManagedArchive
@@ -265,7 +266,8 @@ def _read_original_board_metadata(connection):
             SUM(d.deleted_at IS NULL AND p.status='待交付' AND NOT {WEBSITE_COMPLETED_SQL})
                 OVER batch_rows AS pending_delivery_count,
             SUM(d.deleted_at IS NULL AND p.status!='已交付' AND {WEBSITE_COMPLETED_SQL})
-                OVER batch_rows AS website_completed_count
+                OVER batch_rows AS website_completed_count,
+            SUM(({WEBSITE_READY_REVIEW_SQL})=1) OVER batch_rows AS website_ready_review_count
         FROM original_site_active_projects o
         JOIN projects p ON p.id=o.active_project_id
         LEFT JOIN project_deletions d ON d.project_id=p.id
@@ -285,6 +287,8 @@ def _read_original_board_metadata(connection):
         )
         if row['website_completed_count']:
             progress[batch]['website_completed_count'] = row['website_completed_count']
+        if row['website_ready_review_count']:
+            progress[batch]['website_ready_review_count'] = row['website_ready_review_count']
         if row['local_empty_delivery_count']:
             progress[batch]['local_empty_delivery_count'] = row['local_empty_delivery_count']
     return progress, original_batch_copy_names(rows)
@@ -584,8 +588,10 @@ class DesktopService(WorkBox):
         return self.workspaces.ensure_projects(ids)
 
     @_serialized_storage
-    def sync_personal_site_snapshot(self, snapshot):
+    def sync_personal_site_snapshot(self, snapshot, *, observe=True):
         from workbox.projects.original_site import OriginalSiteProjects
+        if observe:
+            self.db.observe_ready_snapshot(snapshot)
         return OriginalSiteProjects(self.db, self.workspaces).sync(snapshot.account, snapshot.tasks)
 
     @_serialized_storage
@@ -595,6 +601,17 @@ class DesktopService(WorkBox):
         if project_id is None:
             return projects.create_for_selected(account, task, confirmed=True)
         return projects.bind_existing(account, task, project_id, confirmed=True)
+
+    def preview_site_rework(self, project_id):
+        from workbox.projects.site_rework import preview_rework
+        with self.db._ready_lock, self.db.connect() as connection:
+            connection.execute('BEGIN')
+            return preview_rework(connection, project_id, self.db._ready_epoch)
+
+    @_serialized_storage
+    def create_site_rework(self, preview, *, confirmed=False):
+        from workbox.projects.site_rework import create_rework
+        return create_rework(self, preview, confirmed=confirmed)
 
     def get_project(self, project_id):
         result = super().get_project(project_id)
@@ -678,6 +695,11 @@ class DesktopService(WorkBox):
     def file_routing(self, path, *, personal_account=None):
         account = site_account(personal_account) if personal_account else None
         routing = self._file_routing(path, account)
+        if any(row.get('reworked_as_id') for row in routing['candidates']):
+            return dict(candidates=[row for row in routing['candidates']
+                                    if not row.get('reworked_as_id') and (not account or
+                                       row.get('original_account_username') in ('', None, account))],
+                        requires_choice=True, basis='存在同名历史交付；请按原站编号和本机轮次选择新项目。')
         if not account or routing.get('requires_choice'):
             return routing
         candidates = routing['candidates']
@@ -1028,6 +1050,8 @@ class DesktopService(WorkBox):
 
     @_serialized_storage
     def receive_file(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None, personal_account=None):
+        if project_id is not None and self.db.get_project(project_id).get('reworked_as_id'):
+            raise ValueError('这是重做前的历史项目；请明确选择新的本机项目编号。')
         ordinary = Path(path).suffix.casefold() != '.zip'
         routing, failure_status, created = {}, 'failed', {}
         account_options = {'personal_account': personal_account} if personal_account else {}

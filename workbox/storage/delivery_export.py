@@ -140,7 +140,7 @@ def collect_pending_project_names(db, *, cancel_event=None, progress=None):
     with db.connect() as connection:
         connection.execute('PRAGMA query_only=ON')
         connection.execute('BEGIN')
-        projects = [row for row in db.list_projects(status='待开发', connection=connection)
+        projects = [row for row in db.list_projects(connection=connection)
                     if project_display_status(row) == '待开发']
         cancelled(cancel_event)
         protected_roots, protected_files = _protected_paths(connection, db)

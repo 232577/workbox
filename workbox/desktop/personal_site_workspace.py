@@ -42,6 +42,10 @@ class PersonalSiteWorkspace(QObject):
 
     def _observe(self, snapshot):
         previous = self._snapshot
+        # Only the live observation owns this ephemeral proof; a late worker
+        # must never restore it after sign-out or replacement of the account.
+        if self.desktop.service.db.observe_ready_snapshot(snapshot):
+            self.desktop.refresh()
         if snapshot != previous:
             self._superseded.set()
             self._superseded = Event()
@@ -72,7 +76,7 @@ class PersonalSiteWorkspace(QObject):
         def prepare(*, cancel_event, **_):
             if stale.is_set() or cancel_event.is_set():
                 return 0, None, None, False
-            changed = self.desktop.service.sync_personal_site_snapshot(snapshot) if needs_import else 0
+            changed = self.desktop.service.sync_personal_site_snapshot(snapshot, observe=False) if needs_import else 0
             unlinked = self.projects.unlinked_tasks(snapshot.account, snapshot.tasks) if needs_import else None
             for item in self.projects.pending(snapshot.account):
                 if stale.is_set() or cancel_event.is_set():
