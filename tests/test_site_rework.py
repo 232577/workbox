@@ -60,6 +60,14 @@ def test_new_round_is_independent_repeatable_and_non_submitting(prior, clock):
     old_rows, old_report = historical_rows(s, old), s.db.delivery_history()
     token = s.preview_site_rework(old)
     assert s.get_project(old)['website_ready_review'] == 1
+    assert project_display_status(s.get_project(old)) == '已交付'
+    assert not s.project_workbench_snapshot(status='待开发')['projects']
+    assert collect_pending_project_names(s.db)['project_names'] == []
+    assert s.db.count_pending_projects() == 0
+    from workbox.desktop.fluent_views import batch_progress_summary, batch_progress_details
+    marker, = next(p for p in s.project_workbench_snapshot()['projects'] if p['id'] == old)['batch_markers']
+    assert batch_progress_summary(marker) == '待完成0，共1'
+    assert '原站待制作待核对1' in batch_progress_details(marker)
     with pytest.raises(ValueError):
         s.create_site_rework(token)
     with pytest.raises(ValueError):
@@ -89,6 +97,91 @@ def test_new_round_is_independent_repeatable_and_non_submitting(prior, clock):
     restart = DesktopService(s.db.path)
     restart.sync_personal_site_snapshot(snap)
     assert restart.db.counts()['projects'] == 2
+
+
+def test_rework_notice_is_separate_from_pending_and_cancel_is_read_only(prior):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from workbox.desktop.compact_ui import CompactPanel
+    app = QApplication.instance() or QApplication([])
+    s, old, task, _, _ = prior
+    s.sync_personal_site_snapshot(Snapshot(ACCOUNT, (task,)))
+    before = historical_rows(s, old)
+    panel = CompactPanel(s)
+    try:
+        panel.resize(1050, 700)
+        panel.show_project_board()
+        panel.show()
+        app.processEvents()
+        board = panel.project_board
+        assert old in board.lanes['已完成'].project_ids()
+        assert old not in board.lanes['待开发'].project_ids()
+        assert board.rework_notice.isVisible()
+        assert '可重做 1 项' in board.rework_notice.text()
+        assert len(board.rework_menu.actions()) == 1
+        seen = []
+        def answer_no():
+            dialog = QApplication.activeModalWidget()
+            assert isinstance(dialog, QMessageBox)
+            seen.append(dialog.defaultButton() == dialog.button(QMessageBox.No))
+            dialog.button(QMessageBox.No).click()
+        QTimer.singleShot(0, answer_no)
+        board.rework_menu.actions()[0].trigger()
+        assert seen == [True]
+        assert s.db.counts()['projects'] == 1
+        assert historical_rows(s, old) == before
+        assert collect_pending_project_names(s.db)['project_names'] == []
+        def answer_yes():
+            dialog = QApplication.activeModalWidget()
+            assert isinstance(dialog, QMessageBox)
+            dialog.button(QMessageBox.Yes).click()
+        QTimer.singleShot(0, answer_yes)
+        board.rework_menu.actions()[0].trigger()
+        app.processEvents()
+        new = s.get_project(old)['reworked_as_id']
+        assert set(board.lanes['待开发'].project_ids()) == {new}
+        assert old in board.lanes['已完成'].project_ids()
+        assert not board.rework_notice.isVisible()
+        assert collect_pending_project_names(s.db)['project_names'] == [task.title]
+        assert historical_rows(s, old) == before
+    finally:
+        panel.document_pane.shutdown()
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_known_return_round_does_not_offer_unsupported_new_project(prior):
+    from workbox.desktop.toolbox_board import ProjectBoard
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    s, old, task, _, _ = prior
+    returned = replace(task, stage=Stage.RETURNED, revision='returned',
+                       website_verified_revision='returned',
+                       website_observed_at='2026-12-20T09:00:00.000000+00:00')
+    s.sync_personal_site_snapshot(Snapshot(ACCOUNT, (returned,)))
+    # Initial pending import can reject a returned-only task; link the ready first
+    # in that case, then observe a later return and a fresh ready observation.
+    s.sync_personal_site_snapshot(Snapshot(ACCOUNT, (task,)))
+    reversed_return = replace(returned, website_observed_at='2026-12-22T08:00:00.000000+00:00')
+    fresh = replace(task, revision='ready-later', website_verified_revision='ready-later',
+                    website_observed_at='2026-12-22T09:00:00.000000+00:00')
+    s.sync_personal_site_snapshot(Snapshot(ACCOUNT, (reversed_return,)))
+    s.sync_personal_site_snapshot(Snapshot(ACCOUNT, (fresh,)))
+    row = s.get_project(old)
+    assert row['website_ready_review'] != 1
+    assert project_display_status(row) == '已交付'
+    with pytest.raises(ValueError):
+        s.preview_site_rework(old)
+    board = ProjectBoard()
+    try:
+        board.update_projects(s.project_workbench_snapshot()['projects'])
+        assert board.rework_notice.isHidden()
+        assert not board.rework_menu.actions()
+        assert collect_pending_project_names(s.db)['project_names'] == []
+    finally:
+        board.deleteLater()
+        app.processEvents()
 
 
 @pytest.mark.parametrize('clock', ['2026-11-09T12:00:00.000000+00:00','site-local:2026-11-09 17:00:00',''])

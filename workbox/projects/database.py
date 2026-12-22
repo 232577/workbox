@@ -35,7 +35,7 @@ LOCAL_EMPTY_DELIVERY_SQL = """(p.status='已交付' AND COALESCE(p.delivered_at,
 
 
 READY_REVIEW_LABEL = '原站待制作 / 本机曾交付·待核对'
-READY_ORDER_LABEL = '原站待制作 / 交付先后待核对'
+READY_ORDER_LABEL = '原站待制作 / 历史交付待核对'
 
 # A board projection, not delivery authorization. Only the current effective
 # local FILE event with no original-site delivery request qualifies.
@@ -53,8 +53,16 @@ WEBSITE_READY_REVIEW_SQL = f"""CASE WHEN p.status='已交付' AND o.available=1
         AND e.id=(SELECT max(le.id) FROM delivery_events le WHERE le.project_id=p.id)
         AND NOT COALESCE((SELECT a.voided FROM delivery_event_actions a WHERE a.event_id=e.id
                           ORDER BY a.id DESC LIMIT 1),0))
-    THEN ready_review(o.account_username,o.task_id,o.title,o.revision,
-        COALESCE(NULLIF(o.website_observed_at,''),{SITE_OPERATION_SQL}),p.delivered_at)
+    THEN CASE WHEN ready_review(o.account_username,o.task_id,o.title,o.revision,
+        COALESCE(NULLIF(o.website_observed_at,''),{SITE_OPERATION_SQL}),p.delivered_at)=1
+        AND o.return_revision=''
+        AND EXISTS (SELECT 1 FROM site_task_project_links sl WHERE sl.task_id=o.task_id AND sl.project_id=p.id)
+        AND NOT EXISTS (SELECT 1 FROM original_site_bindings b WHERE b.task_id=o.task_id AND b.project_id!=p.id)
+        AND NOT EXISTS (SELECT 1 FROM original_site_reworks rw WHERE rw.old_id=p.id)
+        THEN 1
+        WHEN ready_review(o.account_username,o.task_id,o.title,o.revision,
+            COALESCE(NULLIF(o.website_observed_at,''),{SITE_OPERATION_SQL}),p.delivered_at)!=0
+        THEN 2 ELSE 0 END
     ELSE 0 END"""
 
 
@@ -79,8 +87,6 @@ def _ready_order(proofs, account, task_id, title, revision, observed, delivered)
 
 def project_display_status(project):
     """网页完成是已验证的显示标记，不改写本机状态，也不代表本机已交付。"""
-    if project.get('website_ready_review') == 1:
-        return '待开发'
     if project.get('website_completed') and project['status'] != '已交付':
         return '网页已完成'
     return project['status']
@@ -516,7 +522,7 @@ class Database:
             return connection.execute(f'''SELECT COUNT(*) FROM projects p
                 LEFT JOIN project_details d ON d.project_id=p.id
                 LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
-                WHERE (p.status!='已交付' OR ({WEBSITE_READY_REVIEW_SQL})=1)
+                WHERE p.status!='已交付'
                 AND d.archived_at IS NULL AND NOT {WEBSITE_COMPLETED_SQL}
                 AND NOT EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
                 AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)''').fetchone()[0]

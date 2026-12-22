@@ -879,6 +879,7 @@ class CompactPanel(DropSurface, QWidget):
         self.project_board.delivery_requested.connect(self.deliver_from_board)
         self.project_board.file_drag_requested.connect(self._drag_from_board)
         self.project_board.context_requested.connect(self.show_project_context_menu)
+        self.project_board.rework_requested.connect(self.request_site_rework)
         self.project_board.selection_changed.connect(self.update_actions)
         self.project_board.copy_requested.connect(self.copy_board_project_names)
         self.project_view_stack = QStackedWidget()

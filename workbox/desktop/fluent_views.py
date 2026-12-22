@@ -47,7 +47,7 @@ def _batch_progress_counts(marker):
             and type(review) is int and 0 <= review <= counts[1] - empty
             and counts[0] == counts[1] + counts[2] and counts[3] + website <= counts[2] and empty <= counts[1]):
         total, delivered, undelivered, pending = counts
-        return total, delivered, pending, undelivered - pending - website + review
+        return total, delivered, pending, undelivered - pending - website
     return None
 
 

@@ -5,7 +5,7 @@ from collections import Counter
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -719,6 +719,7 @@ class ProjectBoard(QWidget):
     selection_changed = Signal()
     copy_requested = Signal()
     context_requested = Signal(int, object)
+    rework_requested = Signal(int)
 
     def __init__(self):
         super().__init__()
@@ -733,6 +734,15 @@ class ProjectBoard(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(3)
+        self.rework_notice = QPushButton()
+        self.rework_notice.setObjectName('projectBoardReworkNotice')
+        self.rework_notice.setAccessibleName('可重做项目')
+        self.rework_notice.setToolTip('历史项目仍在已完成。确认另建后才会进入普通待开发。')
+        self.rework_menu = QMenu(self.rework_notice)
+        self.rework_notice.setMenu(self.rework_menu)
+        self.rework_notice.hide()
+        self._rework_entries = ()
+        outer.addWidget(self.rework_notice)
         self.columns = QHBoxLayout()
         self.columns.setSpacing(8)
         outer.addLayout(self.columns, 1)
@@ -801,6 +811,18 @@ class ProjectBoard(QWidget):
 
     def update_projects(self, projects, *, single_selection=False, original_batch_progress=None, batch_key=None):
         self._single_selection = single_selection
+        entries = tuple((p['id'], p['name'], p.get('original_task_id', '')) for p in projects
+                        if p.get('website_ready_review') == 1 and not p.get('archived_at')
+                        and not p.get('deleted_at') and not p.get('block_reason'))
+        if entries != self._rework_entries:
+            self._rework_entries = entries
+            self.rework_menu.clear()
+            for pid, title, task in entries:
+                self.rework_menu.addAction(
+                    f'{title} · 原站 #{task} · 旧项目 #{pid}',
+                    lambda checked=False, selected=pid: self.rework_requested.emit(selected))
+        self.rework_notice.setText(f'可重做 {len(entries)} 项（确认后另建）')
+        self.rework_notice.setVisible(bool(entries))
         duplicates = Counter(_board_project_name(project) for project in projects)
         original_progress = original_batch_progress or {}
         for name, states in _LANES:
