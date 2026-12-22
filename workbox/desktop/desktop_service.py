@@ -902,6 +902,26 @@ class DesktopService(WorkBox):
             raise RuntimeError('项目已建立，工作目录创建失败：' + result['workspace_error'])
         return result
 
+    def _project_zip_copy(self, source, project_id, relative_parent=Path('.'), *, bundle_ids=(),
+                          cancel_event=None, progress=None):
+        """Check the live target and copy under the same DB writer gate as rework."""
+        with self.db.connect() as c:
+            self.db._assert_intake_targets(c, project_id, *bundle_ids)
+        workspace = self.workspaces.get_workspace(project_id) or self.workspaces.ensure_projects([project_id])[0]
+        with self.archive._lock, self.db.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            self.db._assert_intake_targets(c, project_id, *bundle_ids)
+            key = 'group_path' if bundle_ids else 'path'
+            recorded = c.execute('SELECT path,group_path FROM project_workspaces WHERE project_id=?', (project_id,)).fetchone()
+            root = _path(workspace[key])
+            if not recorded or _path(recorded[key]) != root:
+                raise ValueError('工作目录已变化，请重新选择项目。')
+            directory = _path(root / relative_parent)
+            if not directory.is_relative_to(root):
+                raise ValueError('ZIP 收录相对路径超出项目工作目录。')
+            directory.mkdir(parents=True, exist_ok=True)
+            return self._working_zip_copy(source, directory, cancel_event=cancel_event, progress=progress)
+
     def _working_zip_copy(self, source, directory, *, cancel_event=None, progress=None):
         """复制明确归属的 ZIP；同内容复用，同名新内容另放收件版本目录。"""
         from workbox.storage.workspace_manager import _hash_stream, copy_verified
@@ -1050,8 +1070,9 @@ class DesktopService(WorkBox):
 
     @_serialized_storage
     def receive_file(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None, personal_account=None):
-        if project_id is not None and self.db.get_project(project_id).get('reworked_as_id'):
-            raise ValueError('这是重做前的历史项目；请明确选择新的本机项目编号。')
+        if project_id is not None:
+            with self.db.connect() as c:
+                self.db._assert_intake_targets(c, project_id)
         ordinary = Path(path).suffix.casefold() != '.zip'
         routing, failure_status, created = {}, 'failed', {}
         account_options = {'personal_account': personal_account} if personal_account else {}
@@ -1087,8 +1108,7 @@ class DesktopService(WorkBox):
                 working = None
                 if plan['state'] == 'matched':
                     self.ensure_workspaces(plan['project_ids'][0])
-                    workspace = self.workspaces.get_workspace(plan['project_ids'][0])
-                    copied = self._working_zip_copy(source, workspace['group_path'],
+                    copied = self._project_zip_copy(source, plan['project_ids'][0], bundle_ids=plan['project_ids'],
                         cancel_event=cancel_event, progress=progress)
                     working = copied['path']
                 # 合包稳定后按包内全部项目统一关联。
@@ -1127,8 +1147,7 @@ class DesktopService(WorkBox):
                 raise ValueError('文件归属发生变化，请重新选择对应项目。')
             self.ensure_workspaces(project_id)
             if not ordinary:
-                workspace = self.workspaces.get_workspace(project_id)
-                copied = self._working_zip_copy(source, workspace['path'],
+                copied = self._project_zip_copy(source, project_id,
                     cancel_event=cancel_event, progress=progress)
                 working = copied['path']
                 result = self.snapshots.watch_zip(source, project_id)

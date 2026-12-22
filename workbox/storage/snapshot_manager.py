@@ -106,13 +106,14 @@ class SnapshotManager:
         return path
 
     def _assert_project(self, connection, *project_ids):
-        self.db._assert_projects_editable(connection, *project_ids)
+        self.db._assert_intake_targets(connection, *project_ids)
 
     def watch_zip(self, source, project_id=None):
         with self._lock:
             self._assert_storage_ready()
             path = self._source(source)
             with self.db.connect() as connection:
+                connection.execute('BEGIN IMMEDIATE')
                 self._assert_project(connection, project_id)
                 row = connection.execute('SELECT * FROM zip_sources WHERE source_key=?', (self._key(path),)).fetchone()
                 if row:

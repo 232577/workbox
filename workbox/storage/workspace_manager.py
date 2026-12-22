@@ -437,6 +437,8 @@ class WorkspaceManager:
     def import_file(self, source, project_id, *, cancel_event=None, progress=None, routing=None, relative_path=None):
         if type(project_id) is not int or project_id < 1:
             raise ValueError('请先明确选择文件所属项目。')
+        with self.db.connect() as connection:
+            self.db._assert_intake_targets(connection, project_id)
         with self.document_versions.operation(project_id) as versions:
             return self._import_file(source, project_id, cancel_event=cancel_event, progress=progress,
                                      routing=routing, relative_path=relative_path, versions=versions)
@@ -449,11 +451,10 @@ class WorkspaceManager:
         if not source.is_file():
             raise ValueError('请选择本机普通文件，不能收录目录。')
         with self.db.connect() as connection:
-            self.db._assert_projects_editable(connection, project_id)
+            self.db._assert_intake_targets(connection, project_id)
         workspace = self.get_workspace(project_id) or self.ensure_projects([project_id])[0]
         self._assert_workspace_history(workspace)
         directory = _path(workspace['path'])
-        directory.mkdir(parents=True, exist_ok=True)
         relative = Path(relative_path) if relative_path is not None else None
         if relative is not None:
             if (relative.is_absolute() or not relative.parts or '..' in relative.parts
@@ -462,8 +463,6 @@ class WorkspaceManager:
             parent = _path(directory / relative.parent)
             if not parent.is_relative_to(directory):
                 raise ValueError('收录相对路径超出项目工作目录。')
-            parent.mkdir(parents=True, exist_ok=True)
-            _path(parent)
         else:
             parent = directory
         ordinary = source.suffix.casefold() != '.zip'
@@ -481,7 +480,9 @@ class WorkspaceManager:
                     versions.prepare_history(parent / source.name, digest, size)
                 with self.db.connect() as connection:
                     connection.execute('BEGIN IMMEDIATE')
-                    self.db._assert_projects_editable(connection, project_id)
+                    self.db._assert_intake_targets(connection, project_id)
+                    parent.mkdir(parents=True, exist_ok=True)
+                    _path(parent)
                     project_name = connection.execute('SELECT name FROM projects WHERE id=?', (project_id,)).fetchone()[0]
                     def record(file_row, status):
                         decision = routing or {}

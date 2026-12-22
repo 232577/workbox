@@ -1413,6 +1413,9 @@ class Database:
         record = connection.execute('SELECT * FROM zips WHERE id=?', (zip_id,)).fetchone()
         if record is None:
             raise KeyError('ZIP 记录不存在。')
+        if connection.execute('''SELECT 1 FROM zip_project_links l JOIN original_site_reworks r
+                ON r.old_id=l.project_id WHERE l.zip_id=? LIMIT 1''', (zip_id,)).fetchone():
+            raise ValueError('交付包已关联历史重做项目，保留原记录，不能重新关联。')
         state = plan.get('state')
         names, count = plan.get('member_names'), plan.get('declared_count')
         if plan.get('is_bundle') is not True or state not in ('matched', 'needs-review'):
@@ -1434,7 +1437,7 @@ class Database:
                     or sorted(match.get('project_id', -1) for match in matches) != sorted(project_ids)
                     or sorted(match.get('folder_name', '') for match in matches) != sorted(names)):
                 raise ValueError('组合包名称与关联结果不一致，请重新识别。')
-            self._assert_projects_editable(connection, *project_ids)
+            self._assert_intake_targets(connection, *project_ids)
             batch_ids = set()
             for match in matches:
                 project = connection.execute('SELECT name,batch_id FROM projects WHERE id=?', (match['project_id'],)).fetchone()
@@ -1498,7 +1501,7 @@ class Database:
                 raise ValueError('组合包关联多个项目，不能单独改关联；请按组合包整体重新识别。')
             if connection.execute('SELECT 1 FROM zip_bundles WHERE zip_id=? AND declared_count>1', (zip_id,)).fetchone():
                 raise ValueError('组合包声明包含多个项目，不能单独改关联；请按组合包整体重新识别。')
-            self._assert_projects_editable(connection, row['project_id'], project_id)
+            self._assert_intake_targets(connection, row['project_id'], project_id)
             if row["project_id"] == project_id:
                 return
             if connection.execute("SELECT 1 FROM projects WHERE delivered_zip_id=?", (zip_id,)).fetchone():
@@ -1965,6 +1968,14 @@ class Database:
                     values.append(int(urgent))
                 changes.append("updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
                 connection.execute(f'UPDATE projects SET {",".join(changes)} WHERE id IN ({marks})', [*values, *project_ids])
+
+    @staticmethod
+    def _assert_intake_targets(connection, *project_ids):
+        """A superseded processing round is never a destination for new material."""
+        Database._assert_projects_editable(connection, *project_ids)
+        for pid in set(project_ids) - {None}:
+            if connection.execute('SELECT 1 FROM original_site_reworks WHERE old_id=?', (pid,)).fetchone():
+                raise ValueError('这是重做前的历史项目；请明确选择新的本机项目编号。')
 
     @staticmethod
     def _assert_projects_editable(connection, *project_ids):

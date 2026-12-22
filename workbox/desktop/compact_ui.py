@@ -2577,8 +2577,9 @@ class CompactPanel(DropSurface, QWidget):
         layout.addWidget(search)
         layout.addWidget(choices, 1)
         def load():
-            populate(choices, self.service.list_projects(search.text()),
-                     lambda p: p['name'] + '\n' + (original_task_caption(p) or p['batch_name']))
+            populate(choices, [p for p in self.service.list_projects(search.text()) if not p.get('reworked_as_id')],
+                     lambda p: p['name'] + '\n' + (original_task_caption(p) or p['batch_name'])
+                     + (f" · 重做第{p['local_rework_round']}轮 · 本机 #{p['id']}" if p.get('local_rework_round') else ''))
         search.textChanged.connect(load)
         load()
         confirm = button('选择此项目', True)

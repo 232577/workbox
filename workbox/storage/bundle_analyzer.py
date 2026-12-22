@@ -154,6 +154,8 @@ def _has_files(node):
 
 def _match_projects(names, rows):
     by_name = _project_name_index(rows)
+    if any(row.get('reworked_as_id') for name in names for row in by_name.get(_name(name), ())):
+        return None, '包内目录涉及历史重做轮次，不能凭同名批次归属；请核对本机项目编号。'
     current_names = {_name(row['name']) for row in rows}
     if any(_name(name) not in current_names and any(row.get('archived_at') or row.get('deleted_at')
             for row in by_name.get(_name(name), [])) for name in names):
