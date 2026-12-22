@@ -95,8 +95,8 @@ def is_original_site_project(connection, project_id):
     """Keep personal-site confirmation rules after any explicit project merge."""
     return connection.execute('''
         SELECT 1 FROM original_site_bindings b JOIN project_canonical c ON c.project_id=b.project_id
-        WHERE c.canonical_id=? LIMIT 1
-    ''', (project_id,)).fetchone() is not None
+        WHERE c.canonical_id=? UNION ALL SELECT 1 FROM original_site_reworks WHERE old_id=? LIMIT 1
+    ''', (project_id, project_id)).fetchone() is not None
 
 
 def _latest_event(connection, project_id):
@@ -532,6 +532,11 @@ class OriginalSiteProjects:
 
     @staticmethod
     def _delivery_to_sync(connection, project_id, account, task):
+        from workbox.projects.database import WEBSITE_READY_REVIEW_SQL
+        if connection.execute(f'''SELECT 1 FROM projects p JOIN original_site_active_projects o
+                ON o.active_project_id=p.id WHERE p.id=? AND ({WEBSITE_READY_REVIEW_SQL})!=0''',
+                (project_id,)).fetchone():
+            raise ValueError('原站待制作与历史交付不一致，请核对本次任务，不可补发旧材料。')
         username = _account(account)
         if not username:
             raise ValueError('请先登录这是家的材料账号。')

@@ -14,7 +14,8 @@ from pathlib import Path
 
 from workbox.app import WorkBox
 from workbox.projects.database import (
-    Database, DELIVERY_TIMEZONE, LOCAL_EMPTY_DELIVERY_SQL, STATUSES, WEBSITE_COMPLETED_SQL, project_display_status,
+    Database, DELIVERY_TIMEZONE, LOCAL_EMPTY_DELIVERY_SQL, STATUSES, WEBSITE_COMPLETED_SQL,
+    WEBSITE_READY_REVIEW_SQL, project_display_status,
 )
 from workbox.projects.project_urgency import board_urgency
 from workbox.storage.managed_archive import ManagedArchive
@@ -265,7 +266,8 @@ def _read_original_board_metadata(connection):
             SUM(d.deleted_at IS NULL AND p.status='待交付' AND NOT {WEBSITE_COMPLETED_SQL})
                 OVER batch_rows AS pending_delivery_count,
             SUM(d.deleted_at IS NULL AND p.status!='已交付' AND {WEBSITE_COMPLETED_SQL})
-                OVER batch_rows AS website_completed_count
+                OVER batch_rows AS website_completed_count,
+            SUM(({WEBSITE_READY_REVIEW_SQL})=1) OVER batch_rows AS website_ready_review_count
         FROM original_site_active_projects o
         JOIN projects p ON p.id=o.active_project_id
         LEFT JOIN project_deletions d ON d.project_id=p.id
@@ -285,6 +287,8 @@ def _read_original_board_metadata(connection):
         )
         if row['website_completed_count']:
             progress[batch]['website_completed_count'] = row['website_completed_count']
+        if row['website_ready_review_count']:
+            progress[batch]['website_ready_review_count'] = row['website_ready_review_count']
         if row['local_empty_delivery_count']:
             progress[batch]['local_empty_delivery_count'] = row['local_empty_delivery_count']
     return progress, original_batch_copy_names(rows)
@@ -584,8 +588,10 @@ class DesktopService(WorkBox):
         return self.workspaces.ensure_projects(ids)
 
     @_serialized_storage
-    def sync_personal_site_snapshot(self, snapshot):
+    def sync_personal_site_snapshot(self, snapshot, *, observe=True):
         from workbox.projects.original_site import OriginalSiteProjects
+        if observe:
+            self.db.observe_ready_snapshot(snapshot)
         return OriginalSiteProjects(self.db, self.workspaces).sync(snapshot.account, snapshot.tasks)
 
     @_serialized_storage
@@ -595,6 +601,17 @@ class DesktopService(WorkBox):
         if project_id is None:
             return projects.create_for_selected(account, task, confirmed=True)
         return projects.bind_existing(account, task, project_id, confirmed=True)
+
+    def preview_site_rework(self, project_id):
+        from workbox.projects.site_rework import preview_rework
+        with self.db._ready_lock, self.db.connect() as connection:
+            connection.execute('BEGIN')
+            return preview_rework(connection, project_id, self.db._ready_epoch)
+
+    @_serialized_storage
+    def create_site_rework(self, preview, *, confirmed=False):
+        from workbox.projects.site_rework import create_rework
+        return create_rework(self, preview, confirmed=confirmed)
 
     def get_project(self, project_id):
         result = super().get_project(project_id)
@@ -678,6 +695,11 @@ class DesktopService(WorkBox):
     def file_routing(self, path, *, personal_account=None):
         account = site_account(personal_account) if personal_account else None
         routing = self._file_routing(path, account)
+        if any(row.get('reworked_as_id') for row in routing['candidates']):
+            return dict(candidates=[row for row in routing['candidates']
+                                    if not row.get('reworked_as_id') and (not account or
+                                       row.get('original_account_username') in ('', None, account))],
+                        requires_choice=True, basis='存在同名历史交付；请按原站编号和本机轮次选择新项目。')
         if not account or routing.get('requires_choice'):
             return routing
         candidates = routing['candidates']
@@ -880,6 +902,26 @@ class DesktopService(WorkBox):
             raise RuntimeError('项目已建立，工作目录创建失败：' + result['workspace_error'])
         return result
 
+    def _project_zip_copy(self, source, project_id, relative_parent=Path('.'), *, bundle_ids=(),
+                          cancel_event=None, progress=None):
+        """Check the live target and copy under the same DB writer gate as rework."""
+        with self.db.connect() as c:
+            self.db._assert_intake_targets(c, project_id, *bundle_ids)
+        workspace = self.workspaces.get_workspace(project_id) or self.workspaces.ensure_projects([project_id])[0]
+        with self.archive._lock, self.db.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            self.db._assert_intake_targets(c, project_id, *bundle_ids)
+            key = 'group_path' if bundle_ids else 'path'
+            recorded = c.execute('SELECT path,group_path FROM project_workspaces WHERE project_id=?', (project_id,)).fetchone()
+            root = _path(workspace[key])
+            if not recorded or _path(recorded[key]) != root:
+                raise ValueError('工作目录已变化，请重新选择项目。')
+            directory = _path(root / relative_parent)
+            if not directory.is_relative_to(root):
+                raise ValueError('ZIP 收录相对路径超出项目工作目录。')
+            directory.mkdir(parents=True, exist_ok=True)
+            return self._working_zip_copy(source, directory, cancel_event=cancel_event, progress=progress)
+
     def _working_zip_copy(self, source, directory, *, cancel_event=None, progress=None):
         """复制明确归属的 ZIP；同内容复用，同名新内容另放收件版本目录。"""
         from workbox.storage.workspace_manager import _hash_stream, copy_verified
@@ -1028,6 +1070,9 @@ class DesktopService(WorkBox):
 
     @_serialized_storage
     def receive_file(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None, personal_account=None):
+        if project_id is not None:
+            with self.db.connect() as c:
+                self.db._assert_intake_targets(c, project_id)
         ordinary = Path(path).suffix.casefold() != '.zip'
         routing, failure_status, created = {}, 'failed', {}
         account_options = {'personal_account': personal_account} if personal_account else {}
@@ -1063,8 +1108,7 @@ class DesktopService(WorkBox):
                 working = None
                 if plan['state'] == 'matched':
                     self.ensure_workspaces(plan['project_ids'][0])
-                    workspace = self.workspaces.get_workspace(plan['project_ids'][0])
-                    copied = self._working_zip_copy(source, workspace['group_path'],
+                    copied = self._project_zip_copy(source, plan['project_ids'][0], bundle_ids=plan['project_ids'],
                         cancel_event=cancel_event, progress=progress)
                     working = copied['path']
                 # 合包稳定后按包内全部项目统一关联。
@@ -1103,8 +1147,7 @@ class DesktopService(WorkBox):
                 raise ValueError('文件归属发生变化，请重新选择对应项目。')
             self.ensure_workspaces(project_id)
             if not ordinary:
-                workspace = self.workspaces.get_workspace(project_id)
-                copied = self._working_zip_copy(source, workspace['path'],
+                copied = self._project_zip_copy(source, project_id,
                     cancel_event=cancel_event, progress=progress)
                 working = copied['path']
                 result = self.snapshots.watch_zip(source, project_id)

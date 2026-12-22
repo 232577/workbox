@@ -7,6 +7,7 @@ import re
 import json
 import hashlib
 import os
+from threading import RLock
 from datetime import date, datetime, time, timedelta, timezone
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
@@ -33,6 +34,57 @@ LOCAL_EMPTY_DELIVERY_SQL = """(p.status='已交付' AND COALESCE(p.delivered_at,
         SELECT 1 FROM local_empty_deliveries e WHERE e.project_id=p.id))"""
 
 
+READY_REVIEW_LABEL = '原站待制作 / 本机曾交付·待核对'
+READY_ORDER_LABEL = '原站待制作 / 历史交付待核对'
+
+# A board projection, not delivery authorization. Only the current effective
+# local FILE event with no original-site delivery request qualifies.
+WEBSITE_READY_REVIEW_SQL = f"""CASE WHEN p.status='已交付' AND o.available=1
+    AND o.stage='待制作' AND o.project_id=p.id AND o.title=p.name
+    AND COALESCE(p.delivered_at,'')!='' AND p.delivered_zip_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM project_details pd WHERE pd.project_id=p.id AND pd.archived_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM project_change_blocks cb WHERE cb.project_id=p.id)
+    AND NOT EXISTS (SELECT 1 FROM project_deletions del WHERE del.project_id=p.id)
+    AND NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.target_id=p.id OR pm.source_id=p.id)
+    AND NOT EXISTS (SELECT 1 FROM original_site_deliveries s WHERE s.project_id=p.id)
+    AND EXISTS (SELECT 1 FROM delivery_events e WHERE e.project_id=p.id
+        AND e.occurred_at=p.delivered_at AND e.kind='manual-files' AND e.project_name=p.name
+        AND e.archive_path!='' AND e.archive_signature IS NOT NULL AND e.zip_id IS NULL
+        AND e.id=(SELECT max(le.id) FROM delivery_events le WHERE le.project_id=p.id)
+        AND NOT COALESCE((SELECT a.voided FROM delivery_event_actions a WHERE a.event_id=e.id
+                          ORDER BY a.id DESC LIMIT 1),0))
+    THEN CASE WHEN ready_review(o.account_username,o.task_id,o.title,o.revision,
+        COALESCE(NULLIF(o.website_observed_at,''),{SITE_OPERATION_SQL}),p.delivered_at)=1
+        AND o.return_revision=''
+        AND EXISTS (SELECT 1 FROM site_task_project_links sl WHERE sl.task_id=o.task_id AND sl.project_id=p.id)
+        AND NOT EXISTS (SELECT 1 FROM original_site_bindings b WHERE b.task_id=o.task_id AND b.project_id!=p.id)
+        AND NOT EXISTS (SELECT 1 FROM original_site_reworks rw WHERE rw.old_id=p.id)
+        THEN 1
+        WHEN ready_review(o.account_username,o.task_id,o.title,o.revision,
+            COALESCE(NULLIF(o.website_observed_at,''),{SITE_OPERATION_SQL}),p.delivered_at)!=0
+        THEN 2 ELSE 0 END
+    ELSE 0 END"""
+
+
+def _ready_order(proofs, account, task_id, title, revision, observed, delivered):
+    if not observed or proofs.get((account, task_id, title, revision)) != observed:
+        return 0
+    try:
+        event = datetime.fromisoformat(delivered.replace('Z', '+00:00'))
+        if event.tzinfo is None:
+            return 0
+        if observed.startswith('site-local:'):
+            wall = datetime.strptime(observed[11:], '%Y-%m-%d %H:%M:%S')
+            # Legal UTC offsets are strictly inside +/-24h. For overlapping
+            # intervals no order can be established: keep the historical lane.
+            gap = wall - event.astimezone(timezone.utc).replace(tzinfo=None)
+            return 1 if gap > timedelta(days=1) else 2 if gap > -timedelta(days=1) else 0
+        source = datetime.fromisoformat(observed.replace('Z', '+00:00'))
+        return int(source.tzinfo is not None and source > event)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def project_display_status(project):
     """网页完成是已验证的显示标记，不改写本机状态，也不代表本机已交付。"""
     if project.get('website_completed') and project['status'] != '已交付':
@@ -41,6 +93,8 @@ def project_display_status(project):
 
 
 def project_display_label(project):
+    if project.get('website_ready_review'):
+        return READY_REVIEW_LABEL if project['website_ready_review'] == 1 else READY_ORDER_LABEL
     if project.get('local_empty_delivery'):
         return '无文件确认'
     return project_display_status(project)
@@ -299,6 +353,20 @@ CREATE TABLE IF NOT EXISTS original_site_bindings (
     PRIMARY KEY (account_username,task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_original_site_bindings_task ON original_site_bindings(task_id);
+-- Historical association, never an active routing or submission authority.
+CREATE TABLE IF NOT EXISTS original_site_reworks (
+    old_id INTEGER PRIMARY KEY REFERENCES projects(id),
+    new_id INTEGER NOT NULL UNIQUE REFERENCES projects(id),
+    event_id INTEGER NOT NULL UNIQUE REFERENCES delivery_events(id),
+    account TEXT NOT NULL, task_id TEXT NOT NULL, title TEXT NOT NULL,
+    revision TEXT NOT NULL, observed TEXT NOT NULL,
+    round_number INTEGER NOT NULL CHECK(round_number>=2),
+    CHECK(old_id!=new_id), UNIQUE(account,task_id,round_number)
+);
+CREATE TRIGGER IF NOT EXISTS original_site_reworks_no_update BEFORE UPDATE ON original_site_reworks
+BEGIN SELECT RAISE(ABORT,'重做记录不可修改'); END;
+CREATE TRIGGER IF NOT EXISTS original_site_reworks_no_delete BEFORE DELETE ON original_site_reworks
+BEGIN SELECT RAISE(ABORT,'重做记录不可删除'); END;
 CREATE TABLE IF NOT EXISTS original_site_operation_clock (
     task_id TEXT PRIMARY KEY NOT NULL,
     project_id INTEGER NOT NULL UNIQUE REFERENCES original_site_bindings(project_id) ON DELETE CASCADE,
@@ -349,6 +417,10 @@ COMMIT;
 
 class Database:
     def __init__(self, path: str | Path):
+        self._ready_proofs = {}
+        self._ready_session = None
+        self._ready_lock = RLock()
+        self._ready_epoch = 0
         self.path = Path(path).expanduser().resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as connection:
@@ -402,9 +474,30 @@ class Database:
             self._migrate_project_type_presets(connection)
             self._migrate_default_project_type(connection)
 
+    def observe_ready_snapshot(self, snapshot):
+        from workbox.team_delivery.contracts import Stage
+        from workbox.team_delivery.site_attempt import site_account
+        account = snapshot.account if snapshot is not None else None
+        proofs = {}
+        if account and account.id and account.session and account.role == 'material' and account.username:
+            ids = [t.id for t in snapshot.tasks]
+            if len(ids) == len(set(ids)) and all(t.owner_id == account.id for t in snapshot.tasks):
+                proofs = {(site_account(account.username), t.id, t.title, t.revision): t.website_observed_at
+                          for t in snapshot.tasks if t.stage is Stage.READY and t.revision
+                          and t.website_verified_revision == t.revision and t.website_observed_at}
+        session = (account.id, account.username, account.session) if account and proofs else None
+        with self._ready_lock:
+            changed = proofs != self._ready_proofs or session != self._ready_session
+            if changed:
+                self._ready_epoch += 1
+            self._ready_session, self._ready_proofs = session, proofs
+            return changed
+
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path, timeout=15)
+        proofs = self._ready_proofs
+        connection.create_function('ready_review', 6, lambda *args: _ready_order(proofs, *args))
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         try:
@@ -429,7 +522,8 @@ class Database:
             return connection.execute(f'''SELECT COUNT(*) FROM projects p
                 LEFT JOIN project_details d ON d.project_id=p.id
                 LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
-                WHERE p.status!='已交付' AND d.archived_at IS NULL AND NOT {WEBSITE_COMPLETED_SQL}
+                WHERE p.status!='已交付'
+                AND d.archived_at IS NULL AND NOT {WEBSITE_COMPLETED_SQL}
                 AND NOT EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id)
                 AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)''').fetchone()[0]
 
@@ -745,7 +839,9 @@ class Database:
             # 撤销状态来自独立追加日志，不改写真实交付事件或文件关联。
             rows = connection.execute('''WITH legacy_site_links AS (
                 SELECT root.canonical_id,MIN(l.task_id) AS task_id
-                FROM site_task_project_links l JOIN project_canonical root ON root.project_id=l.project_id
+                FROM (SELECT task_id,project_id FROM site_task_project_links
+                      UNION SELECT task_id,old_id FROM original_site_reworks) l
+                JOIN project_canonical root ON root.project_id=l.project_id
                 GROUP BY root.canonical_id HAVING COUNT(*)=1
             ), effective AS (
                 SELECT d.id,c.canonical_id AS project_id,d.project_id AS original_project_id,
@@ -1317,6 +1413,9 @@ class Database:
         record = connection.execute('SELECT * FROM zips WHERE id=?', (zip_id,)).fetchone()
         if record is None:
             raise KeyError('ZIP 记录不存在。')
+        if connection.execute('''SELECT 1 FROM zip_project_links l JOIN original_site_reworks r
+                ON r.old_id=l.project_id WHERE l.zip_id=? LIMIT 1''', (zip_id,)).fetchone():
+            raise ValueError('交付包已关联历史重做项目，保留原记录，不能重新关联。')
         state = plan.get('state')
         names, count = plan.get('member_names'), plan.get('declared_count')
         if plan.get('is_bundle') is not True or state not in ('matched', 'needs-review'):
@@ -1338,7 +1437,7 @@ class Database:
                     or sorted(match.get('project_id', -1) for match in matches) != sorted(project_ids)
                     or sorted(match.get('folder_name', '') for match in matches) != sorted(names)):
                 raise ValueError('组合包名称与关联结果不一致，请重新识别。')
-            self._assert_projects_editable(connection, *project_ids)
+            self._assert_intake_targets(connection, *project_ids)
             batch_ids = set()
             for match in matches:
                 project = connection.execute('SELECT name,batch_id FROM projects WHERE id=?', (match['project_id'],)).fetchone()
@@ -1402,7 +1501,7 @@ class Database:
                 raise ValueError('组合包关联多个项目，不能单独改关联；请按组合包整体重新识别。')
             if connection.execute('SELECT 1 FROM zip_bundles WHERE zip_id=? AND declared_count>1', (zip_id,)).fetchone():
                 raise ValueError('组合包声明包含多个项目，不能单独改关联；请按组合包整体重新识别。')
-            self._assert_projects_editable(connection, row['project_id'], project_id)
+            self._assert_intake_targets(connection, row['project_id'], project_id)
             if row["project_id"] == project_id:
                 return
             if connection.execute("SELECT 1 FROM projects WHERE delivered_zip_id=?", (zip_id,)).fetchone():
@@ -1591,6 +1690,11 @@ class Database:
                 OR EXISTS (SELECT 1 FROM zips z JOIN zip_project_links l ON l.zip_id=z.id WHERE l.project_id=p.id
                     AND instr(lower(z.filename),lower(?)) > 0))""")
             parameters.extend([query.strip()] * 4)
+            identifier = query.strip().removeprefix('#')
+            if re.fullmatch(r'[1-9][0-9]{0,15}', identifier):
+                clauses[-1] = ('(' + clauses[-1] + ' OR o.task_id=? OR EXISTS '
+                    '(SELECT 1 FROM original_site_reworks rw WHERE rw.old_id=p.id AND rw.task_id=?))')
+                parameters.extend((identifier, identifier))
         if archived is not None and type(archived) is not bool:
             raise ValueError('归档筛选必须为是、否或全部。')
         if deleted is not None and type(deleted) is not bool:
@@ -1643,6 +1747,10 @@ class Database:
             COALESCE(o.title,'') AS original_task_title,
             COALESCE(o.available,0) AS original_task_available,
             {WEBSITE_COMPLETED_SQL} AS website_completed,
+            {WEBSITE_READY_REVIEW_SQL} AS website_ready_review,
+            (SELECT rw.task_id FROM original_site_reworks rw WHERE rw.old_id=p.id) AS historical_task_id,
+            (SELECT rw.new_id FROM original_site_reworks rw WHERE rw.old_id=p.id) AS reworked_as_id,
+            (SELECT rw.round_number FROM original_site_reworks rw WHERE rw.new_id=p.id) AS local_rework_round,
             {LOCAL_EMPTY_DELIVERY_SQL} AS local_empty_delivery,
             COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
             COALESCE(o.source_urgency,'') AS original_urgency,
@@ -1688,6 +1796,10 @@ class Database:
                     tl.type_id AS project_type_id,COALESCE(pt.name,'') AS project_type_name,
                     COALESCE(o.task_id,'') AS original_task_id, COALESCE(o.account_username,'') AS original_account_username,
                     {WEBSITE_COMPLETED_SQL} AS website_completed,
+                    {WEBSITE_READY_REVIEW_SQL} AS website_ready_review,
+                    (SELECT rw.task_id FROM original_site_reworks rw WHERE rw.old_id=p.id) AS historical_task_id,
+                    (SELECT rw.new_id FROM original_site_reworks rw WHERE rw.old_id=p.id) AS reworked_as_id,
+                    (SELECT rw.round_number FROM original_site_reworks rw WHERE rw.new_id=p.id) AS local_rework_round,
                     {LOCAL_EMPTY_DELIVERY_SQL} AS local_empty_delivery,
                     COALESCE(o.source_batch_id,'') AS original_batch_id, COALESCE(o.source_batch_name,'') AS original_batch_name,
                     COALESCE(o.source_urgency,'') AS original_urgency,
@@ -1856,6 +1968,14 @@ class Database:
                     values.append(int(urgent))
                 changes.append("updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
                 connection.execute(f'UPDATE projects SET {",".join(changes)} WHERE id IN ({marks})', [*values, *project_ids])
+
+    @staticmethod
+    def _assert_intake_targets(connection, *project_ids):
+        """A superseded processing round is never a destination for new material."""
+        Database._assert_projects_editable(connection, *project_ids)
+        for pid in set(project_ids) - {None}:
+            if connection.execute('SELECT 1 FROM original_site_reworks WHERE old_id=?', (pid,)).fetchone():
+                raise ValueError('这是重做前的历史项目；请明确选择新的本机项目编号。')
 
     @staticmethod
     def _assert_projects_editable(connection, *project_ids):

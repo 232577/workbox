@@ -71,6 +71,9 @@ class FolderIntake:
     def _directory_route(self, names, projects):
         matches = [self._named(name, projects) for name in names]
         candidates = {row['id']: row for group in matches for row in group}
+        if any(row.get('reworked_as_id') for row in candidates.values()):
+            return dict(candidates=[row for row in candidates.values() if not row.get('reworked_as_id')],
+                        requires_choice=True, basis='目录匹配历史交付；请选择当前轮次的本机项目。')
         protected = any(row.get('archived_at') or row.get('deleted_at') for row in candidates.values())
         return dict(candidates=list(candidates.values()),
                     requires_choice=protected or len(candidates) > 1,
@@ -89,6 +92,8 @@ class FolderIntake:
         if grouped and not root_route['requires_choice'] and project_id is None:
             root_route = dict(candidates=[], basis='首项目名称分组目录', requires_choice=False)
         if project_id is not None:
+            with self.service.db.connect() as c:
+                self.service.db._assert_intake_targets(c, project_id)
             selected = by_id.get(project_id)
             if not manual or not selected or selected.get('archived_at') or selected.get('deleted_at'):
                 raise ValueError('请明确选择有效的未归档、未删除项目。')
@@ -243,19 +248,18 @@ class FolderIntake:
                         pid = created['project_ids'][0]
                         result['created_project_ids'].extend(created.get('created_project_ids', []))
                     else:
-                        fresh = self._plan(root, [source], project_id, manual, grouped=item['grouped'])[0]
+                        fresh = self._plan(root, [source], project_id, manual, grouped=item['grouped'],
+                                           personal_account=personal_account)[0]
                         if fresh['routing']['requires_choice'] or fresh['project_id'] != pid:
                             item['routing'] = fresh['routing']
                             self._log(item, 'needs-choice', '项目归属发生变化，请重新选择。')
                             append(item, 'needs_choice', '项目归属发生变化，请重新选择。')
                             continue
                     with self.service.db.connect() as connection:
-                        self.service.db._assert_projects_editable(connection, pid)
+                        self.service.db._assert_intake_targets(connection, pid)
                     if is_zip:
-                        workspace = self.workspaces.get_workspace(pid) or self.workspaces.ensure_projects([pid])[0]
-                        directory = _path(Path(workspace['path']) / item['relative_path'].parent)
-                        directory.mkdir(parents=True, exist_ok=True)
-                        copied = self.service._working_zip_copy(source, directory, cancel_event=cancel_event)
+                        copied = self.service._project_zip_copy(source, pid, item['relative_path'].parent,
+                                                                cancel_event=cancel_event)
                         watched = self.service.snapshots.watch_zip(source, pid)
                         if Path(copied['path']) != source:
                             self.service.snapshots.watch_work_copy(copied['path'], source, pid, baseline_sha256=copied['sha256'])
@@ -318,7 +322,7 @@ class FolderIntake:
                    for archive in self.workspaces.archive_roots()):
                 raise ValueError('来源已与归档目录重叠，请重新选择普通来源文件夹。')
             with self.service.db.connect() as connection:
-                self.service.db._assert_projects_editable(connection, project_id)
+                self.service.db._assert_intake_targets(connection, project_id)
             row = dict(source_path=str(source), root_path=str(root), relative_path=str(relative),
                        source_relative_path=str(original_relative), project_id=project_id,
                        basis=routing['basis'], message='')
@@ -327,10 +331,8 @@ class FolderIntake:
                     raise ValueError('组合 ZIP 需要按整包匹配项目，不能通过单项目选择覆盖。')
                 with ZipLease(source, movable=False) as lease:
                     _zip_structure(lease.stream, cancel_event)
-                workspace = self.workspaces.get_workspace(project_id) or self.workspaces.ensure_projects([project_id])[0]
-                directory = _path(Path(workspace['path']) / relative.parent)
-                directory.mkdir(parents=True, exist_ok=True)
-                copied = self.service._working_zip_copy(source, directory, cancel_event=cancel_event)
+                copied = self.service._project_zip_copy(source, project_id, relative.parent,
+                                                        cancel_event=cancel_event)
                 watched = self.service.snapshots.watch_zip(source, project_id)
                 if Path(copied['path']) != source:
                     self.service.snapshots.watch_work_copy(copied['path'], source, project_id, baseline_sha256=copied['sha256'])

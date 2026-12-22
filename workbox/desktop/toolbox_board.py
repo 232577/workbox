@@ -5,7 +5,7 @@ from collections import Counter
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -15,7 +15,8 @@ from workbox.desktop.theme import (
     DEFAULT_FONT_SCALE, configure_project_vertical_scroll, current_font_scale, font_scale_signal, scale_font_sizes,
     scaled_font_px, theme_signal, tokens,
 )
-from workbox.projects.database import project_display_label, project_display_status as _board_status
+from workbox.projects.database import (READY_ORDER_LABEL, READY_REVIEW_LABEL, project_display_label,
+                                       project_display_status as _board_status)
 from workbox.projects.project_urgency import board_urgency
 
 
@@ -440,9 +441,10 @@ class ProjectLane(QFrame):
     @staticmethod
     def _project_title(entry, board, selected_ids):
         pid, name, urgency, status, archived, _ = entry
-        progress = status if status in ('开发中', '网页已完成', '无文件确认') else ''
+        review = status in (READY_ORDER_LABEL, READY_REVIEW_LABEL)
+        progress = status if review or status in ('开发中', '网页已完成', '无文件确认') else ''
         title = ProjectTitle(pid, name, urgency, progress=progress,
-                             draggable=status not in ('待开发', '网页已完成') and not archived)
+                             draggable=not review and status not in ('待开发', '网页已完成') and not archived)
         title.setChecked(pid in selected_ids)
         title.selection_requested.connect(board.select_title)
         title.detail_requested.connect(board.open_project)
@@ -518,6 +520,10 @@ class ProjectLane(QFrame):
             if duplicates[name] > 1:
                 label = f"原站 #{project['original_task_id']}" if project.get('original_task_id') else f'工作箱 #{pid}'
                 name = f'{name} · {label}'
+            if project.get('local_rework_round'):
+                name += f' · 本机第{project["local_rework_round"]}轮（#{pid}）'
+            if project.get('reworked_as_id'):
+                name += f' · 历史交付（#{pid}）'
             entries.append((pid, name, board_urgency(project), project_display_label(project), archived,
                             batch_info[pid] if batch_info is not None else None))
         signature = tuple(entries)
@@ -713,6 +719,7 @@ class ProjectBoard(QWidget):
     selection_changed = Signal()
     copy_requested = Signal()
     context_requested = Signal(int, object)
+    rework_requested = Signal(int)
 
     def __init__(self):
         super().__init__()
@@ -727,6 +734,15 @@ class ProjectBoard(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(3)
+        self.rework_notice = QPushButton()
+        self.rework_notice.setObjectName('projectBoardReworkNotice')
+        self.rework_notice.setAccessibleName('可重做项目')
+        self.rework_notice.setToolTip('历史项目仍在已完成。确认另建后才会进入普通待开发。')
+        self.rework_menu = QMenu(self.rework_notice)
+        self.rework_notice.setMenu(self.rework_menu)
+        self.rework_notice.hide()
+        self._rework_entries = ()
+        outer.addWidget(self.rework_notice)
         self.columns = QHBoxLayout()
         self.columns.setSpacing(8)
         outer.addLayout(self.columns, 1)
@@ -795,6 +811,18 @@ class ProjectBoard(QWidget):
 
     def update_projects(self, projects, *, single_selection=False, original_batch_progress=None, batch_key=None):
         self._single_selection = single_selection
+        entries = tuple((p['id'], p['name'], p.get('original_task_id', '')) for p in projects
+                        if p.get('website_ready_review') == 1 and not p.get('archived_at')
+                        and not p.get('deleted_at') and not p.get('block_reason'))
+        if entries != self._rework_entries:
+            self._rework_entries = entries
+            self.rework_menu.clear()
+            for pid, title, task in entries:
+                self.rework_menu.addAction(
+                    f'{title} · 原站 #{task} · 旧项目 #{pid}',
+                    lambda checked=False, selected=pid: self.rework_requested.emit(selected))
+        self.rework_notice.setText(f'可重做 {len(entries)} 项（确认后另建）')
+        self.rework_notice.setVisible(bool(entries))
         duplicates = Counter(_board_project_name(project) for project in projects)
         original_progress = original_batch_progress or {}
         for name, states in _LANES:
