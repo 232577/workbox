@@ -7,11 +7,11 @@ from threading import Thread
 from time import monotonic, sleep
 
 import pytest
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, Qt, QUrl, Signal
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWebEngineCore import QWebEngineScript
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from workbox.team_delivery.contracts import ActionUncertain, GatewayError, Stage
 from workbox.team_delivery.qt_site import QtSiteGateway, QtSiteSession
@@ -228,6 +228,51 @@ def open_site(fixture):
 
 def writes(history):
     return [(path, body) for method, path, body in history if method == 'POST']
+
+
+def test_narrow_original_window_zoom_reaches_clipped_control_without_reload(site, tmp_path):
+    session, _, _ = open_site(site)
+    window, page = session.window, session.page
+    view = window.findChild(QWebEngineView)
+    window.resize(660, 580)
+    page_script(page, """(() => {
+      document.body.style.cssText = 'margin:0;overflow-x:hidden';
+      const strip = document.createElement('div');
+      strip.style.cssText='width:100%;overflow:hidden';
+      const row = document.createElement('div');
+      row.style.cssText='width:1200px;text-align:right';
+      const button = document.createElement('button');
+      button.id='fixtureRight'; button.textContent='Anonymous action';
+      button.onclick=()=>button.dataset.hit='yes';
+      row.append(button); strip.append(row); document.body.prepend(strip);
+    })()""")
+    pos = """(() => {
+        const el=document.querySelector('#fixtureRight'), r=el.getBoundingClientRect();
+        const x=r.x+r.width/2, y=r.y+r.height/2;
+        return JSON.stringify([document.elementFromPoint(x,y)===el,x,y,innerWidth]);
+    })()"""
+    coords = lambda: json.loads(page_script(page, pos))
+    until(lambda: coords()[3] < 800)
+    assert not coords()[0]
+    assert window.grab().save(str(tmp_path / 'narrow-before.png'))
+    home_loads = site[5].count(('GET', '/', None))
+    zoom = window.findChild(QComboBox, 'originalSiteZoom')
+    assert zoom is not None and zoom.accessibleName() and zoom.currentText() == '100%'
+    assert zoom.focusPolicy() & Qt.FocusPolicy.TabFocus
+    zoom.setFocus()
+    QTest.keyClick(zoom, Qt.Key.Key_Home)
+    until(lambda: coords()[0])
+    _, x, y, css_width = coords()
+    # Deliver a genuine Qt mouse event to Chromium. Do not click via JS.
+    scale = view.width() / css_width
+    QTest.mouseClick(view.focusProxy(), Qt.MouseButton.LeftButton, pos=QPoint(round(x*scale), round(y*scale)))
+    until(lambda: page_script(page, "document.querySelector('#fixtureRight').dataset.hit === 'yes'"))
+    assert window.grab().save(str(tmp_path / 'narrow-after.png'))
+    window.resize(1280, 720)
+    zoom.setCurrentText('100%')
+    until(lambda: coords()[0] and coords()[3] >= 1200)
+    assert page.zoomFactor() == 1 and window.grab().save(str(tmp_path / 'wide.png'))
+    assert site[5].count(('GET', '/', None)) == home_loads and not writes(site[5])
 
 
 def test_read_only_website_completion_reaches_the_linked_project(site, tmp_path):
@@ -771,8 +816,9 @@ def test_original_site_toolbar_does_not_take_webpage_space():
     session = QtSiteSession('https://zheshijia.dpdns.org', window)
     layout = QVBoxLayout(window)
     layout.setContentsMargins(0, 0, 0, 0)
-    session._add_original_site_toolbar(window, layout)
-    layout.addWidget(QWidget(window))  # Stand-in for the expanding web view.
+    view = QWidget(window)  # Layout-only stand-in; this case does not change zoom.
+    session._add_original_site_toolbar(window, layout, view)
+    layout.addWidget(view)
     session.window = window
     try:
         session._show_load_status('')

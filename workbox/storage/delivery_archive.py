@@ -193,13 +193,14 @@ class ProjectDeliveryArchive:
         if actual != manifest:
             raise ValueError('材料归档副本缺失、内容变化或存在额外文件；未确认交付，不覆盖旧副本。')
 
-    def _hold_verified_archive(self, leases, target, manifest, *, cancel_event=None):
+    @classmethod
+    def _hold_verified_archive(cls, leases, target, manifest, *, cancel_event=None):
         """全部副本先加只读租约再核对，租约由调用方持有到数据库提交完成。"""
         expected = [row['path'] for row in manifest]
 
         def check_paths():
             actual = [path.relative_to(target).as_posix()
-                      for path in self._files(target, cancel_event=cancel_event)]
+                      for path in cls._files(target, cancel_event=cancel_event)]
             if actual != expected:
                 raise ValueError('材料归档副本文件集合发生变化，未确认交付。')
 
@@ -298,6 +299,9 @@ class ProjectDeliveryArchive:
         cancelled(cancel_event)
 
     def _prepare(self, project_id, *, cancel_event=None):
+        from workbox.storage.managed_copy_release import assert_no_unrestored_release
+        with self.db.connect() as c:
+            assert_no_unrestored_release(c,project_id)
         cancelled(cancel_event)
         root, excluded, archive_root = self._source(self.service, self.workspaces, project_id)
         original = self._snapshot(root, excluded, cancel_event=cancel_event)
@@ -337,7 +341,11 @@ class ProjectDeliveryArchive:
         verified = dict(archive_id=archive_id, path=str(target), source_root=str(root),
                         signature=prepared.signature, manifest=manifest, file_count=len(manifest),
                         reused=prepared.existing_id is not None)
+        previous = connection.execute('SELECT MAX(id) FROM delivery_events WHERE project_id=?', (project_id,)).fetchone()[0]
         event_id = self.db._complete_file_delivery(connection, project_id, verified)
+        from workbox.storage.managed_copy_release import preference_enabled, register_event
+        if event_id != previous and preference_enabled(connection):
+            register_event(connection, event_id, archive_id, project_id, root, *prepared.original)
         cancelled(cancel_event)
         if prepared.operation_id:
             connection.execute('''UPDATE project_delivery_archive_attempts

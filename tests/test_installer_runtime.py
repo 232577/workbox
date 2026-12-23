@@ -70,6 +70,38 @@ def preflight(candidate):
     return module().preflight_full_install(app, sha(payload['PACKAGE_CONTENTS.sha256']))
 
 
+def test_20261217_crt_retirements_match_pinned_official_manifest_fragment():
+    # Sorted LF-normalized path/value projection of the official 12/17 manifest
+    # after excluding the candidate and the two previously recognized TLS DLLs.
+    crt = module().CRT_20261217
+    fragment = ''.join(f'{digest}  {name}\n' for name, values in sorted(crt.items())
+                       for digest in sorted(values))
+    assert len(crt) == 43
+    assert sha(fragment.encode('ascii')) == '2f109bac1a4439b94d904dfa22d88d26ab529e0644aab2dcc65e636d57ae0cc3'
+    for name, values in crt.items():
+        assert values <= module()._obsolete_digests(name)
+        assert not module()._obsolete_digests('_internal/other/' + name.rsplit('/', 1)[1])
+
+
+@pytest.mark.parametrize('name,reason', [
+    ('_internal/api-ms-win-core-console-l1-1-0.dll', '旧运行库字节未明确识别'),
+    ('_internal/other/api-ms-win-core-console-l1-1-0.dll', '程序目录含有未知文件'),
+])
+def test_crt_retirement_rejects_modified_or_misplaced_file(candidate, monkeypatch, name, reason):
+    app, *_ = candidate
+    # The general anonymous fixture substitutes a tiny catalog; keep its entries
+    # and use the real 12/17 entries for this case.
+    monkeypatch.setattr(module(), 'KNOWN_OBSOLETE', {**module().KNOWN_OBSOLETE, **module().CRT_20261217})
+    target = app / name
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(b'not the official DLL')
+    before = snapshot(app)
+    with pytest.raises(ValueError, match=reason):
+        finalize(candidate)
+    assert snapshot(app) == before
+    assert not (app / module().HISTORY).exists()
+
+
 def test_known_obsolete_files_are_preserved_and_exact_baseline_is_restored(candidate):
     app, payload, legacy, sentinels, records = candidate
     identities = {name: (app / name).stat().st_ino for name in legacy}

@@ -1,5 +1,6 @@
 """Anonymous regressions for partial refresh, search bounds and bulk selection."""
 from contextlib import contextmanager
+import socket
 import sqlite3
 import sys
 
@@ -12,7 +13,7 @@ from workbox.desktop.desktop_service import DesktopService
 
 
 @pytest.fixture
-def panel(tmp_path):
+def panel(tmp_path, request):
     app = QApplication.instance() or QApplication([])
     app.setQuitOnLastWindowClosed(False)
     service = DesktopService(tmp_path / 'anonymous.db')
@@ -22,7 +23,7 @@ def panel(tmp_path):
                                  (bid,)).lastrowid
         connection.executemany('INSERT INTO projects(message_id,batch_id,name) VALUES (?,?,?)',
                                [(mid, bid, f'anonymous project {i:04d}') for i in range(3)])
-    widget = CompactPanel(service)
+    widget = CompactPanel(service, project_board_default=getattr(request, 'param', False))
     yield widget
     widget.document_pane.shutdown()
     widget.hide()
@@ -122,11 +123,100 @@ def test_archive_error_clears_unreadable_selected_details_and_can_retry(panel, m
     assert not panel.project_actions_button.isEnabled()
     assert '重新选择项目重试' in panel.notice.text()
     assert 'anonymous selected archive read failure' in panel.notice.toolTip()
+    assert 'ZIP 归档状态读取失败' in panel.notice.text()
     assert not panel.change_type_button.isEnabled()
     monkeypatch.setattr(panel.service.snapshots, 'list_versions', original)
     panel.refresh()
     assert panel.current_project['id'] == pid
     assert panel.document_pane.project_id == pid
+
+
+def test_selected_detail_and_archive_errors_recover_independently(panel, monkeypatch):
+    panel.project_list.setCurrentRow(0)
+    pid = panel.current_project['id']
+    original_reader = panel.service.snapshots.list_versions
+    failing = {'detail', 'overview'}
+    attempts = []
+
+    def read_versions(*args, **kwargs):
+        scope = 'detail' if args or kwargs.get('project_id') is not None else 'overview'
+        if scope in failing:
+            raise sqlite3.OperationalError('anonymous ' + scope)
+        return original_reader(*args, **kwargs)
+
+    def no_network(*args, **kwargs):
+        attempts.append(True)
+        raise AssertionError('Selecting a project must be local')
+
+    monkeypatch.setattr(panel.service.snapshots, 'list_versions', read_versions)
+    monkeypatch.setattr(socket.socket, 'connect', no_network)
+    monkeypatch.setattr(socket.socket, 'connect_ex', no_network)
+    with panel.service.db.connect() as connection:
+        before = list(connection.iterdump())
+    panel.refresh()
+    assert panel.current_project is None and panel.document_pane.project_id is None
+    assert not panel.project_actions_button.isEnabled() and not panel.change_type_button.isEnabled()
+    assert '重新选择项目重试' in panel.notice.text() and 'ZIP 归档状态读取失败' in panel.notice.text()
+    for cause in ('anonymous detail', 'anonymous overview'):
+        assert cause in panel.notice.toolTip() and cause in panel.notice.accessibleDescription()
+
+    # Reselect a different real project. The overview has not been retried yet.
+    failing.remove('detail')
+    panel.project_list.setCurrentRow(1)
+    assert panel.current_project['id'] == panel.document_pane.project_id != pid
+    assert panel.project_actions_button.isEnabled()
+    assert 'anonymous detail' not in panel.notice.toolTip() and '重新选择项目重试' not in panel.notice.text()
+    assert 'anonymous overview' in panel.notice.text()
+    failing.clear()
+    panel.refresh()
+    panel.project_list.setCurrentRow(0)
+    assert panel.current_project['id'] == panel.document_pane.project_id == pid
+    assert not panel.notice.toolTip() and not attempts
+    with panel.service.db.connect() as connection:
+        assert list(connection.iterdump()) == before
+
+
+@pytest.mark.parametrize('panel', [True], indirect=True)
+@pytest.mark.parametrize('leave', ['filter', 'back-to-projects'])
+def test_board_detail_retry_only_belongs_to_failed_project_in_scope(panel, monkeypatch, leave):
+    assert panel._project_board_mode
+    a, b, _ = panel._project_rows
+    real_versions = panel.service.snapshots.list_versions
+    failing = {'detail', 'overview'}
+
+    def read_versions(*args, **kwargs):
+        pid = args[0] if args else kwargs.get('project_id')
+        if pid == a and 'detail' in failing:
+            raise OSError('anonymous project A')
+        if pid is None and 'overview' in failing:
+            raise OSError('anonymous overview')
+        return real_versions(*args, **kwargs)
+
+    monkeypatch.setattr(panel.service.snapshots, 'list_versions', read_versions)
+    panel.refresh()
+    assert not panel.open_board_project(a)
+    panel.refresh()
+    assert '重新选择项目重试' in panel.notice.text()
+    assert 'anonymous overview' in panel.notice.toolTip()
+    assert panel.current_project is panel.document_pane.project_id is None
+    assert not panel.project_actions_button.isEnabled()
+    failing.remove('detail')
+    if leave == 'filter':
+        panel.search.setText(panel._project_rows[b]['name'])
+        panel.refresh()
+        assert b in panel._project_rows and a not in panel._project_rows
+    else:
+        panel.nav_projects.click()  # explicit navigation back, without choosing a different card
+        assert a in panel._project_rows
+    assert '重新选择项目重试' not in panel.notice.text() and 'anonymous project A' not in panel.notice.toolTip()
+    assert 'anonymous overview' in panel.notice.toolTip()  # do not clear unrelated errors
+    assert panel.current_project is panel.document_pane.project_id is None
+    failing.clear()
+    panel.refresh()
+    panel.show_notice('anonymous page success', kind='page-success')
+    assert panel.notice.text() == 'anonymous page success'
+    assert panel.open_board_project(b)
+    assert panel.current_project['id'] == panel.document_pane.project_id == b
 
 
 def test_bulk_type_button_tracks_archival_state_after_refresh(panel):

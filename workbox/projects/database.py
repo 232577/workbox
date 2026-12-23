@@ -415,13 +415,18 @@ COMMIT;
 """
 
 
+def canonical_database_path(path: str | Path) -> Path:
+    """Canonical identity shared by SQLite, desktop leases and activation."""
+    return Path(path).expanduser().resolve()
+
+
 class Database:
     def __init__(self, path: str | Path):
         self._ready_proofs = {}
         self._ready_session = None
         self._ready_lock = RLock()
         self._ready_epoch = 0
-        self.path = Path(path).expanduser().resolve()
+        self.path = canonical_database_path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -1680,6 +1685,7 @@ class Database:
         *, archived: bool | None = False, due_filter: str | None = None,
         today: date | None = None, deleted: bool | None = False, type_id: int | None = None,
         connection: sqlite3.Connection | None = None,
+        _matching_marker_ids: tuple[int, ...] = (),
     ) -> list[dict]:
         clauses = ["NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=p.id)"]
         parameters: list = []
@@ -1695,6 +1701,12 @@ class Database:
                 clauses[-1] = ('(' + clauses[-1] + ' OR o.task_id=? OR EXISTS '
                     '(SELECT 1 FROM original_site_reworks rw WHERE rw.old_id=p.id AND rw.task_id=?))')
                 parameters.extend((identifier, identifier))
+            if _matching_marker_ids:
+                # Include computed batch-label matches alongside all existing lexical and
+                # original-site (including historical rework) identities. One bound
+                # value, regardless of how many project IDs the batch contains.
+                clauses[-1] = '(' + clauses[-1] + ' OR p.id IN (SELECT value FROM json_each(?)))'
+                parameters.append(json.dumps(_matching_marker_ids, separators=(',', ':')))
         if archived is not None and type(archived) is not bool:
             raise ValueError('归档筛选必须为是、否或全部。')
         if deleted is not None and type(deleted) is not bool:

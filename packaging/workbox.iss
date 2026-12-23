@@ -616,6 +616,25 @@ begin
   end;
 end;
 
+{ The application settings dialog is the only opt-in. Setup and upgrades do
+  not write or re-enable a startup entry. Remove only this installation's
+  own quoted command on uninstall, without touching any other user's data. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  CurrentCommand: String;
+  ExpectedCommand: String;
+begin
+  if CurUninstallStep = usUninstall then begin
+    ExpectedCommand := '"' + ExpandConstant('{app}\WorkBox.exe') + '"';
+    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
+                           'WorkBox.Desktop', CurrentCommand) and
+       (CompareText(CurrentCommand, ExpectedCommand) = 0) then
+      if not RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
+                            'WorkBox.Desktop') then
+        Log('Could not remove the owned WorkBox startup entry.');
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Arguments: String;

@@ -38,6 +38,25 @@ def project_name_key(value: str) -> str:
     return normalized_project_name(value).casefold()
 
 
+# Comparison alone may omit ONE trailing explicitly labelled abbreviation.
+# NFKC handles full-width ASCII; paired brackets must be of the same kind.
+_SHORT_LABEL_VALUE = r'\s*简称\s*:\s*[^\s()\[\]【】:][^()\[\]【】:\r\n]{0,79}\s*'
+_SHORT_LABEL = re.compile(
+    rf'(?P<base>.+?)\s*(?:\({_SHORT_LABEL_VALUE}\)|\[{_SHORT_LABEL_VALUE}\]|【{_SHORT_LABEL_VALUE}】)$'
+)
+
+
+def explicit_short_label_base(title: str) -> str | None:
+    if '简称' not in title:
+        return None
+    key = project_name_key(title)
+    match = _SHORT_LABEL.fullmatch(key)
+    if not match:
+        return None
+    base = match['base'].rstrip()
+    return base if base and '简称' not in base else None
+
+
 def versionless_project_key(title: str) -> str | None:
     """Compare a Word stem to a task name with an explicit trailing version."""
     match = _VERSION_SUFFIX.fullmatch(normalized_project_name(title))

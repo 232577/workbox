@@ -210,6 +210,7 @@ def test_recognition_dialog_explains_per_project_rule(controller, tmp_path):
     result = archive(controller, tmp_path / '甲系统-2-G.zip', {'甲系统': 4})
     controller.refresh()
     panel = controller.panel
+    panel.tabs.setCurrentIndex(1)  # select the package on the active ZIP page
     panel.zip_list.setCurrentRow(0)
     found = []
     def inspect_dialog():

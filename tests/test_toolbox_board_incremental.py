@@ -153,7 +153,12 @@ def test_large_completed_lane_keeps_scroll_focus_selection_and_actions():
         assert opened == [690]
         QTest.keyClick(lane.rows[690], Qt.Key_Tab)
         assert board.project_has_focus(691) and board.selected_ids == (690,)
-        QTest.keyClick(lane.rows[691], Qt.Key_Backtab, Qt.ShiftModifier)
+        try:
+            QTest.keyClick(lane.rows[691], Qt.Key_Backtab, Qt.ShiftModifier)
+        finally:
+            # QTest can leave Shift held after Backtab; release this test's chord.
+            QTest.keyRelease(board, Qt.Key_Shift, Qt.NoModifier)
+        assert not (QApplication.keyboardModifiers() & Qt.ShiftModifier)
         assert board.project_has_focus(690)
         board.select(699, Qt.ControlModifier)
         assert board.selected_ids == (690, 699)

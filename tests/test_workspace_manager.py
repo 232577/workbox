@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import threading
 from concurrent.futures import CancelledError
@@ -52,12 +53,53 @@ def test_existing_unknown_directories_and_windows_names(context):
 def test_settings_restart_and_old_paths_stay(context, tmp_path):
     service, manager = context
     pid = projects(service, ['旧系统'])[0]
-    old = manager.ensure_projects([pid])[0]
+    manager.ensure_projects([pid])
+    old = manager.get_workspace(pid)
+    source = Path(old['path']) / '旧资料.txt'
+    source.write_bytes(b'anonymous historical bytes')
+    project = service.get_project(pid)
+
+    def stored():
+        with service.db.connect() as c:
+            return dict(c.execute('SELECT key,value FROM workflow_settings'))
+
+    def history():
+        with service.db.connect() as c:
+            return [list(map(tuple, c.execute(sql, (pid,)))) for sql in (
+                'SELECT * FROM projects WHERE id=?', 'SELECT * FROM project_workspaces WHERE project_id=?',
+                'SELECT * FROM delivery_events WHERE project_id=? ORDER BY id')]
+
+    previous_history = history()
+    assert manager.settings()['working_copy_release_enabled'] is False
+    before = stored()
+    assert 'working_copy_release_enabled' not in before
+    # Read-only restart and a rejected settings change must not insert a default.
+    reopened = WorkspaceManager(WorkBox(service.db.path))
+    assert reopened.settings()['working_copy_release_enabled'] is False
+    with pytest.raises(ValueError):
+        reopened.configure(tmp_path / 'same', tmp_path / 'same')
+    assert stored() == before and reopened.get_workspace(pid) == old
     manager.configure(tmp_path / 'new-work', tmp_path / 'new-zip', stable_seconds=15)
+    # An explicit save persists the complete set of known options, including False.
+    expected = dict(work_root=str(tmp_path / 'new-work'), archive_root=str(tmp_path / 'new-zip'),
+                    stable_seconds=15, auto_create_projects=True, auto_deliver_zip=True,
+                    zip_delivery_min_files=4, working_copy_release_enabled=False)
+    saved = stored()
+    assert {key: json.loads(value) for key, value in saved.items()} == expected
     restarted = WorkspaceManager(WorkBox(service.db.path))
-    assert restarted.settings() == dict(work_root=str(tmp_path / 'new-work'), archive_root=str(tmp_path / 'new-zip'), stable_seconds=15,
-                                        auto_create_projects=True, auto_deliver_zip=True, zip_delivery_min_files=4)
-    assert restarted.get_workspace(pid)['path'] == old['path']
+    assert restarted.settings() == expected
+    assert restarted.settings()['working_copy_release_enabled'] is False
+    assert restarted.get_workspace(pid) == old and restarted.service.get_project(pid) == project
+    with pytest.raises(ValueError):
+        restarted.configure(tmp_path / 'bad-work', old['path'])
+    assert stored() == saved and restarted.settings() == expected
+    assert restarted.get_workspace(pid) == old and restarted.service.get_project(pid) == project
+    assert source.read_bytes() == b'anonymous historical bytes'
+    assert not (tmp_path / 'bad-work').exists()
+    new, = projects(restarted.service, ['新系统'], '新批')
+    new_workspace, = restarted.ensure_projects([new])
+    assert Path(new_workspace['path']).is_relative_to(tmp_path / 'new-work')
+    assert history() == previous_history and source.read_bytes() == b'anonymous historical bytes'
 
 
 @pytest.mark.parametrize('kind', ['same', 'child', 'parent', 'network', 'stream', 'seconds'])

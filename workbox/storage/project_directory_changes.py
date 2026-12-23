@@ -366,6 +366,10 @@ class ProjectDirectoryChanges:
         with self.lock, self.db.connect() as connection:
             cancelled(cancel_event)
             source = self._project(connection, source_id)
+            from workbox.storage.managed_copy_release import assert_no_unrestored_release
+            for pid in (source_id,target_id):
+                if pid is not None:
+                    assert_no_unrestored_release(connection,pid)
             target = self._project(connection, target_id) if target_id is not None else None
             if target is not None and target['name'] != new_name.strip():
                 raise ValueError('目标项目名称已变化，请重新核对。')

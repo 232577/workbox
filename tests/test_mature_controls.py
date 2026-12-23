@@ -1,5 +1,4 @@
 import gc
-from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QDate, QPoint, QSize, Qt
@@ -10,6 +9,7 @@ from qfluentwidgets import FluentIcon, SettingCard
 
 from workbox.desktop.compact_ui import DirectorySettingsDialog
 from workbox.desktop.date_edit import DateEdit
+from workbox.desktop.desktop_service import DesktopService
 from workbox.desktop.theme import install_theme, resolved_mode, set_theme
 from workbox.desktop.ui_components import SpinBox, button
 
@@ -121,11 +121,10 @@ def test_button_lays_out_the_complete_caption_and_icon_at_keyboard_focus(window)
     assert contents.width() >= action.fontMetrics().horizontalAdvance(action.text()) + option.iconSize.width() + 4
 
 
-def test_settings_card_descriptions_reflow_in_the_actual_dialog(window):
-    settings = dict(work_root='', archive_root='', stable_seconds=10)
-    service = SimpleNamespace(workspaces=SimpleNamespace(settings=lambda: settings),
-                              get_setting=lambda _key, default=None: default)
+def test_settings_card_descriptions_reflow_in_the_actual_dialog(window, tmp_path):
+    service = DesktopService(tmp_path / 'anonymous.db')
     dialog = DirectorySettingsDialog(service, window)
+    assert not dialog.working_copy_release.isChecked()
     dialog.show()
     cards = dialog.findChildren(SettingCard)
     assert [card.contentLabel.text() for card in cards] == [

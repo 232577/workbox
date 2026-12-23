@@ -12,12 +12,12 @@ from unicodedata import normalize
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QThread, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QSize, QThread, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtWebEngineCore import (
     QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 from shiboken6 import delete
 
 from workbox.team_delivery.contracts import (
@@ -390,12 +390,15 @@ class QtSiteSession(QObject):
                          | Qt.WindowType.WindowCloseButtonHint)
         window.setWindowTitle('这是家 · 原站')
         window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
-        window.resize(1060, 720)
+        initial = QSize(1060, 720)
+        if window.screen() is not None:
+            initial = initial.boundedTo(window.screen().availableGeometry().size() * 0.95)
+        window.resize(initial)
         layout = QVBoxLayout(window)
         layout.setContentsMargins(0, 0, 0, 0)
-        self._add_original_site_toolbar(window, layout)
         view = QWebEngineView(window)
         view.setAccessibleName('这是家原站')
+        self._add_original_site_toolbar(window, layout, view)
         layout.addWidget(view, 1)
 
         interceptor = _OriginRequests(self.origin, profile, self._pair_guard, self)
@@ -422,7 +425,7 @@ class QtSiteSession(QObject):
         self._show_load_status('正在加载原站…')
         page.load(QUrl(self.origin + '/'))
 
-    def _add_original_site_toolbar(self, window, layout):
+    def _add_original_site_toolbar(self, window, layout, view):
         bar = QWidget(window)
         bar.setObjectName('originalSiteStatusBar')
         bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
@@ -435,6 +438,18 @@ class QtSiteSession(QObject):
         retry.clicked.connect(self._reload_original_home)
         status_layout.addWidget(status)
         status_layout.addStretch(1)
+        label = QLabel('页面缩放(&Z)', bar)
+        zoom = QComboBox(bar)
+        zoom.setObjectName('originalSiteZoom')
+        zoom.setAccessibleName('原站页面缩放')
+        zoom.setToolTip('窄窗口下可缩小页面查看右侧内容。选择 100% 恢复原始大小。')
+        for percent in (50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200):
+            zoom.addItem(f'{percent}%', percent / 100)
+        zoom.setCurrentText('100%')
+        zoom.currentIndexChanged.connect(lambda index: view.setZoomFactor(zoom.itemData(index)))
+        label.setBuddy(zoom)
+        status_layout.addWidget(label)
+        status_layout.addWidget(zoom)
         status_layout.addWidget(retry)
         layout.addWidget(bar)
 

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from workbox.desktop.active_lane_geometry import ActiveLaneGeometry, ActiveLaneAnchor, BATCH_INSET
 from workbox.desktop.completed_lane_geometry import CompletedLaneGeometry, ReadingAnchor
 from workbox.desktop.fluent_views import batch_progress_details, batch_progress_summary
 from workbox.desktop.theme import (
@@ -27,6 +28,7 @@ _LANES = (
 )
 _SELECTION_MODIFIERS = Qt.ControlModifier | Qt.ShiftModifier
 _COMPLETED_WINDOW_THRESHOLD = 250
+_ACTIVE_WINDOW_THRESHOLD = 180
 
 
 def _label(text, name):
@@ -34,6 +36,19 @@ def _label(text, name):
     label.setTextFormat(Qt.PlainText)
     label.setObjectName(name)
     return label
+
+
+def _progress_badge(status):
+    return status if status in (READY_ORDER_LABEL, READY_REVIEW_LABEL, '开发中', '网页已完成', '无文件确认') else ''
+
+
+def _delivery_button(name):
+    action = QPushButton('交付')
+    action.setObjectName('projectBoardDeliver')
+    action.setAccessibleName('交付 ' + name)
+    action.setCursor(Qt.PointingHandCursor)
+    action.setFocusPolicy(Qt.TabFocus)
+    return action
 
 
 def _board_project_name(project):
@@ -85,6 +100,7 @@ class ProjectTitle(QPushButton):
         self._project_id = project_id
         self._drag_enabled = draggable
         self._press = None
+        self._drag_in_progress = False
         self._modifiers = Qt.NoModifier
         self.clicked.connect(lambda: self.selection_requested.emit(self._project_id, self._modifiers))
         row = QHBoxLayout(self)
@@ -166,7 +182,11 @@ class ProjectTitle(QPushButton):
                 and (event.position().toPoint() - self._press).manhattanLength() >= QApplication.startDragDistance()):
             self._press = None
             self.setDown(False)
-            self.drag_requested.emit(self._project_id, self)
+            self._drag_in_progress = True
+            try:
+                self.drag_requested.emit(self._project_id, self)
+            finally:
+                self._drag_in_progress = False
             return
         super().mouseMoveEvent(event)
 
@@ -230,6 +250,20 @@ class ProjectLane(QFrame):
         self._window_reflow.timeout.connect(self._reflow_completed)
         if self._can_window:
             font_scale_signal().connect(self._schedule_completed_reflow)
+        self._active_geometry = None
+        self._active_entries = {}
+        self._active_groups = {}
+        self._active_headers = {}
+        self._active_board = None
+        self._active_width = None
+        self._active_updating_geometry = False
+        self._active_painting = False
+        self._active_keep_scroll = False
+        self._active_reflow = QTimer(self)
+        self._active_reflow.setSingleShot(True)
+        self._active_reflow.timeout.connect(self._reflow_active)
+        if not self._can_window:
+            font_scale_signal().connect(self._schedule_active_reflow)
         section = QVBoxLayout(self)
         section.setContentsMargins(6, 5, 6, 5)
         section.setSpacing(5)
@@ -251,11 +285,244 @@ class ProjectLane(QFrame):
         self.scroll.verticalScrollBar().valueChanged.connect(self._remember_scroll_anchor)
         if self._can_window:
             self.scroll.verticalScrollBar().valueChanged.connect(self._paint_completed_window)
+        else:
+            self.scroll.verticalScrollBar().valueChanged.connect(self._paint_active_window)
+            self.scroll.viewport().installEventFilter(self)
         self.scroll.verticalScrollBar().actionTriggered.connect(self._scroll_action)
         section.addWidget(self.scroll, 1)
 
     def project_ids(self):
+        if self._active_geometry is not None:
+            return self._active_geometry.ids
         return self._window_geometry.ids if self._window_geometry is not None else self.rows
+
+    def _schedule_active_reflow(self, *_):
+        if self._active_geometry is not None:
+            self._active_reflow.start(0)
+
+    def _open_active_window(self, entries, board):
+        previous = self._active_geometry
+        bar = self.scroll.verticalScrollBar()
+        fallback = bar.value()
+        anchor = previous.anchor(fallback) if previous else None
+        focus = QApplication.focusWidget()
+        focused = next(((pid, self.actions.get(pid) is focus) for pid, title in self.rows.items()
+                        if focus is not None and focus in (title, self.actions.get(pid))), None)
+        self._active_updating_geometry = True
+        try:
+            before = self._active_entries
+            self._active_entries = {entry[0]: entry for entry in entries}
+            self._active_groups, self._active_headers = self._partition(entries)
+            self._active_board = board
+            self._active_reflow.stop()
+            if previous is None:
+                old_anchor = self._scroll_anchor()
+                if old_anchor and (entry := self._active_entries.get(old_anchor[0])):
+                    anchor = ActiveLaneAnchor(entry[-1][0], old_anchor[0], -old_anchor[1])
+                self.rows.clear()
+                self.actions.clear()
+                self._group_frames.clear()
+                self._group_rows.clear()
+                content = QWidget()
+                content.setObjectName('projectBoardContent')
+                self.scroll.setWidget(content)
+            else:
+                for pid in tuple(self.rows):
+                    row = self._active_entries.get(pid)
+                    old = before[pid]
+                    if row is None or row[:-1] != old[:-1] or row[-1][0] != old[-1][0]:
+                        self._remove_active_row(pid)
+            self.count.setText(str(len(entries)))
+            self.setAccessibleDescription(f'{len(entries)} 个项目')
+        finally:
+            self._active_updating_geometry = False
+        self._reflow_active(anchor=anchor, fallback=fallback)
+        if focused and focused[0] in self.rows:
+            target = (self.actions.get(focused[0]) if focused[1] else None) or self.rows[focused[0]]
+            if target.isEnabled() and target is not focus:
+                target.setFocus(Qt.OtherFocusReason)
+
+    def _reflow_active(self, *, anchor=None, fallback=None):
+        if not self._active_entries:
+            return
+        viewport = self.scroll.viewport()
+        bar = self.scroll.verticalScrollBar()
+        previous = self._active_geometry
+        if fallback is None:
+            fallback = bar.value()
+            if previous and not self._active_keep_scroll:
+                anchor = previous.anchor(fallback)
+        self._active_keep_scroll = False
+        self._active_width = max(50, viewport.width())
+        self._active_updating_geometry = True
+        try:
+            self._active_geometry = self._measure_active(self._active_width)
+            self.scroll.widget().setFixedHeight(self._active_geometry.height)
+            if not bar.isSliderDown():
+                bar.setValue(self._active_geometry.scroll_to_anchor(
+                    anchor, viewport.height(), previous=previous, fallback=fallback))
+        finally:
+            self._active_updating_geometry = False
+        self._paint_active_window()
+
+    def _measure_active(self, width):
+        # Reuse a real Qt layout for each badge shape and a single wrapped
+        # heading. No per-project widget allocation, even during width reflow.
+        holder = QFrame(self.scroll.widget())
+        holder.setObjectName('projectBoardBatch')
+        label = _label('', 'projectBoardBatchTitle')
+        label.setParent(holder)
+        label.setWordWrap(True)
+        label.ensurePolished()
+        probes = {}
+        inner = max(10, width - 1 - 2 * BATCH_INSET)
+        action = _delivery_button('')
+        action.setParent(holder)
+        action.ensurePolished()
+        action_width = max(action.minimumWidth(), action.sizeHint().width())
+        action_height = max(action.minimumHeight(), action.sizeHint().height())
+        measured = []
+        try:
+            for batch, entries in self._active_groups.items():
+                self._set_group_heading(batch, holder, label, self._active_headers[batch])
+                heading_height = max(label.heightForWidth(inner), label.minimumHeight(), 1)
+                rows = []
+                for entry in entries:
+                    pid, name, urgency, status, archived, _ = entry
+                    progress = _progress_badge(status)
+                    key = (urgency, progress)
+                    if key not in probes:
+                        card = ProjectTitle(0, '', urgency, progress=progress, draggable=False)
+                        card.setParent(holder)
+                        card.show()
+                        title = card.findChild(QLabel, 'projectBoardName')
+                        card.ensurePolished()
+                        title.ensurePolished()
+                        probes[key] = (card, title)
+                    card, title = probes[key]
+                    title.setText(name)
+                    layout = card.layout()
+                    layout.invalidate()
+                    ready = status == '待交付' and not archived
+                    card_width = inner - (action_width + 4 if ready else 0)
+                    height = max(card.minimumHeight(), layout.totalHeightForWidth(max(10, card_width)))
+                    rows.append((pid, max(height, action_height) if ready else height))
+                measured.append((batch, heading_height, rows))
+            return ActiveLaneGeometry(measured)
+        finally:
+            holder.deleteLater()
+
+    def _remove_active_row(self, pid):
+        self.rows.pop(pid, None)
+        self.actions.pop(pid, None)
+        widget = self._group_rows.pop(pid)
+        widget.hide()
+        widget.deleteLater()
+
+    def _paint_active_window(self, *_):
+        geom = self._active_geometry
+        if geom is None or self._active_updating_geometry or self._active_painting:
+            return
+        # QWidget hide/reparent and QScrollArea viewport/gutter resize can
+        # dispatch synchronously. Never paint against a half-mutated view.
+        self._active_painting = True
+        try:
+            self._render_active_window(geom)
+        finally:
+            self._active_painting = False
+
+    def _render_active_window(self, geom):
+        viewport = self.scroll.viewport()
+        content = self.scroll.widget()
+        width = max(10, viewport.width() - 1)
+        inner = max(10, width - 2 * BATCH_INSET)
+        visible_ids, visible_batches = geom.visible(self.scroll.verticalScrollBar().value(),
+                                                   viewport.height())
+        focus = QApplication.focusWidget()
+        pinned = [pid for pid, title in self.rows.items()
+                  if title._drag_in_progress or (focus is not None
+                                                and focus in (title, self.actions.get(pid)))]
+        needed = set(visible_ids).union(pid for pid in pinned if pid in geom.by_id)
+        wanted_batches = set(visible_batches).union(geom.row_batches[geom.by_id[pid]] for pid in needed)
+        for pid in tuple(self.rows):
+            if pid not in needed:
+                self._remove_active_row(pid)
+        for batch in tuple(self._group_frames):
+            if batch not in wanted_batches:
+                frame, _ = self._group_frames.pop(batch)
+                frame.hide()
+                frame.deleteLater()
+        for batch in sorted(wanted_batches, key=lambda key: geom.batches[key][0]):
+            top, bottom, heading_height = geom.batches[batch]
+            if batch not in self._group_frames:
+                frame = QFrame(content)
+                frame.setObjectName('projectBoardBatch')
+                heading = _label('', 'projectBoardBatchTitle')
+                heading.setParent(frame)
+                heading.setWordWrap(True)
+                self._group_frames[batch] = frame, heading
+            frame, heading = self._group_frames[batch]
+            self._set_group_heading(batch, frame, heading, self._active_headers[batch])
+            frame.setGeometry(0, top, width, bottom - top)
+            heading.setGeometry(BATCH_INSET, BATCH_INSET, inner, heading_height)
+            heading.show()
+            frame.show()
+        board = self._active_board
+        selected = set(board.selected_ids)
+        for pid in sorted(needed, key=geom.by_id.__getitem__):
+            index = geom.by_id[pid]
+            batch = geom.row_batches[index]
+            top = geom.tops[index]
+            if pid not in self.rows:
+                title, action, widget = self._make_project_row(self._active_entries[pid], board, selected)
+                widget.setParent(self._group_frames[batch][0])
+                self.rows[pid] = title
+                self._group_rows[pid] = widget
+                if action is not None:
+                    self.actions[pid] = action
+                    # A button clipped out during a nested event loop must not
+                    # release an old click after the row and its scope changed.
+                    action.clicked.connect(
+                        lambda _=False, ident=pid, button=action:
+                        self._deliver_active(ident, button))
+            widget = self._group_rows[pid]
+            widget.setGeometry(BATCH_INSET, top - geom.batches[batch][0],
+                               inner, geom.bottoms[index] - top)
+            widget.show()
+
+    def _deliver_active(self, project_id, action):
+        if self.actions.get(project_id) is action and action.isEnabled():
+            self._active_board.delivery_requested.emit(project_id)
+
+    def _logical_tab_target(self, board, watched, reverse):
+        if self._active_updating_geometry:
+            return None
+        pid = next((pid for pid, title in self.rows.items() if watched in (title, self.actions.get(pid))), None)
+        if pid is None:
+            return None
+        ids = self.project_ids()
+        geometry = self._active_geometry or self._window_geometry
+        if geometry is not None:
+            index = geometry.by_id.get(pid)
+            if index is None:
+                return None
+        else:
+            ids = tuple(ids)
+            index = ids.index(pid)
+        action = self.actions.get(pid)
+        if not reverse and watched is self.rows[pid] and action is not None and action.isEnabled():
+            return action
+        if reverse and watched is action:
+            return self.rows[pid]
+        target = index + (-1 if reverse else 1)
+        if 0 <= target < len(ids):
+            return self._focusable_project_part(ids[target], reverse)
+        return board._lane_boundary_tab_target(self, reverse)
+
+    def _focusable_project_part(self, project_id, reverse):
+        title = self.ensure_project_materialized(project_id)
+        action = self.actions.get(project_id)
+        return action if reverse and action is not None and action.isEnabled() else title
 
     def _schedule_completed_reflow(self, *_):
         if self._window_geometry is not None:
@@ -357,16 +624,29 @@ class ProjectLane(QFrame):
             if title is None:
                 title = self._project_title(self._window_entries[pid], self._window_board, selected)
                 title.setParent(content)
-                title.installEventFilter(self)
                 self.rows[pid] = title
             title.setGeometry(0, top, max(10, viewport.width()-1), height)
             title.show()
 
     def eventFilter(self, watched, event):
+        if watched is self.scroll.viewport() and self._active_geometry is not None:
+            if event.type() in (QEvent.Resize, QEvent.Show):
+                self._paint_active_window()
+                if self._active_width != max(50, self.scroll.viewport().width()):
+                    self._schedule_active_reflow()
+        tab = (event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Tab, Qt.Key_Backtab)
+               and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+        board = self.parentWidget()
+        if (tab and isinstance(board, ProjectBoard)
+                and any(lane._active_geometry is not None for lane in board._displayed_lanes())):
+            reverse = event.key() == Qt.Key_Backtab or bool(event.modifiers() & Qt.ShiftModifier)
+            target = self._logical_tab_target(board, watched, reverse)
+            if target is not None:
+                target.setFocus(Qt.BacktabFocusReason if reverse else Qt.TabFocusReason)
+                self._paint_active_window()
+                return True
         geom = self._window_geometry
-        if (geom is not None and event.type() == QEvent.KeyPress
-                and event.key() in (Qt.Key_Tab, Qt.Key_Backtab)
-                and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
+        if geom is not None and tab:
             current = next((pid for pid, row in self.rows.items() if row is watched), None)
             if current in geom.by_id:
                 reverse = event.key() == Qt.Key_Backtab or bool(event.modifiers() & Qt.ShiftModifier)
@@ -380,6 +660,15 @@ class ProjectLane(QFrame):
         return super().eventFilter(watched, event)
 
     def ensure_project_materialized(self, project_id):
+        active = self._active_geometry
+        if active is not None and project_id in active.by_id:
+            bar = self.scroll.verticalScrollBar()
+            viewport_height = self.scroll.viewport().height()
+            index = active.by_id[project_id]
+            if active.tops[index] < bar.value() or active.bottoms[index] > bar.value() + viewport_height:
+                bar.setValue(active.scroll_to_anchor(
+                    ActiveLaneAnchor(active.row_batches[index], project_id, 0), viewport_height))
+            self._paint_active_window()
         geom = self._window_geometry
         if geom is not None and project_id in geom.by_id:
             bar = self.scroll.verticalScrollBar()
@@ -393,6 +682,7 @@ class ProjectLane(QFrame):
 
     def _scroll_action(self, *_):
         self._scroll_input_epoch += 1
+        self._active_keep_scroll = False
 
     def _scroll_anchor(self):
         content = self.scroll.widget()
@@ -407,6 +697,8 @@ class ProjectLane(QFrame):
         return None
 
     def _remember_scroll_anchor(self, *_):
+        if self._active_geometry is not None:
+            return  # windowed reads the logical anchor, not widget insertion order
         self._reading_anchor = self._scroll_anchor()
 
     def _restore_scroll(self, anchor, fallback):
@@ -417,6 +709,9 @@ class ProjectLane(QFrame):
         self._remember_scroll_anchor()
 
     def resizeEvent(self, event):
+        if self._active_geometry is not None:
+            super().resizeEvent(event)
+            return  # the viewport watcher measures width, including scrollbar changes
         if self._window_geometry is not None:
             super().resizeEvent(event)
             self._schedule_completed_reflow()
@@ -437,14 +732,14 @@ class ProjectLane(QFrame):
 
     def cancel_resize_anchor(self):
         self._resize_anchor = None
+        if self._active_geometry is not None:
+            self._active_keep_scroll = True
 
-    @staticmethod
-    def _project_title(entry, board, selected_ids):
+    def _project_title(self, entry, board, selected_ids):
         pid, name, urgency, status, archived, _ = entry
-        review = status in (READY_ORDER_LABEL, READY_REVIEW_LABEL)
-        progress = status if review or status in ('开发中', '网页已完成', '无文件确认') else ''
-        title = ProjectTitle(pid, name, urgency, progress=progress,
-                             draggable=not review and status not in ('待开发', '网页已完成') and not archived)
+        title = ProjectTitle(pid, name, urgency, progress=_progress_badge(status),
+                             draggable=status not in (READY_ORDER_LABEL, READY_REVIEW_LABEL,
+                                                      '待开发', '网页已完成') and not archived)
         title.setChecked(pid in selected_ids)
         title.selection_requested.connect(board.select_title)
         title.detail_requested.connect(board.open_project)
@@ -452,7 +747,25 @@ class ProjectLane(QFrame):
         title.copy_requested.connect(board.copy_requested)
         title.context_requested.connect(board.open_context)
         title.drag_requested.connect(board.file_drag_requested)
+        title.installEventFilter(self)
         return title
+
+    def _make_project_row(self, entry, board, selected_ids):
+        pid, name, _, status, archived, _ = entry
+        title = self._project_title(entry, board, selected_ids)
+        if status != '待交付' or archived:
+            return title, None, title
+        wrapper = QWidget()
+        wrapper.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        row = QHBoxLayout(wrapper)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        action = _delivery_button(name)
+        board.update_delivery_button(pid, action)
+        action.installEventFilter(self)
+        row.addWidget(title, 1)
+        row.addWidget(action, 0, Qt.AlignVCenter)
+        return title, action, wrapper
 
     def _patch_plain_rows(self, entries, board):
         previous = self._signature
@@ -529,6 +842,23 @@ class ProjectLane(QFrame):
         signature = tuple(entries)
         if signature == self._signature:
             return
+        # Small lanes retain their original widgets. Once a lane has crossed
+        # the threshold, nonempty filters stay windowed to avoid a rebuild
+        # cliff when navigating around the threshold.
+        if (not self._can_window and batch_info is not None and signature
+                and (len(signature) >= _ACTIVE_WINDOW_THRESHOLD or self._active_geometry is not None)):
+            self._signature = signature
+            self._open_active_window(signature, board)
+            return
+        if self._active_geometry is not None:
+            self._active_reflow.stop()
+            self._active_geometry = None
+            self._active_entries.clear()
+            self._active_groups.clear()
+            self._active_headers.clear()
+            self._active_board = None
+            self._active_keep_scroll = False
+            self._signature = None
         # Keep the windowed layout when filtering a large lane to a smaller nonempty list.
         # Rebuilding hundreds of widgets at the threshold would bring the pause back.
         if (self._can_window and batch_info is None and signature
@@ -585,29 +915,13 @@ class ProjectLane(QFrame):
                 layout.addWidget(batch_frame)
                 self._group_frames[batch_id] = batch_frame, group_title
             for entry in group:
-                pid, name, _, status, archived, _ = entry
-                title = self._project_title(entry, board, selected_ids)
+                pid = entry[0]
+                title, action, row_widget = self._make_project_row(entry, board, selected_ids)
                 self.rows[pid] = title
-                if status == '待交付' and not archived:
-                    row_widget = QWidget()
-                    row_widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-                    row = QHBoxLayout(row_widget)
-                    row.setContentsMargins(0, 0, 0, 0)
-                    row.setSpacing(4)
-                    action = QPushButton('交付')
-                    action.setObjectName('projectBoardDeliver')
-                    action.setAccessibleName('交付 ' + name)
-                    action.setCursor(Qt.PointingHandCursor)
-                    action.setFocusPolicy(Qt.TabFocus)
-                    board.update_delivery_button(pid, action)
+                if action is not None:
                     action.clicked.connect(lambda _checked=False, value=pid: board.delivery_requested.emit(value))
-                    row.addWidget(title, 1)
-                    row.addWidget(action, 0, Qt.AlignVCenter)
-                    target.addWidget(row_widget)
                     self.actions[pid] = action
-                else:
-                    target.addWidget(title)
-                    row_widget = title
+                target.addWidget(row_widget)
                 if batch_info is not None:
                     self._group_rows[pid] = row_widget
         if not entries:
@@ -864,6 +1178,37 @@ class ProjectBoard(QWidget):
 
     def _displayed_lanes(self):
         return (self._detail_lane,) if self._detail_lane is not None else self.lanes.values()
+
+    def _lane_boundary_tab_target(self, current, reverse):
+        lanes = tuple(self._displayed_lanes())
+        if current not in lanes:
+            return None
+        place = lanes.index(current)
+        neighbors = reversed(lanes[:place]) if reverse else iter(lanes[place + 1:])
+        for lane in neighbors:
+            ids = tuple(lane.project_ids())
+            if ids:
+                return lane._focusable_project_part(ids[-1 if reverse else 0], reverse)
+        # Dynamically materialized widgets are added at different moments
+        # from the permanent controls. Step through Qt's chain from its
+        # stable board node, rather than from the last-created transient row.
+        node = self
+        detail = self._detail_widget if self._detail_lane is current else None
+        detail_on_this_side = detail is not None and reverse == (current is self.lanes['已完成'])
+        outside = None
+        while True:
+            node = node.previousInFocusChain() if reverse else node.nextInFocusChain()
+            if node is self:
+                return outside
+            if (node.window() is not self.window() or not node.isVisible() or not node.isEnabled()
+                    or not node.focusPolicy() & Qt.TabFocus):
+                continue
+            if detail_on_this_side and (node is detail or detail.isAncestorOf(node)):
+                return node
+            if not self.isAncestorOf(node):
+                if not detail_on_this_side:
+                    return node
+                outside = outside or node
 
     def _visible_ids(self):
         return tuple(pid for lane in self._displayed_lanes() for pid in lane.project_ids())
