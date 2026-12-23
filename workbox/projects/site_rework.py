@@ -19,6 +19,8 @@ class ReworkPreview:
 
 
 def preview_rework(c, old_id, epoch):
+    from workbox.storage.managed_copy_release import assert_no_unrestored_release
+    assert_no_unrestored_release(c,old_id)
     if type(old_id) is not int or old_id < 1:
         raise ValueError('需要有效的本机项目编号。')
     row = c.execute(f'''SELECT p.id AS old_id,

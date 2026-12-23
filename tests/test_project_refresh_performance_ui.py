@@ -1,5 +1,6 @@
 """Anonymous UI work-count regressions; no timing thresholds or real user data."""
 from collections import Counter
+import socket
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
@@ -141,21 +142,90 @@ def test_single_selection_reuses_the_detail_already_read(panel, monkeypatch):
 def test_failed_full_zip_refresh_retries_same_query_on_entry_and_keeps_warning(panel, monkeypatch):
     panel.search.setText('甲')
     panel.refresh()
+    independent = '匿名独立提醒：仍需人工核对'
+    panel.show_notice(independent)
     original = panel.service.snapshots.list_versions
+    reads = []
     def fail(*args, **kwargs):
+        reads.append('failed')
         raise OSError('匿名归档读取失败')
     monkeypatch.setattr(panel.service.snapshots, 'list_versions', fail)
     panel.refresh()
     warning = panel.notice.text()
     assert '匿名归档读取失败' in warning
-    monkeypatch.setattr(panel.service.snapshots, 'list_versions', original)
+    panel.refresh_archive_status()  # idle status read: does not validate full ZIP versions
+    assert reads == ['failed'] and panel.notice.text() == warning
+    assert '不可读' in panel.nav_zip.toolTip()
+    def recovered(*args, **kwargs):
+        result = original(*args, **kwargs)
+        reads.append('recovered')
+        return result
+    monkeypatch.setattr(panel.service.snapshots, 'list_versions', recovered)
     queries = []
     list_zips = panel.service.list_zips
     monkeypatch.setattr(panel.service, 'list_zips', lambda query, unmatched: (
         queries.append(query), list_zips(query, unmatched))[1])
     panel.tabs.setCurrentIndex(1)
     assert queries == ['甲'], 'A failed full refresh must leave ZIP contents dirty even at the same query'
-    assert panel.notice.text() == warning
+    assert reads == ['failed', 'recovered']
+    assert panel.notice.text() == independent  # only this independently pending warning remains
+    assert '匿名归档读取失败' not in panel.notice.toolTip() and '不可读' not in panel.nav_zip.toolTip()
+
+
+def test_full_zip_versions_and_status_fail_and_recover_independently(panel, monkeypatch):
+    with panel.service.db.connect() as c:
+        before = list(c.iterdump())
+    network = []
+    def no_network(*args, **kwargs):
+        network.append(True)
+        raise AssertionError('ZIP refresh must be local')
+    monkeypatch.setattr(socket.socket, 'connect', no_network)
+    monkeypatch.setattr(socket.socket, 'connect_ex', no_network)
+    fail = {'versions', 'sources'}
+    reads = Counter()
+    def observed(label, method):
+        def check(*args, **kwargs):
+            reads[label] += 1
+            if label in fail:
+                raise OSError('anonymous ' + label)
+            return method(*args, **kwargs)
+        return check
+    for key, name in [('versions', 'list_versions'), ('sources', 'list_sources')]:
+        monkeypatch.setattr(panel.service.snapshots, name, observed(key, getattr(panel.service.snapshots, name)))
+    panel.refresh()
+    panel.refresh_archive_status()
+    assert reads == {'versions': 1, 'sources': 1}
+    assert all('anonymous ' + k in panel.notice.toolTip() for k in fail)
+    fail.remove('versions')
+    panel.tabs.setCurrentIndex(1)
+    assert reads == {'versions': 2, 'sources': 2}
+    assert 'anonymous versions' not in panel.notice.toolTip() and 'anonymous sources' in panel.notice.text()
+    assert '不可读' in panel.nav_zip.toolTip()
+    panel.tabs.setCurrentIndex(0)
+    fail.clear()
+    panel.tabs.setCurrentIndex(1)
+    assert reads == {'versions': 3, 'sources': 3}
+    assert not panel.notice.toolTip() and '不可读' not in panel.nav_zip.toolTip()
+    assert not network
+    with panel.service.db.connect() as c:
+        assert list(c.iterdump()) == before
+
+
+def test_idle_status_failure_makes_same_query_retryable_on_zip_entry(panel, monkeypatch):
+    queries = []
+    real = panel.service.list_zips
+    def observed(query, unmatched):
+        queries.append(query)
+        return real(query, unmatched)
+    def unreadable():
+        raise OSError('anonymous status unavailable')
+    monkeypatch.setattr(panel.service, 'list_zips', observed)
+    with monkeypatch.context() as m:
+        m.setattr(panel.service.snapshots, 'list_sources', unreadable)
+        assert not panel.refresh_archive_status()
+    assert not queries and 'anonymous status unavailable' in panel.notice.toolTip()
+    panel.tabs.setCurrentIndex(1)
+    assert queries == [''] and 'anonymous status unavailable' not in panel.notice.toolTip()
 
 
 def test_local_filter_keeps_persistent_warning_and_full_refresh_after_drag(panel, monkeypatch):

@@ -2,7 +2,7 @@
 
 import re
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, Signal, QSize, QDate, QLocale, QPoint, QRect, QSignalBlocker, QTimer
@@ -33,7 +33,7 @@ from workbox.desktop.control_styles import control_style
 from workbox.desktop.fluent_views import (WorkbenchListWidget, WorkbenchTableWidget, configure_native_scroll,
                           batch_progress_summary, batch_progress_details, ProjectListDelegate, PROJECT_NAME_ROLE,
                           PROJECT_DETAIL_ROLE, PROJECT_BATCH_MARKERS_ROLE)
-from workbox.projects.database import STATUSES, project_display_label, project_display_status
+from workbox.projects.database import DELIVERY_TIMEZONE, STATUSES, project_display_label, project_display_status
 from workbox.desktop.project_date_filter import ProjectDateFilter
 from workbox.desktop.toolbox_board import ProjectBoard
 from workbox.desktop.floating import DropSurface
@@ -114,7 +114,16 @@ class ProjectList(WorkbenchListWidget):
         self.setResizeMode(QListView.Fixed)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
+    def keyPressEvent(self, event):
+        if self.property('projectScopePending') and event.key() not in (Qt.Key_Tab, Qt.Key_Backtab):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def contextMenuEvent(self, event):
+        if self.property('projectScopePending'):
+            event.accept()
+            return
         keyboard = event.reason() == QContextMenuEvent.Keyboard
         item = self.currentItem() if keyboard else self.itemAt(event.pos())
         if item is not None:
@@ -338,6 +347,8 @@ class CompactPanel(DropSurface, QWidget):
     delivery_linkage_retry_requested = Signal(int, str)
     board_file_drag_requested = Signal(int, object)
     site_delivery_sync_requested = Signal(int, str)
+    copy_release_requested = Signal(int)
+    copy_restore_requested = Signal(int,int)
     site_start_sync_requested = Signal(int)
     history_archive_requested = Signal(int, int)
     rename_requested = Signal(int, str)
@@ -377,6 +388,8 @@ class CompactPanel(DropSurface, QWidget):
         self._delivery_failures = ()
         self.refreshing = False
         self._project_read_error = ''
+        self._auxiliary_read_errors = {}
+        self._detail_error_owner = None
         self._storage_notice = ''
         self._notice_message = ''
         self._notice_kind = 'persistent'
@@ -387,8 +400,19 @@ class CompactPanel(DropSurface, QWidget):
         self._personal_site_workspace_active = False
         self.delivery_linkage_page = None
         self._project_rows = {}
+        self._zip_scope = None
+        self._zip_result_service = None
+        self._zip_result_epoch = 0
+        self._zip_page_active = False
+        self._zip_reentry_pending = False
+        self._zip_result_ids = frozenset()
+        self._zip_menu_token = None
         self._project_board_mode = False
         self.project_scope = None
+        self._requested_project_query = None
+        self._project_query_generation = 0
+        self._applied_project_generation = -1
+        self._project_query_locked = False
         self._refresh_after_drag = False
         self.today_dialog = None
         self.setObjectName('manager')
@@ -873,6 +897,10 @@ class CompactPanel(DropSurface, QWidget):
         self.project_view_tools.setSpacing(6)
         self.project_view_header.hide()
         pl.addWidget(self.project_view_header)
+        self.project_query_notice = label('筛选结果尚未更新，旧项目暂不可操作。', 'subtle')
+        self.project_query_notice.setAccessibleName('项目筛选状态')
+        self.project_query_notice.hide()
+        pl.addWidget(self.project_query_notice)
         self.project_board = ProjectBoard()
         self.project_board.project_requested.connect(self.open_board_project)
         self.project_board.project_title_clicked.connect(self.switch_board_project)
@@ -947,8 +975,9 @@ class CompactPanel(DropSurface, QWidget):
         self.zip_menu_button.setObjectName('zipActionsButton')
         self.zip_menu = QMenu(self.zip_menu_button)
         self.zip_menu_button.setMenu(self.zip_menu)
-        self.zip_locate_action = self.zip_menu.addAction('定位文件夹', self.locate_zip)
-        self.approve_action = self.zip_menu.addAction('标记可用版本', self.approve_package)
+        self.zip_menu.aboutToShow.connect(self._pin_zip_menu_selection)
+        self.zip_locate_action = self.zip_menu.addAction('定位文件夹', lambda: self._run_zip_menu_action(self.locate_zip))
+        self.approve_action = self.zip_menu.addAction('标记可用版本', lambda: self._run_zip_menu_action(self.approve_package))
         self.zip_menu.addSeparator()
         self.scan_action = self.zip_menu.addAction('检查归档', self.request_zip_scan)
         self.zip_menu.addAction('打开归档根目录',
@@ -1027,21 +1056,22 @@ class CompactPanel(DropSurface, QWidget):
         self.files_button.clicked.connect(self.files_requested)
         self.sources_button.clicked.connect(self.show_sources)
         self.recognize_button.clicked.connect(self.recognize_package)
-        self.zip_list.itemSelectionChanged.connect(self.update_actions)
+        self.zip_list.itemSelectionChanged.connect(self._zip_selection_changed)
         self.exit_button.clicked.connect(self.quit_requested)
         self.background_button.clicked.connect(self.background_requested)
         self.cancel_button.clicked.connect(self.cancel_requested)
         self.search.textChanged.connect(self._search_changed)
         self.batch_filter.currentIndexChanged.connect(self._refresh_project_filters)
         self.added_date_filter.changed.connect(self._refresh_project_filters)
-        self.unmatched.toggled.connect(self.refresh)
+        self.unmatched.toggled.connect(self._zip_filter_changed)
         self.project_list.itemSelectionChanged.connect(self.select_project)
         self.project_list.currentItemChanged.connect(self._preview_current_project)
         self.project_list.itemClicked.connect(self._remember_clicked_project_detail)
         self.project_list.itemActivated.connect(self.show_project_detail)
         self.project_detail_button.clicked.connect(self.show_project_detail)
         self.project_list.itemDoubleClicked.connect(
-            lambda item: self.workspace_requested.emit(item.data(Qt.UserRole)))
+            lambda item: self.workspace_requested.emit(item.data(Qt.UserRole))
+            if not self._project_query_locked and item.data(Qt.UserRole) in self._project_rows else None)
         self.project_list.project_context_requested.connect(self.show_project_context_menu)
         self.archive_filter.currentIndexChanged.connect(self._refresh_project_filters)
         self.due_filter.currentIndexChanged.connect(self._refresh_project_filters)
@@ -1064,10 +1094,14 @@ class CompactPanel(DropSurface, QWidget):
             lane.scroll.verticalScrollBar().sliderReleased.connect(self._finish_scroll)
         if project_board_default:
             self._enable_project_board()
-        self.refresh()
+        self._initial_read_completed = self.refresh()
         self.task_groups_page = None
         self.build_advanced_menu(theme_menu)
         self.sync_navigation()
+
+    def can_reuse_initial_read(self):
+        return (self._initial_read_completed is True and self.tabs.currentIndex() == 0
+                and self._today_delivery_day == datetime.now(DELIVERY_TIMEZONE).date().isoformat())
 
     def build_advanced_menu(self, theme_menu):
         self.advanced_menu = QMenu(self.settings_button)
@@ -1145,20 +1179,23 @@ class CompactPanel(DropSurface, QWidget):
             self.scan_requested.emit()
 
     def restore_team_start_page(self):
+        """Restore as before; report whether startup may have touched team state."""
         from workbox.team_delivery.configuration import ORIGINAL_PROFILE_NAME
         from workbox.team_delivery.original_login_store import OriginalLoginStoreError
 
         directory = self.service.db.path.parent / '团队交件'
         credential = None
+        unreadable = False
         try:
             credential = self._original_login_store().read()
         except OriginalLoginStoreError as error:
             self.show_notice(str(error))
+            unreadable = True
         try:
             saved_original = (directory / ORIGINAL_PROFILE_NAME).is_dir()
             configured = (directory / 'workbox-url.txt').is_file()
         except OSError:
-            return
+            return True
         if credential is not None:
             if self._prepare_team_delivery():
                 controller = self.team_controller
@@ -1169,6 +1206,7 @@ class CompactPanel(DropSurface, QWidget):
                 QTimer.singleShot(0, controller, controller.resume_original_session)
         elif configured:
             self.open_team_delivery()
+        return unreadable or credential is not None or saved_original or configured
 
     def _original_login_store(self):
         from workbox.team_delivery.application import LIVE_SITE_URL
@@ -1310,6 +1348,18 @@ class CompactPanel(DropSurface, QWidget):
 
     def sync_navigation(self, *_):
         index = self.tabs.currentIndex()
+        zip_active = index == 1
+        if zip_active != self._zip_page_active:
+            self._zip_page_active = zip_active
+            if not zip_active:
+                self._zip_reentry_pending = True
+                self._discard_zip_results()  # cancel open menus and confirmations from the visit
+            elif self._zip_reentry_pending:
+                self._zip_reentry_pending = False
+                # A full refresh while this page was hidden can populate rows, not authorize them.
+                self._discard_zip_results()
+                if self.refreshing:
+                    QTimer.singleShot(0, self, self._refresh_zip_on_return)
         if index != 0:
             self.project_filter_panel.hide()
             self.bulk_bar.hide()
@@ -1339,6 +1389,10 @@ class CompactPanel(DropSurface, QWidget):
             self.sync_advanced_actions()
         if (index == 1 and hasattr(self, 'scan_action') and not self.refreshing
                 and getattr(self, '_zip_scope', None) != (self.search.text(), self.unmatched.isChecked())):
+            self.refresh()
+
+    def _refresh_zip_on_return(self):
+        if self.tabs.currentIndex() == 1 and self._zip_scope != self._zip_query_scope():
             self.refresh()
 
     def refresh_type_controls(self):
@@ -1408,11 +1462,15 @@ class CompactPanel(DropSurface, QWidget):
         self.search.setFocus()
 
     def selected_project_ids(self):
+        if self._project_query_locked:
+            return ()
         if self._project_board_mode:
             return self.project_board.selected_ids
         return tuple(item.data(Qt.UserRole) for item in self.project_list.selectedItems() if not item.isHidden())
 
     def select_all_projects(self):
+        if self._project_query_locked:
+            return
         if self._project_board_mode:
             self.project_board.select_all()
         else:
@@ -1425,6 +1483,8 @@ class CompactPanel(DropSurface, QWidget):
             self.project_list.clearSelection()
 
     def copy_board_project_names(self):
+        if self._project_query_locked:
+            return
         rows = [self._project_rows[pid] for pid in self.project_board.selected_ids
                 if pid in self._project_rows]
         names = [row.get('copy_name', row['name']) for row in rows]
@@ -1436,6 +1496,8 @@ class CompactPanel(DropSurface, QWidget):
                 self.copied_pending_projects.emit(pending)
 
     def project_export_ids(self, *, checked=False):
+        if self._project_query_locked:
+            return ()
         if checked:
             return self.selected_project_ids()
         if self._project_board_mode:
@@ -1446,7 +1508,7 @@ class CompactPanel(DropSurface, QWidget):
     def sync_project_export_actions(self):
         count = len(self._project_rows) if self._project_board_mode else self.project_list.count()
         checked = len(self.project_export_ids(checked=True))
-        available = (not self.business_page_busy() and not self._project_read_error
+        available = (not self.business_page_busy() and not self._project_query_locked and not self._project_read_error
                      and not self._refresh_after_drag)
         self.project_export_button.setEnabled(not self.business_page_busy())
         self.project_export_filtered_action.setText(f'导出当前筛选结果（{count}项）')
@@ -1502,16 +1564,74 @@ class CompactPanel(DropSurface, QWidget):
         self.active_project_filters.setVisible(visible > 0)
 
     def _search_changed(self, *_):
+        self._invalidate_changed_zip_scope()
         if self.tabs.currentIndex() == 0:
             self._refresh_project_filters()
         else:
             self.refresh()
 
+    def _zip_filter_changed(self, *_):
+        self._invalidate_changed_zip_scope()
+        self.refresh()
+
+    def _invalidate_changed_zip_scope(self):
+        if self._zip_scope is not None and self._zip_scope != self._zip_query_scope():
+            self._discard_zip_results()
+
     def _refresh_project_filters(self, *_, preserve_project_position=False):
         self.refresh(preserve_project_position=preserve_project_position, _project_only=True)
 
+    def _project_filter_scope(self):
+        status = None if self._project_board_mode else next(
+            (s for s, control in self.status_buttons.items() if control.isChecked()), None)
+        return (self.search.text(), status, self.batch_filter.currentData(), self.archive_filter.currentData(),
+                self.due_filter.currentData(), self.urgent_filter.isChecked(), self.type_filter.currentData(),
+                self.added_date_filter.selection())
+
+    def _record_project_query(self, scope):
+        key = (self.service, self._project_board_mode, scope)
+        if key != self._requested_project_query:
+            self._requested_project_query = key
+            self._project_query_generation += 1
+        return self._project_query_generation
+
+    def _lock_project_query(self, locked):
+        if self._project_query_locked == locked:
+            return
+        self._project_query_locked = locked
+        self.project_query_notice.setVisible(locked)
+        self.project_list.setProperty('projectScopePending', locked)
+        # Disable result surfaces, not their scroll bars: a real held thumb must
+        # still receive its release even when the currently displayed rows are stale.
+        if locked:
+            self._query_disabled_surfaces = [surface for surface in (
+                self.project_list.viewport(), self.document_side, self.project_selection_tools,
+                self.project_detail_button, self.bulk_bar, *(lane.scroll.viewport() for lane in self.project_board.lanes.values()))
+                if not surface.testAttribute(Qt.WA_ForceDisabled)]
+            for surface in self._query_disabled_surfaces:
+                surface.setEnabled(False)
+            self.bulk_bar.hide()
+        else:
+            for surface in self._query_disabled_surfaces:
+                surface.setEnabled(True)
+            self._query_disabled_surfaces = []
+
+    def dragEnterEvent(self, event):
+        if self._project_query_locked and self.tabs.currentIndex() == 0:
+            event.ignore()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if self._project_query_locked and self.tabs.currentIndex() == 0:
+            event.ignore()
+            return
+        super().dropEvent(event)
+
     def refresh(self, *_, preserve_project_position=False, _project_only=False):
+        self._invalidate_changed_zip_scope()
         board_mode = self._project_board_mode
+        generation = self._record_project_query(self._project_filter_scope())
         detail_open = self._project_detail_open
         detail_id = self.document_pane.project_id if detail_open else None
         restore_card_focus = board_mode and detail_open and self.project_board.project_has_focus(detail_id)
@@ -1519,19 +1639,21 @@ class CompactPanel(DropSurface, QWidget):
                  *(lane.scroll for lane in self.project_board.lanes.values()))
         if getattr(self, '_board_dragging', False) or any(view.verticalScrollBar().isSliderDown() for view in views):
             self._refresh_after_drag = True
+            if self._applied_project_generation != generation:
+                self._lock_project_query(True)
             self._deferred_refresh_full = getattr(self, '_deferred_refresh_full', False) or not _project_only
             self.sync_project_export_actions()
-            return
+            return False
         self._refresh_after_drag = False
         self._deferred_refresh_full = False
         self.refreshing = True
+        complete = False
         try:
             try:
                 if not _project_only:
                     self.refresh_type_controls()
                 batch = self.batch_filter.currentData()
-                status = None if board_mode else next((s for s, b in self.status_buttons.items() if b.isChecked()), None)
-                scope = (self.search.text(), status, batch, self.archive_filter.currentData(), self.due_filter.currentData(), self.urgent_filter.isChecked(), self.type_filter.currentData(), self.added_date_filter.selection())
+                scope = self._project_filter_scope()
                 deleted_view = scope[3] == 'deleted'
                 snapshot = self.service.project_workbench_snapshot(
                     scope[0], scope[1], scope[2], scope[5],
@@ -1548,11 +1670,16 @@ class CompactPanel(DropSurface, QWidget):
                         deleted=deleted_view, type_id=scope[6], use_board_urgency=board_mode,
                         **self.added_date_filter.filter_kwargs())
             except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+                if not _project_only:
+                    self._discard_zip_results()
                 self._project_read_error = ('项目清单读取失败，保留上次结果；请调整搜索或筛选重试。\n'
                                             + str(error))
+                self._lock_project_query(True)
                 self._render_notice()
                 self.sync_project_export_actions()
-                return
+                return False
+            if generation != self._project_query_generation:
+                return False
             if self._project_read_error:
                 self._project_read_error = ''
                 self._render_notice()
@@ -1620,11 +1747,27 @@ class CompactPanel(DropSurface, QWidget):
             self.project_count_context.setToolTip('按北京时间的首次记录日期筛选项目，各状态显示当前件数。更改文件或状态不会改变首次记录日期。')
             if not _project_only:
                 try:
-                    self._refresh_other_views()
+                    complete = self._refresh_other_views()
                 except (OSError, RuntimeError, sqlite3.Error) as error:
-                    self.show_notice('ZIP 或待核对信息读取失败：' + str(error))
+                    self._discard_zip_results()
+                    self._set_auxiliary_read_error('views', 'ZIP 或待核对信息读取失败：' + str(error))
         finally:
             self.refreshing = False
+        # A missing batch can normalize itself to "all" within the same read.
+        # Only the exact controls/applied snapshot may unlock result actions.
+        if generation != self._project_query_generation or self._project_filter_scope() != scope:
+            self._record_project_query(self._project_filter_scope())
+            self._lock_project_query(True)
+            QTimer.singleShot(0, self, self._refresh_project_filters)
+            return False
+        self._requested_project_query = (self.service, board_mode, scope)
+        self._applied_project_generation = generation
+        self._lock_project_query(False)
+        # Only a successfully applied result can prove that a failed detail left scope.
+        if self._detail_error_owner is not None:
+            service, failed_id = self._detail_error_owner
+            if service is not self.service or failed_id not in self._project_rows:
+                self._set_detail_read_error()
         if board_mode and not detail_open:
             self.update_actions()
         else:
@@ -1632,8 +1775,13 @@ class CompactPanel(DropSurface, QWidget):
             if restore_card_focus and not self.project_board.project_has_focus(detail_id):
                 if not self.project_board.focus_project(detail_id, select=False):
                     self.search.setFocus(Qt.OtherFocusReason)
+        return complete
 
     def _refresh_other_views(self):
+        source_service = self.service
+        scope = self._zip_query_scope()
+        self._zip_result_epoch += 1
+        read_epoch = self._zip_result_epoch
         self._zip_scope = None
         receipts = self.service.pending_receipts()
         populate(self.receipt_list, receipts, lambda r: r['raw_text'][:70].replace('\n', ' ') + '\n' + r['reason'])
@@ -1645,12 +1793,20 @@ class CompactPanel(DropSurface, QWidget):
         self._review_count = len(receipts)
         self.nav_review.setVisible(bool(receipts) or self.tabs.currentIndex() == 2)
         self.resize_navigation()
-        zips = self.service.list_zips(self.search.text(), self.unmatched.isChecked())
+        zips = self.service.list_zips(*scope)
         try:
             snapshot_versions = self.service.snapshots.list_versions()
         except (OSError, RuntimeError, sqlite3.Error) as error:
-            self.zip_attention_failed(error)
+            if read_epoch == self._zip_result_epoch:
+                self.zip_attention_failed(error, versions=True)
             return False
+        if read_epoch != self._zip_result_epoch:
+            return False  # a newer request/selection owns the result
+        if source_service is not self.service or scope != self._zip_query_scope():
+            self._discard_zip_results()
+            return False
+        # A lightweight idle count cannot verify a previously unreadable version list.
+        self._set_auxiliary_read_error('archive-versions', '')
         versions = {v['zip_id']: v for v in snapshot_versions}
         ordinal, totals = {}, {}
         for version in sorted(versions.values(), key=lambda v: v['zip_id']):
@@ -1664,9 +1820,62 @@ class CompactPanel(DropSurface, QWidget):
             if version:
                 details = self.zip_count_details(version)
                 item.setToolTip('来源：' + version['source_path'] + '\n归档：' + version['path'] + ('\n合包核对：' + version['bundle_reason'] if version.get('bundle_reason') else '') + ('\n' + details if details else ''))
-        self.refresh_archive_status(versions=snapshot_versions)
-        self._zip_scope = (self.search.text(), self.unmatched.isChecked())
-        return True
+        self._set_auxiliary_read_error('views', '')
+        complete = self.refresh_archive_status(versions=snapshot_versions)
+        if read_epoch != self._zip_result_epoch:
+            return False
+        if source_service is not self.service or scope != self._zip_query_scope():
+            self._discard_zip_results()
+            return False
+        if 'archive' not in self._auxiliary_read_errors:
+            self._zip_result_ids = frozenset(row['id'] for row in zips)
+            self._zip_result_service = source_service
+            self._zip_scope = scope
+        return complete
+
+    def _zip_query_scope(self):
+        return self.search.text(), self.unmatched.isChecked()
+
+    def _discard_zip_results(self):
+        self._zip_scope = None
+        self._zip_result_service = None
+        self._zip_result_epoch += 1
+        self._zip_result_ids = frozenset()
+        self._zip_menu_token = None
+        self.zip_menu.close()
+        with QSignalBlocker(self.zip_list):
+            self.zip_list.clear()
+        self._update_zip_actions()
+
+    def _zip_action_token(self):
+        item = self.zip_list.currentItem()
+        if (self.tabs.currentIndex() != 1 or self.refreshing or self._zip_result_service is not self.service
+                or self._zip_scope != self._zip_query_scope()
+                or item is None or not item.isSelected() or item.isHidden()):
+            return None
+        zid = item.data(Qt.UserRole)
+        if zid in self._zip_result_ids:
+            return (self.service, self._zip_result_epoch, zid)
+        return None
+
+    def _zip_selection_changed(self):
+        self._zip_result_epoch += 1
+        self.update_actions()
+
+    def _pin_zip_menu_selection(self):
+        self._zip_menu_token = self._zip_action_token()
+
+    def _run_zip_menu_action(self, action):
+        # A popup command belongs to the row shown when that menu was opened.
+        token, self._zip_menu_token = self._zip_menu_token, None
+        if token is not None and token == self._zip_action_token():
+            action()
+
+    def _zip_confirmation_current(self, token):
+        if not self.busy and token is not None and token == self._zip_action_token():
+            return True
+        self.show_notice('ZIP 列表或选择已更新，本次操作未提交。请重新选择当前 ZIP。')
+        return False
 
     def refresh_batch_filter(self, options, batch):
         signature = tuple((item['key'], item['label'], item['code'], batch_progress_details(item))
@@ -1701,15 +1910,18 @@ class CompactPanel(DropSurface, QWidget):
         self.nav_zip.setVisible(bool(details) or self.tabs.currentIndex() == 1)
         self.resize_navigation()
 
-    def zip_attention_failed(self, error):
+    def zip_attention_failed(self, error, *, versions=False):
         # 不将读取失败当作异常已清空；保留上次计数并提供可见入口。
+        self._discard_zip_results()
         self._zip_attention_unreadable = True
         self.sync_zip_navigation()
-        self.archive_status.setText('ZIP 归档状态暂不可读。')
+        self.archive_status.setText('ZIP 归档状态暂不可读。请重新打开 ZIP 页或刷新后，再选择文件。')
         self.archive_status.setToolTip(str(error))
         self.archive_status.show()
         self.sources_button.show()
-        self.show_notice('ZIP 归档状态读取失败：' + str(error))
+        key = 'archive-versions' if versions else 'archive'
+        caption = 'ZIP 归档状态读取失败：' if versions else 'ZIP 归档统计读取失败：'
+        self._set_auxiliary_read_error(key, caption + str(error))
 
     def refresh_archive_status(self, *, versions=None):
         try:
@@ -1720,25 +1932,29 @@ class CompactPanel(DropSurface, QWidget):
             sources = self.service.snapshots.list_sources()
         except (OSError, RuntimeError, sqlite3.Error) as error:
             self.zip_attention_failed(error)
-            return
+            return False
         errors = sum(s.get('state') == 'error' for s in sources)
         self._zip_review_count = review_count
         self._zip_error_count = errors
-        self._zip_attention_unreadable = False
+        versions_error = self._auxiliary_read_errors.get('archive-versions', '')
+        self._zip_attention_unreadable = bool(versions_error)
         self.sync_zip_navigation()
         pending_count = sum(s.get('state') == 'pending' for s in sources)
         settings = self.service.workspaces.settings()
         delay = settings['stable_seconds']
         status = [f'{count} 个{caption}' for count, caption in
                   ((review_count, '合包待核对'), (pending_count, '等待归档'), (errors, '归档异常')) if count]
+        if versions_error:
+            status.insert(0, 'ZIP 归档版本列表暂不可读。')
         self.archive_status.setText(' · '.join(status))
-        self.archive_status.setToolTip(f'文件稳定 {delay} 秒后归档。原 ZIP 保留，归档保留原名，新内容另存版本。'
-                                       + zip_delivery_hint(settings))
+        self.archive_status.setToolTip(versions_error or (f'文件稳定 {delay} 秒后归档。原 ZIP 保留，归档保留原名，新内容另存版本。'
+                                                         + zip_delivery_hint(settings)))
         self.archive_status.setVisible(bool(status))
-        self.sources_button.setVisible(errors > 0)
+        self.sources_button.setVisible(bool(versions_error) or errors > 0)
         self.status_buttons['待交付'].setToolTip('普通文件成功收录后设为待交付。' + zip_delivery_hint(settings))
         self.status_buttons['已交付'].setToolTip(zip_delivery_hint(settings) + ' 也可通过项目右键菜单人工确认。')
-        self.refresh_today_count()
+        self._set_auxiliary_read_error('archive', '')
+        return self.refresh_today_count()
 
     def refresh_today_count(self):
         try:
@@ -1746,12 +1962,14 @@ class CompactPanel(DropSurface, QWidget):
         except (OSError, RuntimeError, sqlite3.Error) as error:
             self.today_button.setAccessibleDescription('今日工作量暂不可读，请再次点击刷新。')
             self.today_button.setToolTip(f'今日工作量读取失败：{error}。再次点击可刷新。')
-            return
+            return False
+        self._today_delivery_day = summary['day']
         self._today_caption = f"今日工作量 {summary['project_count']}"
         self._today_compact_caption = str(summary['project_count']) if summary['project_count']<100 else '99+'
         self.today_button.setAccessibleDescription(self._today_caption)
         self.resize_navigation()
         self.today_button.setToolTip(f"{summary['day']}（北京时间）：{summary['project_count']} 个首次交付项目计入个人工作量，{summary['event_count']} 次交付记录。每个项目只计首次有效交付；补交只保留记录。代交项目可排除个人工作量并随时恢复，项目的已交付状态不变。点击刷新并管理。")
+        return True
 
     def show_today_deliveries(self):
         from workbox.desktop.delivery_ui import TodayDeliveryDialog
@@ -1847,11 +2065,13 @@ class CompactPanel(DropSurface, QWidget):
             item = self._project_preview_item(items)
             pid = item.data(Qt.UserRole) if item is not None else None
             self.current_project = None
+            detail_error = ''
             if pid is not None and not batch_preview:
                 try:
                     self.current_project = self.service.get_project(pid)
                 except (OSError, RuntimeError, sqlite3.Error, KeyError) as error:
-                    self.show_notice('项目详情读取失败，请刷新或重新选择项目重试。\n' + str(error))
+                    detail_error = '项目详情读取失败，请刷新或重新选择项目重试。\n' + str(error)
+            self._set_detail_read_error(pid, detail_error)
             p = self._project_rows.get(pid) if batch_preview else self.current_project
             self.project_title.setText(p['name'] if p else '')
             self.document_heading.setVisible(p is not None)
@@ -1978,7 +2198,11 @@ class CompactPanel(DropSurface, QWidget):
                                 for p in projects)
         self.change_type_button.setEnabled(type_editable)
         self.sync_advanced_actions()
-        zid = selected(self.zip_list) if self.zip_list.selectedItems() else None
+        self._update_zip_actions()
+
+    def _update_zip_actions(self):
+        token = self._zip_action_token()
+        zid = token[2] if token is not None else None
         bundle = self.service.db.get_zip_bundle(zid) if zid is not None else None
         is_bundle = zid is not None and bool(bundle or self.service.is_bundle_candidate(self.service.db.get_zip(zid)['filename']))
         self.link_button.setVisible(zid is not None and not is_bundle)
@@ -2026,6 +2250,8 @@ class CompactPanel(DropSurface, QWidget):
                 and not self._delivery_pending.intersection(ids))
 
     def _action_project(self, project_id, *, editable=False, queue_delivery=False):
+        if self._project_query_locked and self.tabs.currentIndex() == 0:
+            return None
         if (queue_delivery and not self._can_queue_delivery((project_id,))) or (self.busy and not queue_delivery):
             return None
         try:
@@ -2041,6 +2267,9 @@ class CompactPanel(DropSurface, QWidget):
         return None if editable and (project.get('archived_at') or project.get('deleted_at')) else project
 
     def project_context_menu(self, project_id):
+        if self._project_query_locked:
+            return None
+        generation = self._project_query_generation
         try:
             project = self.service.get_project(project_id)
         except KeyError:
@@ -2055,7 +2284,11 @@ class CompactPanel(DropSurface, QWidget):
         def add(parent, text, callback, enabled=True):
             item = parent.addAction(text)
             item.setEnabled(bool(enabled))
-            item.triggered.connect(callback)
+            # Menus can outlive the snapshot: even a same-text A→B→A
+            # transition invalidates callbacks captured for an old selection.
+            item.triggered.connect(lambda _checked=False: callback()
+                                   if not self._project_query_locked and generation == self._project_query_generation
+                                   else None)
             return item
 
         batch_ids = self.selected_project_ids()
@@ -2112,7 +2345,7 @@ class CompactPanel(DropSurface, QWidget):
                 item.setChecked(state == project['status'])
                 group.addAction(item)
             menu.addSeparator()
-            urgent = add(menu, '加急', lambda checked: self.change_urgent(project_id, checked), editable)
+            urgent = add(menu, '加急', lambda: self.change_urgent(project_id, urgent.isChecked()), editable)
             urgent.setCheckable(True)
             urgent.setChecked(bool(project['urgent']))
         if hasattr(self.service, 'list_project_types'):
@@ -2146,8 +2379,20 @@ class CompactPanel(DropSurface, QWidget):
                        and not any(project.get(key) for key in ('archived_at', 'deleted_at', 'block_reason')))
         delivery.setToolTip('选择归档项目工作文件，或明确指定一个 ZIP 版本；首次交付计入当天统计，补交只保留记录。')
         original_task_id = project.get('original_task_id')
+        if not batch_ids and editable and project['status']=='已交付':
+            if project.get('copy_recovery_event_id') and not project.get('reworked_as_id'):
+                add(menu,'恢复已回收工作副本…',lambda: self.copy_restore_requested.emit(
+                    project_id,project['copy_recovery_event_id']))
+            elif getattr(self.service,'working_copy_release_enabled',False) and not project.get('reworked_as_id'):
+                add(menu,'预览工作副本回收…',lambda: self.copy_release_requested.emit(project_id))
         if not batch_ids and editable and project.get('website_ready_review') == 1:
-            add(menu, '作为新项目重做…', lambda: self.request_site_rework(project_id))
+            # An open menu must not borrow proof from a later login to the same account.
+            try:
+                rework_token = self.service.preview_site_rework(project_id)
+            except (ValueError, KeyError, OSError, sqlite3.Error):
+                rework_token = None
+            add(menu, '作为新项目重做…',
+                lambda: self.request_site_rework(project_id, rework_token), rework_token is not None)
         if not batch_ids and editable and project['status'] == '开发中' and original_task_id:
             action = add(menu, '补同步开工到这是家',
                          lambda: self.site_start_sync_requested.emit(project_id))
@@ -2176,9 +2421,13 @@ class CompactPanel(DropSurface, QWidget):
                 add(menu, '删除项目…', lambda: self.delete_project(project_id), active)
         return menu
 
-    def request_site_rework(self, project_id):
+    def request_site_rework(self, project_id, menu_token=None):
         try:
+            generation = self._project_query_generation
             token = self.service.preview_site_rework(project_id)
+            if self._project_query_locked or (menu_token is not None and token != menu_token):
+                self.show_notice('项目或账号已变更，请重新打开项目菜单。')
+                return
             text = (f'原站 #{token.task_id} · {token.title}\n本机已交付项目 #{project_id}。\n\n'
                     '建立独立的新项目和空工作目录？旧项目、归档和工作量保留，不会补发旧材料。')
             with transient_dialog(QMessageBox(QMessageBox.Question, '作为新项目重做', text,
@@ -2188,6 +2437,9 @@ class CompactPanel(DropSurface, QWidget):
                 dialog.button(QMessageBox.Yes).setText('建立新项目')
                 if dialog.exec() != QMessageBox.Yes:
                     return
+            if self._project_query_locked or generation != self._project_query_generation:
+                self.show_notice('项目范围已变更，请重新打开项目菜单。')
+                return
             new = self.service.create_site_rework(token, confirmed=True)
         except (ValueError, OSError, KeyError, sqlite3.Error) as error:
             self.show_notice(str(error))
@@ -2509,6 +2761,8 @@ class CompactPanel(DropSurface, QWidget):
             self.empty_delivery_requested.emit(project_id)
 
     def deliver_from_board(self, project_id):
+        if self._project_query_locked or project_id not in self._project_rows:
+            return
         if not self._can_queue_delivery((project_id,)) or (not self.busy and self.business_page_busy()):
             return
         self.board_delivery_requested.emit(project_id)
@@ -2520,9 +2774,11 @@ class CompactPanel(DropSurface, QWidget):
             self.folder_requested.emit(str(Path(version['path']).parent))
 
     def locate_zip(self):
-        zid = selected(self.zip_list)
-        if zid is not None:
-            self.folder_requested.emit(str(Path(self.service.db.get_zip(zid)['path']).parent))
+        token = self._zip_action_token()
+        if token is not None:
+            folder = str(Path(self.service.db.get_zip(token[2])['path']).parent)
+            if token == self._zip_action_token():
+                self.folder_requested.emit(folder)
 
     def rename_project(self, project_id):
         project = self._action_project(project_id, editable=True)
@@ -2550,15 +2806,15 @@ class CompactPanel(DropSurface, QWidget):
                 dialog.exec()
 
     def link_package(self):
-        zid = selected(self.zip_list)
-        if zid is None:
-            self.show_notice('请先选择一个 ZIP。')
+        token = self._zip_action_token()
+        if token is None or self.busy:
             return
+        zid = token[2]
         if self.service.db.get_zip_bundle(zid) or self.service.is_bundle_candidate(self.service.db.get_zip(zid)['filename']):
             self.recognize_package()
             return
         project_id = self.choose_file_project('交付包：' + self.service.db.get_zip(zid)['filename'])
-        if project_id is not None:
+        if project_id is not None and self._zip_confirmation_current(token):
             self.link_requested.emit(zid, project_id)
 
     def choose_file_project(self, filename):
@@ -2593,18 +2849,20 @@ class CompactPanel(DropSurface, QWidget):
         return None
 
     def approve_package(self):
-        zid = selected(self.zip_list)
-        if zid is None or self.busy:
+        token = self._zip_action_token()
+        if token is None or self.busy:
             return
+        zid = token[2]
         count = len(self.service.db.zip_project_ids(zid))
         answer = QMessageBox.question(self, '标记可用版本', f'你已检查这个版本并确认可用？\n\n将设为关联的 {count} 个项目的可用版本。该标记不会确认交付，后续新归档不会替换此标记。', QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer == QMessageBox.Yes:
+        if answer == QMessageBox.Yes and self._zip_confirmation_current(token):
             self.approve_requested.emit(zid)
 
     def recognize_package(self):
-        zid = selected(self.zip_list)
-        if zid is None or self.busy:
+        token = self._zip_action_token()
+        if token is None or self.busy:
             return
+        zid = token[2]
         record = self.service.db.get_zip(zid)
         bundle = self.service.db.get_zip_bundle(zid)
         dialog = QDialog(self)
@@ -2634,7 +2892,7 @@ class CompactPanel(DropSurface, QWidget):
         row.addWidget(confirm)
         layout.addLayout(row)
         with transient_dialog(dialog):
-            if dialog.exec() == QDialog.Accepted:
+            if dialog.exec() == QDialog.Accepted and self._zip_confirmation_current(token):
                 self.bundle_requested.emit(zid, batch.currentData())
 
     def edit_directories(self):
@@ -2700,7 +2958,8 @@ class CompactPanel(DropSurface, QWidget):
             self._storage_notice = message
             self._render_notice()
             return
-        if (self._project_read_error or self._storage_notice) and kind in ('intake-success', 'page-success'):
+        if (kind in ('intake-success', 'page-success')
+                and (self._project_read_error or self._storage_notice or self._auxiliary_read_errors)):
             return
         self._notice_message = message
         self._notice_kind = kind
@@ -2715,29 +2974,46 @@ class CompactPanel(DropSurface, QWidget):
         if self._notice_kind == kind:
             self.show_notice('')
 
+    def _set_detail_read_error(self, project_id=None, message=''):
+        self._detail_error_owner = (self.service, project_id) if message else None
+        self._set_auxiliary_read_error('detail', message)
+
+    def _set_auxiliary_read_error(self, key, message):
+        if message:
+            self._auxiliary_read_errors[key] = message
+        elif not self._auxiliary_read_errors.pop(key, None):
+            return
+        self._render_notice()
+
     def _render_notice(self):
         # 读取/恢复错误独立于任务进度，不能被后续成功提示或计时器冲掉。
-        priority_error = self._storage_notice or self._project_read_error
+        # A selected detail and the archive overview can fail in the same refresh.
+        # Keep the retry instruction first without dropping the other diagnostics.
+        detail_error = self._auxiliary_read_errors.get('detail', '')
+        other_errors = [message for key, message in self._auxiliary_read_errors.items() if key != 'detail']
+        priority_error = '\n'.join(filter(None, (self._storage_notice, self._project_read_error,
+                                                detail_error, *other_errors)))
         message = priority_error or self._notice_message
-        if self._storage_notice and self._project_read_error:
-            message += '\n' + self._project_read_error
         show_details = not priority_error and self._notice_kind == 'delivery-error'
         self.notice.setWordWrap(show_details)
         self.notice.setMaximumHeight(self.maximumHeight() if show_details else 72)
         self.notice.setTextInteractionFlags(
             Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard if show_details else Qt.NoTextInteraction)
-        self.notice.setText(message if show_details else (message.splitlines()[0] if message else ''))
+        headline = message.partition('\n')[0]
+        if detail_error and other_errors and not (self._storage_notice or self._project_read_error):
+            headline = ' · '.join([headline, *(error.partition('：')[0] for error in other_errors)])
+        self.notice.setText(message if show_details else headline)
         self.notice.setToolTip(message)
         self.notice.setAccessibleDescription(message)
         self.sync_notice_visibility()
-        if self._storage_notice or self._project_read_error:
+        if priority_error:
             self._notice_timer.stop()
         elif message and self._notice_pages:
             self._notice_timer.start()
 
     def sync_notice_visibility(self):
         self.notice.setVisible(bool(self.notice.toolTip()) and
-                               (bool(self._storage_notice or self._project_read_error)
+                               (bool(self._storage_notice or self._project_read_error or self._auxiliary_read_errors)
                                 or not self._notice_pages or self.tabs.currentWidget() in self._notice_pages))
 
     def closeEvent(self, event):
@@ -2902,8 +3178,11 @@ class CompactPanel(DropSurface, QWidget):
 
     def show_projects_page(self):
         self.tabs.setCurrentIndex(0)
-        if self._project_board_mode and self._project_detail_open:
-            self.show_project_queue()
+        if self._project_board_mode:
+            if self._project_detail_open:
+                self.show_project_queue()
+            else:
+                self._set_detail_read_error()
 
     def switch_board_project(self, project_id):
         if self._project_detail_open and project_id != self.document_pane.project_id:
@@ -2921,7 +3200,7 @@ class CompactPanel(DropSurface, QWidget):
         return self.document_pane.project_id == project_id
 
     def _drag_from_board(self, project_id, source):
-        if self.busy:
+        if self.busy or self._project_query_locked or project_id not in self._project_rows:
             return
         self._board_dragging = True
         try:
@@ -2946,6 +3225,7 @@ class CompactPanel(DropSurface, QWidget):
             self.project_back_button.setFocus(Qt.OtherFocusReason)
 
     def show_project_queue(self):
+        self._set_detail_read_error()
         was_detail_open = self._project_detail_open
         self._project_detail_open = False
         if self._project_board_mode:
@@ -3436,6 +3716,15 @@ class DirectorySettingsDialog(QDialog):
         archive_note = body_card(archives)
         archive_note.addWidget(label('规则用于新收录、新版本；已有归档保留原判定和历史记录。', 'subtle', True))
 
+        copy_note = body_card(archives)
+        self.working_copy_release = QCheckBox('交付后可预览并回收已验证工作副本')
+        self._copy_pref_at_open = service.workspaces.copy_preference_snapshot()
+        self.working_copy_release.setChecked(self._copy_pref_at_open[0])
+        copy_note.addWidget(self.working_copy_release)
+        copy_note.addWidget(label('仅限本机 Windows NTFS。保存后仅登记新收录并完成交付的受管副本；'
+                                  '不扫描旧项目，也不自动删除。右键已交付项目，按项目预览并确认。'
+                                  '外部原件、归档和手工草稿保留。关闭后仍可从原项目恢复。', 'subtle', True))
+
         types = group('项目类型')
         self.project_types_button = button('管理项目类型…')
         self.project_types_button.setEnabled(hasattr(service, 'list_project_types'))
@@ -3455,6 +3744,24 @@ class DirectorySettingsDialog(QDialog):
         self.shortcut_settings = ShortcutSettings(service, getattr(parent, 'window_shortcut', None))
         shortcut_body.addWidget(self.shortcut_settings)
         self.shortcut_settings.layout_changed.connect(self._queue_setting_card_layout)
+        from workbox.desktop.logon_startup import LogonStartup
+        startup_body = body_card(window_section)
+        self.logon_startup_check = QCheckBox('登录 Windows 后启动 WorkBox')
+        self.logon_startup_check.setObjectName('workboxLogonStartup')
+        startup_body.addWidget(self.logon_startup_check)
+        self.logon_startup_note = label('仅当前 Windows 账号；修改立即生效，不弹出主界面。若 Windows 已禁用该启动项，请在系统「启动应用」中核对。', 'subtle', True)
+        startup_body.addWidget(self.logon_startup_note)
+        try:
+            self._logon_startup = LogonStartup.for_installed_app()
+            self.logon_startup_check.setEnabled(self._logon_startup is not None)
+            if self._logon_startup is None:
+                self.logon_startup_note.setText('仅在 Windows 安装版中可设置开机自启。')
+            else:
+                self.logon_startup_check.setChecked(self._logon_startup.enabled())
+                self.logon_startup_check.clicked.connect(self._change_logon_startup)
+        except (OSError, ValueError) as exc:
+            self.logon_startup_check.setEnabled(False)
+            self.logon_startup_note.setText(f'无法读取自启设置：{exc}')
         layout.addStretch()
         self.error = InlineError()
         outer.addWidget(self.error)
@@ -3494,15 +3801,32 @@ class DirectorySettingsDialog(QDialog):
         self._initial_values = self._form_values()
         for edit in (self.work_root, self.archive_root):
             edit.textChanged.connect(self._update_pending)
-        for check in (self.auto_create_projects, self.auto_deliver_zip):
+        for check in (self.auto_create_projects, self.auto_deliver_zip, self.working_copy_release):
             check.toggled.connect(self._update_pending)
         for spin in (self.stable_seconds, self.zip_delivery_min_files):
             spin.valueChanged.connect(self._update_pending)
 
+    def _change_logon_startup(self, checked: bool) -> None:
+        try:
+            actual = self._logon_startup.set_enabled(checked)
+        except (OSError, ValueError) as exc:
+            try:
+                actual = self._logon_startup.enabled()
+            except (OSError, ValueError):
+                actual = not checked
+                self.logon_startup_check.setEnabled(False)
+            self.logon_startup_note.setText(f'未能更改自启：{exc}')
+        else:
+            self.logon_startup_note.setText(
+                '已设置登录后启动；如系统已禁用，请在 Windows「启动应用」中核对。'
+                if actual else '已关闭 WorkBox 开机自启。'
+            )
+        self.logon_startup_check.setChecked(actual)
+
     def _form_values(self):
         return (self.work_root.text(), self.archive_root.text(), self.stable_seconds.value(),
                 self.auto_create_projects.isChecked(), self.auto_deliver_zip.isChecked(),
-                self.zip_delivery_min_files.value())
+                self.zip_delivery_min_files.value(), self.working_copy_release.isChecked())
 
     def _update_pending(self, *_):
         dirty = self._form_values() != self._initial_values
@@ -3571,13 +3895,18 @@ class DirectorySettingsDialog(QDialog):
         self.auto_deliver_zip.setChecked(True)
         self.zip_delivery_min_files.setValue(4)
         self.stable_seconds.setValue(10)
+        self.working_copy_release.setChecked(False)
 
     def save(self):
         try:
+            requested = self.working_copy_release.isChecked()
+            changed = requested != self._copy_pref_at_open[0]
             self.service.workspaces.configure(self.work_root.text(), self.archive_root.text(), self.stable_seconds.value(),
                 auto_create_projects=self.auto_create_projects.isChecked(),
                 auto_deliver_zip=self.auto_deliver_zip.isChecked(),
-                zip_delivery_min_files=self.zip_delivery_min_files.value())
+                zip_delivery_min_files=self.zip_delivery_min_files.value(),
+                working_copy_release_enabled=requested if changed else None,
+                expected_copy_preference=self._copy_pref_at_open if changed else None)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             self.error.setText('设置未保存，请检查后重试：' + str(error))
             return

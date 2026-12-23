@@ -33,6 +33,7 @@ from workbox.projects.workflow_policy import (
     validate as validate_policy,
 )
 from workbox.storage.document_versions import DocumentVersions
+from workbox.storage.managed_copy_release import preference_enabled
 
 
 MAX_PROJECTS_PER_WORKSPACE_CALL = 500
@@ -48,6 +49,20 @@ def _workspace_operation(method):
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS workflow_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Track effective changes, including writes by older clients sharing this database.
+CREATE TABLE IF NOT EXISTS copy_release_preference_clock (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO copy_release_preference_clock VALUES(1,0);
+CREATE TRIGGER IF NOT EXISTS copy_release_pref_insert AFTER INSERT ON workflow_settings
+WHEN NEW.key='working_copy_release_enabled' AND NEW.value='true'
+BEGIN UPDATE copy_release_preference_clock SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS copy_release_pref_update AFTER UPDATE OF value ON workflow_settings
+WHEN NEW.key='working_copy_release_enabled' AND (NEW.value='true') != (OLD.value='true')
+BEGIN UPDATE copy_release_preference_clock SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS copy_release_pref_delete AFTER DELETE ON workflow_settings
+WHEN OLD.key='working_copy_release_enabled' AND OLD.value='true'
+BEGIN UPDATE copy_release_preference_clock SET revision=revision+1 WHERE singleton=1; END;
 CREATE TABLE IF NOT EXISTS workflow_archive_roots (
     path TEXT PRIMARY KEY COLLATE NOCASE,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -66,6 +81,61 @@ CREATE TABLE IF NOT EXISTS work_files (
     UNIQUE(project_id,path,sha256)
 );
 CREATE INDEX IF NOT EXISTS idx_work_files_project_hash ON work_files(project_id,sha256);
+CREATE TABLE IF NOT EXISTS managed_copy_births (
+    file_id INTEGER PRIMARY KEY REFERENCES work_files(id), identity TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS managed_copy_release_items (
+    event_id INTEGER NOT NULL REFERENCES delivery_events(id), file_id INTEGER NOT NULL REFERENCES work_files(id),
+    archive_id INTEGER NOT NULL, relative TEXT NOT NULL, identity TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'ready' CHECK(phase IN ('ready','intent','released','restored')),
+    PRIMARY KEY(event_id,file_id), UNIQUE(event_id,relative)
+);
+CREATE INDEX IF NOT EXISTS idx_managed_copy_release_file ON managed_copy_release_items(file_id);
+CREATE VIEW IF NOT EXISTS pending_managed_copy_recovery AS SELECT DISTINCT e.project_id,i.event_id
+    FROM managed_copy_release_items i JOIN delivery_events e ON e.id=i.event_id
+    WHERE i.phase IN ('intent','released');
+CREATE TABLE IF NOT EXISTS managed_copy_event_inventory (
+    event_id INTEGER PRIMARY KEY REFERENCES delivery_events(id), identities TEXT NOT NULL
+);
+-- Never start a new partial delivery by changing the status of an evicted
+-- workspace. The archive itself is always kept. Applies to older DB writers too.
+CREATE TRIGGER IF NOT EXISTS protect_released_materials BEFORE UPDATE OF status ON projects
+WHEN NEW.status!=OLD.status AND EXISTS (
+ SELECT 1 FROM managed_copy_release_items i JOIN delivery_events e ON e.id=i.event_id
+ WHERE e.project_id=OLD.id AND i.phase IN ('intent','released'))
+BEGIN SELECT RAISE(ABORT,'此项目有已回收工作副本，请先明确恢复工作副本。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_event_pointer BEFORE UPDATE OF delivered_at,delivered_zip_id ON projects
+WHEN (OLD.delivered_at,OLD.delivered_zip_id) IS NOT (NEW.delivered_at,NEW.delivered_zip_id)
+    AND EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id=OLD.id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再变更当前交付。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_delivery BEFORE INSERT ON delivery_events
+WHEN EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id=NEW.project_id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再登记新交付。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_undo BEFORE INSERT ON delivery_event_actions
+WHEN NEW.voided=1 AND EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE event_id=NEW.event_id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再撤销该交付。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_name BEFORE UPDATE OF name ON projects
+WHEN NEW.name!=OLD.name AND EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id=OLD.id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再改名。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_merge BEFORE INSERT ON project_merges
+WHEN EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id IN (NEW.source_id,NEW.target_id))
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再合并。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_archive_new BEFORE INSERT ON project_details
+WHEN NEW.archived_at IS NOT NULL AND EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id=NEW.project_id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再归档项目。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_archive_edit BEFORE UPDATE OF archived_at ON project_details
+WHEN NEW.archived_at IS NOT NULL AND EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id=NEW.project_id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再归档项目。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_delete BEFORE INSERT ON project_deletions
+WHEN EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id=NEW.project_id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再删除项目。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_rework BEFORE INSERT ON original_site_reworks
+WHEN EXISTS(SELECT 1 FROM pending_managed_copy_recovery WHERE project_id IN (NEW.old_id,NEW.new_id))
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再单独建立新轮。'); END;
+CREATE TRIGGER IF NOT EXISTS managed_copy_guard_workspace BEFORE UPDATE OF path,group_path ON project_workspaces
+WHEN (OLD.path,OLD.group_path) IS NOT (NEW.path,NEW.group_path) AND EXISTS(
+    SELECT 1 FROM pending_managed_copy_recovery WHERE project_id=OLD.project_id)
+BEGIN SELECT RAISE(ABORT,'请先恢复已回收的工作副本，再移动项目目录。'); END;
 '''
 
 
@@ -267,7 +337,19 @@ class WorkspaceManager:
             for row in connection.execute('SELECT key,value FROM workflow_settings'):
                 if row['key'] in defaults:
                     defaults[row['key']] = json.loads(row['value'])
+            defaults['working_copy_release_enabled'] = preference_enabled(connection)
         return defaults
+
+    @staticmethod
+    def _copy_preference_snapshot(connection):
+        row = connection.execute("""SELECT COALESCE(s.value='true',0),p.revision
+            FROM copy_release_preference_clock p LEFT JOIN workflow_settings s
+            ON s.key='working_copy_release_enabled' WHERE p.singleton=1""").fetchone()
+        return bool(row[0]), row[1]
+
+    def copy_preference_snapshot(self):
+        with self.db.connect() as connection:
+            return self._copy_preference_snapshot(connection)
 
     def archive_roots(self):
         """供自动扫描持续排除当前和历史归档目录，不迁移或删除历史内容。"""
@@ -294,7 +376,10 @@ class WorkspaceManager:
         return left == right or left.is_relative_to(right) or right.is_relative_to(left)
 
     def configure(self, work_root, archive_root, stable_seconds=10, *, auto_create_projects=None,
-                  auto_deliver_zip=None, zip_delivery_min_files=None, complete_setup=False):
+                  auto_deliver_zip=None, zip_delivery_min_files=None, complete_setup=False,
+                  working_copy_release_enabled=None, expected_copy_preference=None):
+        if working_copy_release_enabled is not None and type(working_copy_release_enabled) is not bool:
+            raise ValueError('工作副本回收选项必须是布尔值。')
         if type(complete_setup) is not bool:
             raise ValueError('首次设置完成标记必须是布尔值。')
         policy_changes = dict(auto_create_projects=auto_create_projects, auto_deliver_zip=auto_deliver_zip,
@@ -309,6 +394,12 @@ class WorkspaceManager:
         settings = dict(work_root=str(work), archive_root=str(archive), stable_seconds=stable_seconds)
         with self.db.connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
+            # Unchanged fields merge; an explicit edit must still match the
+            # opening snapshot, even if another window toggled away and back.
+            if expected_copy_preference is not None and (
+                    working_copy_release_enabled is None or
+                    self._copy_preference_snapshot(connection) != expected_copy_preference):
+                raise ValueError('工作副本回收设置已在其他窗口更改，本次未保存。请关闭并重新打开设置后再选择。')
             for row in connection.execute('SELECT path FROM document_history_roots'):
                 history_root = Path(row['path'])
                 if work == history_root or work.is_relative_to(history_root) or self._overlap(archive, history_root):
@@ -317,7 +408,14 @@ class WorkspaceManager:
             policy = read_policy(connection)
             policy.update({key: value for key, value in policy_changes.items() if value is not None})
             settings.update(policy)
+            settings['working_copy_release_enabled'] = (
+                preference_enabled(connection) if working_copy_release_enabled is None
+                else working_copy_release_enabled
+            )
             history = [Path(row['path']) for row in connection.execute('SELECT path FROM workflow_archive_roots')]
+            if (connection.execute('SELECT 1 FROM pending_managed_copy_recovery LIMIT 1').fetchone()
+                    and (work!=_path(self.settings()['work_root']) or archive!=_path(self.settings()['archive_root']))):
+                raise ValueError('存在已回收或待核对的工作副本，请先恢复，再迁移工作根目录或归档库。')
             if any(self._overlap(work, root) for root in history):
                 raise ValueError('工作目录不能与当前或历史 ZIP 归档目录相同或互相包含。')
             for row in connection.execute('SELECT path,group_path FROM project_workspaces'):
@@ -444,6 +542,9 @@ class WorkspaceManager:
                                      routing=routing, relative_path=relative_path, versions=versions)
 
     def _import_file(self, source, project_id, *, cancel_event=None, progress=None, routing=None, relative_path=None, versions):
+        from workbox.storage.managed_copy_release import assert_no_unrestored_release
+        with self.db.connect() as c:
+            assert_no_unrestored_release(c,project_id)
         if type(project_id) is not int or project_id < 1:
             raise ValueError('请先明确选择文件所属项目。')
         source = _path(source, allow_network=True)
@@ -544,6 +645,13 @@ class WorkspaceManager:
                                                  (project_id, metadata['source_path'], metadata['path'], metadata['filename'], metadata['size'], metadata['sha256'], metadata['mtime_ns'])).lastrowid
                     versions.register(connection, file_id)
                     file_row = dict(connection.execute('SELECT * FROM work_files WHERE id=?', (file_id,)).fetchone())
+                    # Attribution at the moment a *new local working copy* was
+                    # published. Never infer ownership retroactively by name/hash.
+                    if (not in_workspace and ordinary and preference_enabled(connection)
+                            and named_streams == {} and metadata.get('_verified_copy_lease')
+                            and metadata.get('identity') and not _is_remote_path(source)):
+                        connection.execute('INSERT INTO managed_copy_births VALUES (?,?)',
+                                           (file_id, json.dumps(metadata['identity'])))
                     record(file_row, 'copied')
                     self.db._mark_work_file_pending(connection, project_id, file_id)
                     _assert_intake_stream_set(lease, named_streams)

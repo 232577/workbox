@@ -1,14 +1,12 @@
 """Single-instance native lifecycle and sequential, cancellable intake jobs."""
 
 from collections import deque
-import hashlib
 import sqlite3
 from pathlib import Path
 import weakref
 
-from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, QLockFile, QPoint, QRect, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QObject, QPoint, QRect, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QRegion
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QMessageBox, QPlainTextEdit, QSystemTrayIcon, QVBoxLayout
 import shiboken6
 
@@ -23,6 +21,7 @@ from workbox.desktop.theme import apply_to
 from workbox.desktop.dialog_lifecycle import transient_dialog
 from workbox.desktop.window_environment import DesktopEnvironmentWatcher
 from workbox.desktop.global_shortcut import GlobalShortcut
+from workbox.desktop.data_session import DesktopDataSession
 
 STORAGE_RECOVERY_NOTICE = ('项目目录或文档版本需要恢复，收录与修改已暂停。\n'
                            '未开始的任务已取消；请保留现场并检查恢复记录。')
@@ -106,7 +105,7 @@ class FeedbackBubble(QFrame):
 class FloatingController(QObject):
     exit_requested = Signal()
 
-    def __init__(self, service, *, tray_enabled=True, project_board_default=False):
+    def __init__(self, service, *, tray_enabled=True, project_board_default=False, data_session=None):
         super().__init__()
         self.service = service
         self.tray_enabled = tray_enabled
@@ -120,7 +119,11 @@ class FloatingController(QObject):
         self.errors = []
         self.closed = False
         self.quitting = False
-        self.owns_lock = False
+        if data_session is not None and (data_session.path != service.db.path or not data_session.lock.isLocked()):
+            raise ValueError('无法接管未持有或属于其他数据库的 WorkBox 会话锁。')
+        self._data_session = data_session if data_session is not None else DesktopDataSession(service.db.path)
+        self.owns_lock = data_session is not None
+        self._startup_ready = False
         self.silent_current = False
         self.background_mode = False
         self.choosing_intake = False
@@ -139,9 +142,8 @@ class FloatingController(QObject):
         self.monitor_timer = QTimer(self)
         self.monitor_timer.setInterval(2000)
         self.monitor_timer.timeout.connect(lambda: self.check_archives(silent=True))
-        self.lock = QLockFile(str(service.db.path) + '.session.lock')
-        self.lock.setStaleLockTime(0)
-        self.server_name = 'WorkBox-' + hashlib.sha256(str(service.db.path).casefold().encode()).hexdigest()[:24]
+        self.lock = self._data_session.lock
+        self.server_name = self._data_session.server_name
 
     @property
     def busy(self):
@@ -189,28 +191,25 @@ class FloatingController(QObject):
             self._sync_panel_busy()
         return self.storage_blocked
 
-    def start(self, *, setup_callback=None):
-        if not self.lock.tryLock(0):
-            socket = QLocalSocket()
-            socket.connectToServer(self.server_name)
-            if socket.waitForConnected(1000):
-                socket.write(b'activate')
-                socket.waitForBytesWritten(1000)
-                socket.disconnectFromServer()
-            return False
-        self.owns_lock = True
-        self.server = QLocalServer(self)
-        QLocalServer.removeServer(self.server_name)
-        if not self.server.listen(self.server_name):
-            self.lock.unlock()
+    def start(self, *, setup_callback=None, show_panel_on_start=False):
+        if not self.owns_lock:
+            if not self._data_session.try_acquire(activate_existing=True):
+                return False
+            self.owns_lock = True
+        try:
+            self.server = self._data_session.listen()
+        except OSError:
+            self._data_session.release()
             self.owns_lock = False
-            raise OSError('无法建立本地单实例通信。')
+            raise
+        self.server.setParent(self)
         self.server.newConnection.connect(self._activate)
         # 目录恢复必须在单实例锁之后，避免第二次启动回滚正在执行的变更。
         recovery_errors = self.service.recover_project_changes()
         self.storage_blocked = self.service.storage_blocked
         # 持有单实例锁后才打开首次向导；此时没有收件入口或监视任务。
-        if setup_callback is not None and self.service.workspaces.setup_required():
+        needs_setup = setup_callback is not None and self.service.workspaces.setup_required()
+        if needs_setup:
             if not setup_callback():
                 self.shutdown()
                 return False
@@ -277,6 +276,8 @@ class FloatingController(QObject):
         self.panel.delivery_linkage_save_requested.connect(self.save_delivery_linkage)
         self.panel.delivery_linkage_retry_requested.connect(self.retry_delivery_linkage)
         self.panel.site_delivery_sync_requested.connect(self.request_site_delivery_sync)
+        self.panel.copy_release_requested.connect(self.preview_copy_release)
+        self.panel.copy_restore_requested.connect(self.restore_copy_release)
         self.panel.site_start_sync_requested.connect(self.request_site_start_sync)
         self.panel.history_archive_requested.connect(lambda pid, fid: self.enqueue(
             '移入历史文稿',
@@ -286,7 +287,7 @@ class FloatingController(QObject):
         saved = self.service.get_setting('orb_position', [available.right()-100, available.center().y()])
         self.orb.move(clamp_position(saved, self.orb.size()))
         self._restore_panel_geometry()
-        self.panel.restore_team_start_page()
+        team_idle = self.panel.restore_team_start_page() is False
         self.orb.show()
         # CompactPanel already populated its views during construction.
         self._sync_storage_blocked()
@@ -312,6 +313,17 @@ class FloatingController(QObject):
                 self.shortcut.apply(saved_shortcut)
             except (ValueError, OSError) as error:
                 self.notify('快捷键未启用：' + str(error))
+        self._startup_ready = True
+        activated = self._activate()
+        if show_panel_on_start and not activated:
+            # Only this same synchronous startup may reuse the constructor's
+            # successful read. Keep every later user/IPC opening on show_panel.
+            if (not needs_setup and not recovery_errors and not pending and team_idle
+                    and not self.storage_blocked and not self.busy
+                    and self.panel.can_reuse_initial_read()):
+                self._show_panel(reuse_initial_read=True)
+            else:
+                self.show_panel()
         return True
 
     def check_archives(self, *, silent=True):
@@ -336,11 +348,19 @@ class FloatingController(QObject):
             self.notify('正在处理文件，工作目录尚未就绪，请稍后再试。')
 
     def _activate(self):
+        if self.closed or self.quitting:
+            return
+        # A queued startup activation may raise the existing first-run dialog,
+        # but cannot open the project panel before startup has completed.
+        if not self._startup_ready and QApplication.activeModalWidget() is None:
+            return
+        raised = False
         while self.server.hasPendingConnections():
             socket = self.server.nextPendingConnection()
             socket.readyRead.connect(lambda s=socket: s.readAll())
             socket.disconnected.connect(socket.deleteLater)
-            self.show_panel()
+            raised = self.show_panel() or raised
+        return raised
 
     def refresh(self, *, project_only=False):
         if self.panel is None or self.closed:
@@ -405,6 +425,55 @@ class FloatingController(QObject):
     def _connect_personal_site(self, site):
         from workbox.desktop.personal_site_workspace import PersonalSiteWorkspace
         self.personal_site = PersonalSiteWorkspace(self, site)
+
+    def preview_copy_release(self,pid):
+        if self.foreground_busy or self.closed or self.quitting:
+            return
+        def show(worker):
+            if worker.error or worker.cancelled or self.closed or self.quitting:
+                if worker.error:
+                    self.notify(worker.error)
+                return
+            plan=worker.result
+            if not plan.items:
+                self.notify(plan.reason or '没有符合条件的受管工作副本，未回收。')
+                return
+            text=(f'项目 #{pid} · 交付事件 #{plan.event_id}\n'
+                  f'可回收 {len(plan.items)} 个受管工作副本，逻辑大小 {plan.logical_bytes:,} 字节。'
+                  f'保留 {plan.retained} 项。外部原件和交付归档均不改动。\n\n'
+                  '可在项目菜单恢复，不覆盖同名新稿。要回收这些工作副本吗？')
+            with transient_dialog(QMessageBox(QMessageBox.Question,'工作副本回收预览',text,
+                                              QMessageBox.Yes|QMessageBox.No,self.panel)) as dialog:
+                dialog.setTextFormat(Qt.PlainText)
+                dialog.setDetailedText('\n'.join(f'{name}  ({size:,} 字节)' for _,name,size,_ in plan.items))
+                dialog.button(QMessageBox.Yes).setText('仅回收已核验副本')
+                dialog.setDefaultButton(QMessageBox.No)
+                if dialog.exec()!=QMessageBox.Yes:
+                    return
+            self.enqueue('复核并回收受管工作副本',lambda cancel_event=None,**_:
+                self.service.release_working_copies(plan,confirmed=True,cancel_event=cancel_event),
+                on_complete=self._copy_release_done)
+        self.enqueue('只读核对原件、受管副本与交付归档',lambda cancel_event=None,**_:
+            self.service.preview_working_copy_release(pid,cancel_event=cancel_event),on_complete=show)
+
+    def restore_copy_release(self,pid,event_id):
+        if self.foreground_busy or self.closed or self.quitting:
+            return
+        if QMessageBox.question(self.panel,'恢复工作副本',f'从交付事件 #{event_id} 恢复到项目 #{pid} 的原工作目录？'
+                '不替换任何同名新文件。',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+            return
+        self.enqueue('核验归档并恢复工作副本',lambda cancel_event=None,**_:
+            self.service.restore_working_copies(pid,event_id=event_id,confirmed=True,cancel_event=cancel_event),
+            on_complete=self._copy_release_done)
+
+    def _copy_release_done(self,worker):
+        self.refresh()
+        if worker.error or worker.cancelled:
+            self.notify('操作已停止；已完成部分保留，请在项目菜单核对或恢复。'+str(worker.error or ''))
+        elif 'released' in worker.result:
+            self.notify(f'已回收 {worker.result["released"]} 个已核验的工作副本；原件和交付归档保留。')
+        else:
+            self.notify(f'已核对/恢复 {worker.result["restored"]} 个工作副本。')
 
     def request_site_delivery_sync(self, project_id, task_id):
         if self.foreground_busy or self.closed or self.quitting:
@@ -776,6 +845,9 @@ class FloatingController(QObject):
         self.notify('系统托盘暂不可用，已恢复悬浮球入口；后台任务继续运行。')
 
     def show_panel(self):
+        return self._show_panel()
+
+    def _show_panel(self, *, reuse_initial_read=False):
         if self.closed or self.quitting:
             return False
         modal = QApplication.activeModalWidget()
@@ -787,7 +859,8 @@ class FloatingController(QObject):
         self.background_mode = False
         self.environment.set_background_tray(None)
         self.orb.show()
-        self.refresh()
+        if not reuse_initial_read or self._sync_storage_blocked():
+            self.refresh()
         self.bubble.hide()
         if not self._panel_placed:
             area = self.orb.screen().availableGeometry()
@@ -1635,10 +1708,8 @@ class FloatingController(QObject):
             self.bubble.timer.stop()
         if self.tray is not None and shiboken6.isValid(self.tray):
             self.tray.hide()
-        if self.server:
-            self.server.close()
         if self.owns_lock:
-            self.lock.unlock()
+            self._data_session.release()
             self.owns_lock = False
         self.closed = True
 

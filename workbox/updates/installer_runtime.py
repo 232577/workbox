@@ -23,6 +23,55 @@ MAX_HISTORY = 1000
 # 完整安装的受管桌面文件包括 QtWebEngine。增量 ZIP 和其基线保持原有限额。
 MAX_FULL_PAYLOAD_SIZE = 640 * 1024 * 1024
 
+# Official v1.0.0.20261217.1 PACKAGE_CONTENTS.sha256:
+# 266d08b354b476e9bbe2f1a83b5058dc7150cb5ab27db906d09ffaf8717436c2.
+# In the 12/22 payload these exact CRT files are absent. Never match by DLL name alone.
+CRT_20261217 = {
+    '_internal/api-ms-win-core-console-l1-1-0.dll': frozenset({'88ace577a9c51061cb7d1a36babbbefa48212fadc838ffde98fdfff60de18386'}),
+    '_internal/api-ms-win-core-datetime-l1-1-0.dll': frozenset({'1bd81dfd19204b44662510d9054852fb77c9f25c1088d647881c9b976cc16818'}),
+    '_internal/api-ms-win-core-debug-l1-1-0.dll': frozenset({'591358eb4d1531e9563ee0813e4301c552ce364c912ce684d16576eabf195dc3'}),
+    '_internal/api-ms-win-core-errorhandling-l1-1-0.dll': frozenset({'d56ce7b1cd76108ad6c137326ec694a14c99d48c3d7b0ace8c3ff4d9bcee3ce8'}),
+    '_internal/api-ms-win-core-fibers-l1-1-0.dll': frozenset({'91d249d7bc0e38ef6bcb17158b1fdc6dd8888dc086615c9b8b750b87e52a5fb3'}),
+    '_internal/api-ms-win-core-fibers-l1-1-1.dll': frozenset({'fc9d86cec621383eab636ebc87ddd3f5c19a3cb2a33d97be112c051d0b275429'}),
+    '_internal/api-ms-win-core-file-l1-1-0.dll': frozenset({'1ca895aba4e7435563a6b43e85eba67a0f8c74aa6a6a94d0fc48fa35535e2585'}),
+    '_internal/api-ms-win-core-file-l1-2-0.dll': frozenset({'4cadbc0c39da7c6722206fdcebd670abe5b8d261e7b041dd94f9397a89d1990d'}),
+    '_internal/api-ms-win-core-file-l2-1-0.dll': frozenset({'93c624b366ba16c643fc8933070a26f03b073ad0cf7f80173266d67536c61989'}),
+    '_internal/api-ms-win-core-handle-l1-1-0.dll': frozenset({'39095f59c41d76ec81bb2723d646fde4c148e7cc3402f4980d2ade95cb9c84f9'}),
+    '_internal/api-ms-win-core-heap-l1-1-0.dll': frozenset({'8f105771b236dbcb859de271f0a6822ce1cb79c36988dd42c9e3f6f55c5f7eb9'}),
+    '_internal/api-ms-win-core-interlocked-l1-1-0.dll': frozenset({'53b25e753ca785bf8b695d89dde5818a318890211dc992a89146f16658f0b606'}),
+    '_internal/api-ms-win-core-kernel32-legacy-l1-1-1.dll': frozenset({'a9b13a1cd1b8c19b0c6b4afcd5bb0dd29c0e2288231ac9e6db8510094ce68ba6'}),
+    '_internal/api-ms-win-core-libraryloader-l1-1-0.dll': frozenset({'7f39ba298b41e4963047341288cab36b6a241835ee11ba4ad70f44dacd40906c'}),
+    '_internal/api-ms-win-core-localization-l1-2-0.dll': frozenset({'6ee44dd0d8510dc024c9f7c79b1b9fa88c987b26b6beb6653ddd11751c34e5dc'}),
+    '_internal/api-ms-win-core-memory-l1-1-0.dll': frozenset({'0512a35316ec9180437f86696a84c5c06a7e4e82e050055a656e5bf9fca206f9'}),
+    '_internal/api-ms-win-core-namedpipe-l1-1-0.dll': frozenset({'c05f1fffe3b5a2738ea54ce9485cca026fb9635f982626fba1e1dcc531897273'}),
+    '_internal/api-ms-win-core-processenvironment-l1-1-0.dll': frozenset({'c4eca98c3c67b6395d5b005b00ac1eb0318b86b23aa71035a44c2b1602befba9'}),
+    '_internal/api-ms-win-core-processthreads-l1-1-0.dll': frozenset({'5ccb89e93d67bc3288d4e84649c5346e66e15e3d7cd65d989daf3f4cb584be9a'}),
+    '_internal/api-ms-win-core-processthreads-l1-1-1.dll': frozenset({'4ad565a8ba3ef0ea8ab87221ad11f83ee0bc844ce236607958406663b407333e'}),
+    '_internal/api-ms-win-core-profile-l1-1-0.dll': frozenset({'7809160932f44e59b021699f5bc68799eb7293ee1fa926d6fcca3c3445302e61'}),
+    '_internal/api-ms-win-core-rtlsupport-l1-1-0.dll': frozenset({'9dc1e91e71c7c054854bd1487cb4e6946d82c9f463430f1c4e8d1471005172b1'}),
+    '_internal/api-ms-win-core-string-l1-1-0.dll': frozenset({'60fc31d2a0c634412f529dba76af3b9bf991352877c6dae528186d3935704cfd'}),
+    '_internal/api-ms-win-core-synch-l1-1-0.dll': frozenset({'3a72b4f29f39a265d32ad12f0ce15dbf60129c840e10d84d427829ede45e78ad'}),
+    '_internal/api-ms-win-core-synch-l1-2-0.dll': frozenset({'efc1e4460984a73cf47a3def033af1c8f3b1dbc1a56cd27781d3aacf3e3330cb'}),
+    '_internal/api-ms-win-core-sysinfo-l1-1-0.dll': frozenset({'b203d862ddef1dd62bf623fc866c7f7a9c317c1c2ae30d1f52cb41f955b5698e'}),
+    '_internal/api-ms-win-core-sysinfo-l1-2-0.dll': frozenset({'2703635d835396afd0f138d7c73751afe7e33a24f4225d08c1690b0a371932c0'}),
+    '_internal/api-ms-win-core-timezone-l1-1-0.dll': frozenset({'33f4fddc181066fce06b2227bded813f95e94ed1f3d785e982c6b6b56c510c57'}),
+    '_internal/api-ms-win-core-util-l1-1-0.dll': frozenset({'6eda016742a6171205a387a14b3c0b331841567740376f56768f8c151724207d'}),
+    '_internal/api-ms-win-crt-conio-l1-1-0.dll': frozenset({'b762061b688aae679afe788904d2c9970f74a7dac98f3b42463d08f25e483d3f'}),
+    '_internal/api-ms-win-crt-convert-l1-1-0.dll': frozenset({'ebb2ae5535a64f65daeab8235585114fc9dd2cf1a49f5852d446250b998b6ae4'}),
+    '_internal/api-ms-win-crt-environment-l1-1-0.dll': frozenset({'17d63275d00bdd8670422b95bd264c532998e0a1b041079e54fce4b6b7a55819'}),
+    '_internal/api-ms-win-crt-filesystem-l1-1-0.dll': frozenset({'9a9e2a65a281644e368d0f272b95ba5f6b445d1c35910d06056c5ebeb77402db'}),
+    '_internal/api-ms-win-crt-heap-l1-1-0.dll': frozenset({'bab9ac3ec83e380ae51e4295ef3bf2c738627812d3a49d1e713661abbc8dc57a'}),
+    '_internal/api-ms-win-crt-locale-l1-1-0.dll': frozenset({'bd14c67ea28e21d6257ad780a37122c9b5773f69e693f5db6bffaee4d839526e'}),
+    '_internal/api-ms-win-crt-math-l1-1-0.dll': frozenset({'606d66d82db562ea7979179d06486a0f94d079941d26b80a1e2c49d29959df6f'}),
+    '_internal/api-ms-win-crt-process-l1-1-0.dll': frozenset({'f6156b1020380ec4f0e48577ebedaaef5fb1ab1f337d8b4e72e6a33a7567a9cc'}),
+    '_internal/api-ms-win-crt-runtime-l1-1-0.dll': frozenset({'c5902934d026d7e15fbe9917d474f3322846a41a25e66f4b2b1f758801879f4b'}),
+    '_internal/api-ms-win-crt-stdio-l1-1-0.dll': frozenset({'a9c5a153d8c0286f9b41a2b1c65854ad9e6471b8755b7de87bae4470e60bcab6'}),
+    '_internal/api-ms-win-crt-string-l1-1-0.dll': frozenset({'25b8f83a7767211b11132775a0e27a45aa4ec8ab4e6572599f9c172ae3606b40'}),
+    '_internal/api-ms-win-crt-time-l1-1-0.dll': frozenset({'7c7f6393f06de11750adb09cc5698ae55cd9fb27b2e51e207286feb1b5b2b156'}),
+    '_internal/api-ms-win-crt-utility-l1-1-0.dll': frozenset({'d8ba5f17b9ffcbf3aeaf3fa1da226832d2fa90f81acce0cd669464e76ce434ac'}),
+    '_internal/ucrtbase.dll': frozenset({'2e5fb14b7bf8540278f3614a12f0226e56a7cc9e64b81cbd976c6fcf2f71cbfb'}),
+}
+
 # Public releases v1.0.0.20261113.1 / v1.0.0.20261113.2, PACKAGE_CONTENTS.sha256:
 # 3ccb6ede0811949e467b6a58bdb6ac74af733bfb1a63c366b769cb2477f94b34
 # ac8439bef005bff7f2bd2a5e7b91c81614fa851f01ae10ebf2e8721b4383cd31
@@ -31,6 +80,7 @@ MAX_FULL_PAYLOAD_SIZE = 640 * 1024 * 1024
 # Keep this catalog append-only: older completed recovery plans must stay readable
 # after future releases add their own explicitly verified obsolete path/hash pairs.
 KNOWN_OBSOLETE = {
+    **CRT_20261217,
     # Official WorkBox v1.0.0.20261207.1 Qt TLS pair; retain exact bytes if absent from the new manifest.
     '_internal/libcrypto-3-x64.dll': frozenset({'d51f2b081e5ac0f94c2bf15650a6b55cf48da1de8c313c9f90003d9ed08ccc9e'}),
     '_internal/libssl-3-x64.dll': frozenset({'a2cb46897a5365a740c8f898bf1b9119ba23f01807ad0ba1efb69a9997b43ba0'}),

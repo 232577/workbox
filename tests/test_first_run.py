@@ -40,15 +40,24 @@ def test_legacy_custom_settings_and_project_history_survive_upgrade(tmp_path, au
     settings = dict(work_root=str(tmp_path / 'old-work'), archive_root=str(tmp_path / 'old-zip'),
                     stable_seconds=37, auto_create_projects=False, auto_deliver_zip=automatic,
                     zip_delivery_min_files=19)
+    # An unknown, opaque value is retained on disk but is not a recognized UI preference.
+    stored = {key: json.dumps(value) for key, value in settings.items()}
+    stored['unknown_legacy_option'] = '{"unrecognized": [23, 42]}'
     with service.db.connect() as connection:
         connection.executescript(SCHEMA)
-        connection.executemany('INSERT INTO workflow_settings VALUES (?,?)',
-                               [(key, json.dumps(value)) for key, value in settings.items()])
-    manager = WorkspaceManager(service)
-    assert manager.setup_required() is False
-    assert manager.settings() == settings
-    assert service.get_project(original['id']) == original
-    assert WorkspaceManager(WorkBox(service.db.path)).settings() == settings
+        connection.executemany('INSERT INTO workflow_settings VALUES (?,?)', stored.items())
+    def check_upgrade(app):
+        manager = WorkspaceManager(app)
+        assert manager.setup_required() is False
+        current = manager.settings()
+        assert current == {**settings, 'working_copy_release_enabled': False}
+        assert current['working_copy_release_enabled'] is False
+        assert app.get_project(original['id']) == original
+        with manager.db.connect() as connection:
+            assert dict(connection.execute('SELECT key,value FROM workflow_settings')) == stored
+
+    check_upgrade(service)
+    check_upgrade(WorkBox(service.db.path))
 
 
 @pytest.mark.parametrize('history', ['project', 'batch', 'intake'])

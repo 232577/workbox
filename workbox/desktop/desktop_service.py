@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 from collections import Counter
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
@@ -42,8 +43,8 @@ from workbox.storage.bundle_analyzer import analyze_bundle, bundle_hint
 from workbox.projects.workflow_policy import read_policy, creation_disabled_message
 from workbox.projects.site_task_import import import_site_tasks
 from workbox.projects.text_intake import TextProjectConflict, create_intake_message, resolve_text_projects
-from workbox.projects.project_names import (OriginalSiteNameMatch, explicit_project_version_conflicts,
-                                            original_batch_copy_names,
+from workbox.projects.project_names import (OriginalSiteNameMatch, explicit_project_version_conflicts, explicit_short_label_base,
+                                            numberless_project_key, original_batch_copy_names,
                                             original_site_name_match, possible_glued_number_key,
                                             project_name_key)
 from workbox.team_delivery.site_attempt import site_account
@@ -182,6 +183,32 @@ def _annotated_original_route(db, source, rows, inside, account):
                       possible_glued_number_key(value) == without_counter) for value in
                       (r['name'], r.get('copy_name'), *r.get('name_aliases', []))) for r in rows):
             keys = (full, without_counter)
+    # A registered title may carry a trailing explicit abbreviation. Compare
+    # against its entire remaining name; never treat the abbreviation text
+    # itself, a partial title, a bare bracket, or a different version as proof.
+    short_forms, ordinal_suggestions = {}, {}
+    review_note = re.fullmatch(r'(.+?)_(?:修订稿|修改稿|备注)(?:\s*\([1-9][0-9]*\))?', full)
+    plausible = keys or (full,)
+    if review_note and review_note[1] not in plausible:
+        plausible += (review_note[1],)
+    # Without a recorded full title, version or material tag, a bare (2)
+    # may be meaningful. Offer the label-stripped project, never auto-file it.
+    uncertain_counter = counter[1].rstrip() if counter and not keys and not review_note else None
+    if uncertain_counter:
+        plausible += (uncertain_counter,)
+    if ext != '.zip' or (not bundle_hint(source.name) and not ZIP_PROJECT_CODE.search(source.stem)):
+        for row in rows:
+            base = explicit_short_label_base(row['name'])
+            if not base:
+                continue
+            if base in plausible:
+                short_forms[row['id']] = base
+            ordinal = numberless_project_key(base) or possible_glued_number_key(base)
+            if ordinal in plausible:
+                ordinal_suggestions[row['id']] = ordinal
+    label_routing = bool(short_forms or ordinal_suggestions)
+    if label_routing:
+        keys = plausible
     if not keys and (not account or not any(
             possible_glued_number_key(row['name']) == full and not row.get('copy_name')
             for row in rows)):
@@ -200,7 +227,7 @@ def _annotated_original_route(db, source, rows, inside, account):
                    for group in bindings.values() for b in group):
             return None
         keys = (full,)
-    if not account and not bindings and keys[0].endswith('_' + standard) and len(keys) == 2:
+    if not label_routing and not account and not bindings and keys[0].endswith('_' + standard) and len(keys) == 2:
         return None  # Purely local intake retains its normal provisioning policy.
 
     def selectable(row):
@@ -211,12 +238,14 @@ def _annotated_original_route(db, source, rows, inside, account):
     for group in (keys[:1], keys[1:]):
         named, uncertain, version_conflict = {}, False, False
         for row in rows:
-            known = [row['name'], row.get('copy_name'), *row.get('name_aliases', [])]
+            known = [row['name'], short_forms.get(row['id']), row.get('copy_name'), *row.get('name_aliases', [])]
             sources = bindings.get(row['id'], [])
             if (len(sources) == 1 and sources[0]['available'] and row.get('original_task_id')
                     and sources[0]['project_id'] == row['id']
                     and project_name_key(sources[0]['title']) == project_name_key(row['name'])):
                 known.append(sources[0]['source_intake_alias'])
+                if row['id'] in ordinal_suggestions:
+                    known.append(explicit_short_label_base(sources[0]['source_intake_alias'] or ''))
             exact = any(value and project_name_key(value) in group for value in known)
             # Source/local names may have diverged, or a batch observation may
             # have expired. Neither is sufficient evidence for automatic intake.
@@ -224,16 +253,17 @@ def _annotated_original_route(db, source, rows, inside, account):
                           original_site_name_match(key, value) in (
                               OriginalSiteNameMatch.FULL, OriginalSiteNameMatch.OMITTED_NUMBER))
                           for value in (row['name'], *(s['title'] for s in sources)) for key in group)
-            if not (exact or suspect):
+            if not (exact or suspect or ordinal_suggestions.get(row['id']) in group):
                 continue
             named[row['id']] = row
             for binding in sources:
                 title, alias = binding['title'], binding['source_intake_alias']
                 if binding['available'] and binding['account_username'] == account:
                     version_conflict |= _material_version_conflict(keys, title, alias)
-            uncertain |= not exact or (bool(sources) and
+            uncertain |= (label_routing and uncertain_counter in group) or not exact or (bool(sources) and
                 (len(sources) != 1 or not row.get('original_task_id') or not sources[0]['available']
-                 or sources[0]['account_username'] != account))
+                 or sources[0]['account_username'] != account or (row['id'] in short_forms and
+                     project_name_key(sources[0]['title']) != project_name_key(row['name']))))
         if named:
             named.update((r['id'], r) for r in inside)
             visible = [r for r in named.values() if selectable(r)]
@@ -259,6 +289,7 @@ def _read_original_board_metadata(connection):
     # 同一次读取供批次统计与无编号名称使用；归档仍计入，删除不计入。
     rows = list(connection.execute(f'''
         SELECT p.id, p.name, o.title, o.available, o.account_username AS account,
+            p.id IN (SELECT project_id FROM pending_managed_copy_recovery) AS recovery_blocked,
             o.source_copy_alias, o.source_batch_id AS batch, MAX(NULLIF(TRIM(o.source_batch_name), '')) OVER batch_rows AS label,
             SUM(d.deleted_at IS NULL) OVER batch_rows AS total_count,
             SUM(d.deleted_at IS NULL AND p.status='已交付') OVER batch_rows AS delivered_count,
@@ -291,7 +322,9 @@ def _read_original_board_metadata(connection):
             progress[batch]['website_ready_review_count'] = row['website_ready_review_count']
         if row['local_empty_delivery_count']:
             progress[batch]['local_empty_delivery_count'] = row['local_empty_delivery_count']
-    return progress, original_batch_copy_names(rows)
+    # Only a project with a current original-site row can have website_ready_review=1.
+    # Collect independently of batch/alias presence; IN is a single uncorrelated set.
+    return progress, original_batch_copy_names(rows), {row['id'] for row in rows if row['recovery_blocked']}
 
 
 def _read_project_added_dates(connection, *, archived, deleted):
@@ -415,9 +448,38 @@ class DesktopService(WorkBox):
                        due_filter=due_filter, today=today, deleted=deleted, type_id=type_id)
         with self.db.connect() as connection:
             connection.execute('BEGIN')
-            projects = self.db.list_projects(connection=connection, **filters)
+            query = query.strip()
+            if query:
+                # BEGIN is deferred: establish the read snapshot before metadata
+                # readers run, without constructing every project's full detail.
+                connection.execute('SELECT id FROM projects LIMIT 1').fetchone()
+            else:
+                projects = self.db.list_projects(connection=connection, **filters)
             index = read_project_batch_index(connection)
-            original_batch_progress, copy_names = _read_original_board_metadata(connection)
+            if query:
+                # by_project contains references to the exact same options, so
+                # casefold marker text once per key instead of per matching row.
+                needle = query.casefold()
+                marker_keys = {m['key'] for m in index['options'] if any(
+                    needle in str(m[field]).casefold() for field in ('key', 'code', 'label'))}
+                marker_ids = (tuple(pid for pid, markers in index['by_project'].items()
+                                    if any(m['key'] in marker_keys for m in markers))
+                              if marker_keys else ())
+                try:
+                    projects = self.db.list_projects(query=query, connection=connection,
+                                                     _matching_marker_ids=marker_ids, **filters)
+                except sqlite3.OperationalError as error:
+                    if not marker_ids or str(error) != 'no such table: json_each':
+                        raise
+                    # An older SQLite build without JSON1 can still search the
+                    # original sources. Keep the same read transaction/ordering
+                    # and never widen the result when a predicate is unavailable.
+                    matched = set(marker_ids)
+                    matched.update(r['id'] for r in self.db.list_projects(
+                        query=query, connection=connection, **filters))
+                    projects = [r for r in self.db.list_projects(connection=connection, **filters)
+                                if r['id'] in matched]
+            original_batch_progress, copy_names, recovery_blocked = _read_original_board_metadata(connection)
             added_dates, date_choices = _read_project_added_dates(connection, archived=archived, deleted=deleted)
             aliases, merged_ids = {}, {}
             for row in connection.execute('''SELECT DISTINCT c.canonical_id AS project_id,a.name AS alias_name
@@ -426,10 +488,6 @@ class DesktopService(WorkBox):
                 aliases.setdefault(row['project_id'], []).append(row['alias_name'])
             for row in connection.execute('SELECT project_id,canonical_id FROM project_canonical WHERE project_id!=canonical_id ORDER BY project_id'):
                 merged_ids.setdefault(row['canonical_id'], []).append(row['project_id'])
-            # 继续交由原SQL搜索名称、原目录批次、备注以及所有ZIP文件名。
-            query = query.strip()
-            matching_ids = ({row['id'] for row in self.db.list_projects(query=query, connection=connection, **filters)}
-                            if query else None)
             result = []
             status_counts = Counter(dict.fromkeys(STATUSES, 0))
             total_count = 0
@@ -437,6 +495,8 @@ class DesktopService(WorkBox):
                 if filter_board_urgency and not board_urgency(project):
                     continue
                 pid = project['id']
+                if pid in recovery_blocked and project.get('website_ready_review') == 1:
+                    project['website_ready_review'] = 2
                 if pid in copy_names:
                     project['copy_name'] = copy_names[pid]
                 project['added_on'] = added_dates.get(pid)
@@ -448,10 +508,6 @@ class DesktopService(WorkBox):
                     continue
                 markers = index['by_project'].get(pid, [])
                 if batch_key is not None and not any(m['key'] == batch_key for m in markers):
-                    continue
-                if matching_ids is not None and pid not in matching_ids and not any(
-                        query.casefold() in str(m[field]).casefold()
-                        for m in markers for field in ('key', 'code', 'label')):
                     continue
                 # 网页已完成只计入“全部”，不占用四个本机状态的筛选计数。
                 total_count += 1
@@ -608,6 +664,24 @@ class DesktopService(WorkBox):
             connection.execute('BEGIN')
             return preview_rework(connection, project_id, self.db._ready_epoch)
 
+    @property
+    def working_copy_release_enabled(self):
+        from workbox.storage.managed_copy_release import preference_enabled
+        with self.db.connect() as connection:
+            return preference_enabled(connection)
+
+    def preview_working_copy_release(self, project_id, *, cancel_event=None):
+        from workbox.storage.managed_copy_release import preview
+        return preview(self, project_id, cancel_event=cancel_event)
+
+    def release_working_copies(self, plan, *, confirmed=False, cancel_event=None):
+        from workbox.storage.managed_copy_release import release
+        return release(self, plan, confirmed=confirmed, cancel_event=cancel_event)
+
+    def restore_working_copies(self, project_id, *, event_id, confirmed=False,cancel_event=None):
+        from workbox.storage.managed_copy_release import restore
+        return restore(self, project_id, event_id=event_id, confirmed=confirmed,cancel_event=cancel_event)
+
     @_serialized_storage
     def create_site_rework(self, preview, *, confirmed=False):
         from workbox.projects.site_rework import create_rework
@@ -617,6 +691,11 @@ class DesktopService(WorkBox):
         result = super().get_project(project_id)
         if hasattr(self, 'workspaces'):
             result['workspace'] = self.workspaces.get_workspace(project_id)
+            from workbox.storage.managed_copy_release import recovery_event
+            with self.db.connect() as c:
+                result['copy_recovery_event_id'] = recovery_event(c,project_id)
+            if result['copy_recovery_event_id'] and result.get('website_ready_review') == 1:
+                result['website_ready_review'] = 2
         if hasattr(self, 'snapshots'):
             versions = {row['zip_id']: row for row in self.snapshots.list_versions(project_id)}
             for package in result['zips']:
