@@ -19,14 +19,14 @@ WorkBox 是 Windows 上的项目工作箱。个人项目、材料和交付记录
 升级前备份 data、工作目录、归档目录及已登记的历史文稿目录。可在「高级设置 → 检查更新」获取新版；无法内置更新时，参照[安装指南](https://workbox.ltxiangzi.dpdns.org/guide.html#installation)使用完整安装包。[更新恢复](docs/UPDATE-RECOVERY.md)
 
 <details>
-<summary>2026-12-17 r1 安装包与校验信息</summary>
+<summary>2026-12-22 r1 安装包与校验信息</summary>
 
-[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261217.1)
+[GitHub 备用下载](https://github.com/232577/workbox/releases/tag/v1.0.0.20261222.1)
 
-- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261217-r1.exe`，135,525,624 字节。
-- 本次更新提供完整安装包，不提供增量包。修复同一账号在另一台电脑或网页办结后，部分已有匹配项目仍留在「待开发」或「待交付」的问题。核实后显示「网页已完成」，仍可在「全部」查看，不要求补文件，不新增本机交付记录，也不重复提交原站。
-- SHA-256 `ebc78f021fb495f1eab5f4d73b1d6f682040243de1519ced3517296560b15edb`
-- 来源提交 `6bdc4cfb4ee3110bce0f37c29c65d49300237a47`
+- 完整安装包 `WorkBox-1.0.0-Setup-x64-20261222-r1.exe`，135,583,164 字节。
+- 本次更新提供完整安装包，不提供增量包。已交付的项目在原站重新进入「待制作」时，可在看板选择重做。取消不改动旧项目；确认后新建独立项目和工作目录，保留原交付记录和归档。修正从既有正式安装版升级时对旧运行库的识别。
+- SHA-256 `a1a543c13a9f83ff41392385108d8e28101edc2ce34bb528e69b39efc0b200b3`
+- 来源提交 `c4609427f0ec9668d44ffa27f3e22c2ea609f786`
 - 来源及载荷校验信息见该 Release 的 `BUILD_PROVENANCE.json` 与 `PACKAGE_CONTENTS.sha256`。构建验证范围见发布说明。
 
 </details>

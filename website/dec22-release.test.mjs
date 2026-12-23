@@ -7,20 +7,20 @@ import { handleRequest, release, releases } from './worker.mjs';
 
 const candidate = Object.freeze({
   version: '1.0.0',
-  tag: 'v1.0.0.20261217.1',
+  tag: 'v1.0.0.20261222.1',
   edition: '正式安装版',
-  date: '2026-12-17',
-  filename: 'WorkBox-1.0.0-Setup-x64-20261217-r1.exe',
-  size: 135525624,
-  sha256: 'ebc78f021fb495f1eab5f4d73b1d6f682040243de1519ced3517296560b15edb',
-  source_commit: '6bdc4cfb4ee3110bce0f37c29c65d49300237a47',
+  date: '2026-12-22',
+  filename: 'WorkBox-1.0.0-Setup-x64-20261222-r1.exe',
+  size: 135583164,
+  sha256: 'a1a543c13a9f83ff41392385108d8e28101edc2ce34bb528e69b39efc0b200b3',
+  source_commit: 'c4609427f0ec9668d44ffa27f3e22c2ea609f786',
   deltas: [],
 });
 const github = 'https://github.com/232577/workbox/releases';
 const download = `${github}/download/${candidate.tag}/${candidate.filename}`;
 const origin = 'https://workbox.ltxiangzi.dpdns.org';
 
-test('12 月 17 日版健康检查与在线更新清单指向同一完整安装包', async () => {
+test('12 月 22 日版健康检查与在线更新清单指向同一完整安装包', async () => {
   assert.deepEqual(release, candidate);
   const health = await handleRequest(new Request(`${origin}/healthz`), {});
   assert.equal(health.status, 200);
@@ -41,16 +41,17 @@ test('12 月 17 日版健康检查与在线更新清单指向同一完整安装�
   assert.ok(offer.body.includes(candidate.source_commit));
 });
 
-test('新版本的三项变化准确区分网页完成、文件归属和无文件交付', async () => {
+test('重做新轮次和历史升级说明与保留的旧版规则准确', async () => {
   const stable = await handleRequest(new Request(`${origin}/updates/stable.json`), {});
   const notes = await readFile(new URL('../RELEASE_NOTES.md', import.meta.url), 'utf8');
   const currentNotes = notes.replaceAll('\r\n', '\n').split('\n---\n')[0];
   const page = documents['/releases.html'];
   const currentPage = page.split('<details id="release-details"')[0];
   for (const copy of [(await stable.clone().json()).body, currentNotes, currentPage]) {
-    assert.match(copy, /同一账号.*另一台电脑或网页办结/);
-    assert.match(copy, /「待开发」或「待交付」/);
-    assert.match(copy, /不重复提交原站/);
+    assert.match(copy, /确认后新建独立项目和工作目录/);
+    assert.match(copy, /取消不改动旧项目/);
+    assert.match(copy, /保留原交付记录和归档/);
+    assert.match(copy, /旧运行库的识别/);
   }
   const guide = documents['/guide.html'];
   for (const copy of [(await stable.json()).body, currentNotes, currentPage, guide]) {
@@ -60,21 +61,21 @@ test('新版本的三项变化准确区分网页完成、文件归属和无文�
     assert.match(copy, /默认取消/);
     assert.match(copy, /不上传、不归档、不清理/);
   }
-  for (const id of ['49990575767', '49990546221', '50029535668']) {
+  for (const id of ['51282233761', '51277132552', '51308442521', '51309771677']) {
     assert.ok(currentNotes.includes(`/actions/runs/${id}`));
     assert.ok(page.includes(`/actions/runs/${id}`));
   }
-  assert.ok(currentNotes.includes('f1dd58bc21689619859922a3fdd963a8bc16cb42b843abcc46bbff48f9faad64'));
+  assert.ok(currentNotes.includes('b0464ac2bbde81fd8f38af61212eb61f31edb2dfec316167430e3392c2e31bfb'));
 });
 
-test('新的历史安装包仅新增 12 月 14 日旧版，所有 56 份既有包及其增量保留', () => {
+test('新的历史安装包仅新增 12 月 17 日旧版，所有 57 份既有包及其增量保留', () => {
   const history = releases.slice(1);
-  assert.equal(history.length, 56);
-  assert.equal(history[0].tag, 'v1.0.0.20261214.1');
+  assert.equal(history.length, 57);
+  assert.equal(history[0].tag, 'v1.0.0.20261217.1');
   assert.equal(createHash('sha256').update(JSON.stringify(history)).digest('hex'),
-    '0427639bf8319b23b9a2c1d6bbd28cc4db4ec7082e418a5cc3fec7032bec971e');
+    '2e155c6011e378e9995613948d04f14a29188ae821004146dc965221a9de655f');
   const section = documents['/releases.html'].split('<section id="release-history"')[1];
-  assert.match(section, /查看 56 个历史安装包/);
+  assert.match(section, /查看 57 个历史安装包/);
   const paths = [...section.matchAll(/href="\/download\/([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(paths, history.map(item => item.filename));
 });
