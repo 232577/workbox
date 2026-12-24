@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.24)
 project(WorkBoxCppPrototype LANGUAGES CXX)
 
 option(WORKBOX_CPP_BUILD_GUI "Build the Qt Widgets prototype" ON)
+# Historical SDK comparison only; default build and installer remain unchanged.
+option(WORKBOX_CPP_ZIP_METADATA_CHECKER "Build the isolated native ZIP metadata comparison" OFF)
+set(WORKBOX_CPP_ZIP_QA_NTFS_ROOT "" CACHE PATH "Verified private NTFS working directory for ZIP fixture tests")
+set(WORKBOX_CPP_ZIP_QA_SDK_BIN "" CACHE PATH "Verified pinned x64 Windows SDK release DLL directory")
 option(WORKBOX_CPP_LIBARCHIVE_PROBE "Build an isolated read-only ZIP dependency probe" OFF)
 option(WORKBOX_CPP_WEBENGINE_PROBE "Build the isolated offline native WebEngine probe" OFF)
 set(WORKBOX_CPP_PROFILE_INCLUDE "" CACHE PATH "Directory containing the verified nlohmann/json.hpp for the opt-in local configuration probe")
@@ -71,6 +75,19 @@ if(WORKBOX_CPP_LIBARCHIVE_PROBE)
     endif()
 endif()
 
+if(WORKBOX_CPP_ZIP_METADATA_CHECKER)
+    if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "Historical ZIP QA candidate requires Windows MSVC x64")
+    endif()
+    find_package(LibArchive 3.7.4 EXACT REQUIRED)
+    find_package(ZLIB 1.3.1 EXACT REQUIRED)
+    add_library(workbox_zip_metadata_checker STATIC src/zip_metadata_checker.cpp)
+    target_include_directories(workbox_zip_metadata_checker PUBLIC src)
+    target_compile_features(workbox_zip_metadata_checker PRIVATE cxx_std_20)
+    target_compile_options(workbox_zip_metadata_checker PRIVATE /utf-8)
+    target_link_libraries(workbox_zip_metadata_checker PRIVATE LibArchive::LibArchive bcrypt)
+endif()
+
 add_library(workbox_project_store src/project_store.cpp src/zip_source_integrity.cpp src/durable_ordinary_intake.cpp)
 target_include_directories(workbox_project_store PUBLIC src)
 target_compile_features(workbox_project_store PUBLIC cxx_std_20)
@@ -117,6 +134,25 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    if(WORKBOX_CPP_ZIP_METADATA_CHECKER)
+        if(NOT IS_ABSOLUTE "${WORKBOX_CPP_ZIP_QA_NTFS_ROOT}" OR NOT IS_DIRECTORY "${WORKBOX_CPP_ZIP_QA_NTFS_ROOT}" OR
+           NOT IS_ABSOLUTE "${WORKBOX_CPP_ZIP_QA_SDK_BIN}" OR NOT IS_DIRECTORY "${WORKBOX_CPP_ZIP_QA_SDK_BIN}")
+            message(FATAL_ERROR "ZIP QA requires separately verified NTFS and SDK directories; no fallback")
+        endif()
+        # Fault hooks never enter the product library. ZLIB is direct test-only
+        # linkage so the runtime version and actual loaded library can be proven.
+        add_executable(zip_metadata_checker_test tests/zip_metadata_checker_main.cpp src/zip_metadata_checker.cpp)
+        target_include_directories(zip_metadata_checker_test PRIVATE src)
+        target_compile_features(zip_metadata_checker_test PRIVATE cxx_std_20)
+        target_compile_definitions(zip_metadata_checker_test PRIVATE WORKBOX_ZIP_METADATA_TEST)
+        target_compile_options(zip_metadata_checker_test PRIVATE /utf-8)
+        target_link_libraries(zip_metadata_checker_test PRIVATE LibArchive::LibArchive ZLIB::ZLIB bcrypt)
+        add_test(NAME cpp_zip_metadata_checker
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/zip_metadata_checker_fixture.py"
+                    --test "$<TARGET_FILE:zip_metadata_checker_test>" --sdk-bin "${WORKBOX_CPP_ZIP_QA_SDK_BIN}")
+        set_tests_properties(cpp_zip_metadata_checker PROPERTIES TIMEOUT 220
+            WORKING_DIRECTORY "${WORKBOX_CPP_ZIP_QA_NTFS_ROOT}")
+    endif()
     if(TARGET native_webengine_login_trial)
         add_test(NAME cpp_optional_native_login_form
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_webengine_login_trial.py"
@@ -154,6 +190,10 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_libarchive_zip_probe.py"
                     "$<TARGET_FILE:workbox_libarchive_probe>")
         set_tests_properties(cpp_optional_libarchive_zip_probe PROPERTIES TIMEOUT 60)
+        if(WORKBOX_CPP_ZIP_METADATA_CHECKER)
+            set_tests_properties(cpp_optional_libarchive_zip_probe PROPERTIES
+                WORKING_DIRECTORY "${WORKBOX_CPP_ZIP_QA_NTFS_ROOT}")
+        endif()
     endif()
     find_package(Threads REQUIRED)
     add_executable(delivery_queue_test tests/delivery_queue_test.cpp src/delivery_queue.cpp)
