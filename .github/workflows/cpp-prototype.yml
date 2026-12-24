@@ -203,6 +203,160 @@ jobs:
             throw 'P0 anonymous receipt incomplete'
           }
           Write-Host 'P0 smoke only: verified anonymous Qt paint/input, 100 IDs and runtime paths. No production launch, installed-app speed ratio, cold disk or login claim.'
+          # Preserve exact successful smoke identities for the separately gated scale step.
+          @("WORKBOX_P0_SMOKE_HEAD=$sourceHead","WORKBOX_P0_SMOKE_EXE_SHA=$exeSha",
+            "WORKBOX_P0_SMOKE_LOCK_SHA=$lockSha","WORKBOX_P0_SMOKE_PYTHON=$python",
+            "WORKBOX_P0_SMOKE_PYTHON_SHA=$((Get-FileHash -Algorithm SHA256 -LiteralPath $python).Hash.ToLowerInvariant())") |
+            Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: P0 anonymous 5000 and 20000 project scale screen (opt-in only)
+        if: >-
+          ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.run_attempt == 1 && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_ENABLED == 'true' &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA != '' &&
+              github.event.pull_request.head.sha == vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA == '5c4e2897bcbcc919e767a0b2a877a17052826f89' &&
+              github.event.pull_request.base.sha == vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_PR != '' &&
+              format('{0}', github.event.pull_request.number) == vars.WORKBOX_CPP_P0_SCALE_QA_PR &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_RECEIPT != '' }}
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          P0_SCALE_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          P0_SCALE_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          P0_SCALE_AUTH_BASE: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA }}
+          P0_SCALE_AUTH_HEAD: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Scale screen requires existing hosted Windows x64'}
+          $sourceHead=(& git rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $sourceHead -cne $env:GITHUB_SHA -or $sourceHead -cne $env:WORKBOX_P0_SMOKE_HEAD){throw 'Scale source is not successful same-run P0 smoke checkout'}
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Scale source changed since smoke'}
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=(& git -C $schemaRepo rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Wrong pinned scale fixture schema'}
+          $root=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).Path
+          $exe=(Resolve-Path -LiteralPath (Join-Path $root 'build\Release\workbox_startup_perf_fixture.exe')).Path
+          $lock=(Resolve-Path -LiteralPath (Join-Path $root 'runtime-lock.json')).Path
+          $python=(Resolve-Path -LiteralPath $env:WORKBOX_P0_SMOKE_PYTHON).Path
+          $exeSha=$env:WORKBOX_P0_SMOKE_EXE_SHA
+          $lockSha=$env:WORKBOX_P0_SMOKE_LOCK_SHA
+          $pythonSha=$env:WORKBOX_P0_SMOKE_PYTHON_SHA
+          function Require-SameSmokeBytes($path,$expected){
+            if($expected -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -cne $expected){throw 'Scale input differs from completed same-run P0 smoke'}
+          }
+          Require-SameSmokeBytes $exe $exeSha
+          Require-SameSmokeBytes $lock $lockSha
+          Require-SameSmokeBytes $python $pythonSha
+          # Read the local raw merge commit, not revision traversal output.
+          # Shallow checkout may lack either parent object; the immutable merge
+          # object must still contain exactly the reviewed base/head parent IDs.
+          # No git fetch, no alternate ref, no trusting a subsequently moved base.
+          @'
+          import hashlib, os, pathlib, re, subprocess
+          repo=pathlib.Path(os.environ['GITHUB_WORKSPACE'])
+          env={**os.environ,'GIT_NO_LAZY_FETCH':'1','GIT_OPTIONAL_LOCKS':'0','GIT_NO_REPLACE_OBJECTS':'1'}
+          def need(ok,reason):
+              if not ok: raise RuntimeError(reason)
+          def git(*args):
+              return subprocess.check_output(['git','-C',str(repo),*args],env=env,timeout=10)
+          def merge_parents(raw):
+              header,separator,_=raw.partition(b'\n\n')
+              need(bool(separator) and header.startswith(b'tree '),'invalid raw merge commit')
+              lines=[line for line in header.split(b'\n') if line.startswith(b'parent ')]
+              need(len(lines)==2 and all(re.fullmatch(rb'parent [0-9a-f]{40}',line) for line in lines),
+                   'raw commit does not have exactly two full parent IDs')
+              return tuple(line[7:].decode('ascii') for line in lines)
+          actual=git('rev-parse','HEAD').decode('ascii').strip()
+          base,head=os.environ['P0_SCALE_EVENT_BASE'],os.environ['P0_SCALE_EVENT_HEAD']
+          need(all(re.fullmatch(r'[0-9a-f]{40}',v) for v in (actual,base,head)) and
+               actual==os.environ['GITHUB_SHA']==os.environ['WORKBOX_P0_SMOKE_HEAD'] and
+               base==os.environ['P0_SCALE_AUTH_BASE']=='5c4e2897bcbcc919e767a0b2a877a17052826f89' and
+               head==os.environ['P0_SCALE_AUTH_HEAD'],
+               'exact reviewed event/authorization merge context required')
+          parents=merge_parents(git('cat-file','commit',actual))
+          need(parents==(base,head),'actual PR merge parents differ from approved base/head (or changed order)')
+          expected={
+              'desktop-cpp/CMakeLists.txt':'22897c657c210fdadcaad42e6507f9b7b813161e5fba0dace26ac0212f92f5b1',
+              'desktop-cpp/src/project_store.cpp':'64bbbf1dd550af99f8a037b1bd28c28c3aa68381da33337d677bb8d52117a881',
+              'desktop-cpp/src/prototype_window.cpp':'55cac1a1243313cbb42a5482ca05bb73e4966c5a62f225d02b9805a8e6aa81c4',
+              'desktop-cpp/src/startup_perf_fixture.hpp':'cf3572492ce6f957e4a5f0238c9058b13f8827cd994e5f063ed517f608ca6620',
+              'desktop-cpp/tests/startup_perf_contract_test.py':'fc713a2d9e50dcbd073787d72b41f21ca2d2e6f6d65ab47519a0a00a8c3d4218',
+              'desktop-cpp/tests/startup_perf_fixture_driver.py':'9c156adf054177966326df0b0c04bec1ea40fcfee5728ee510f2329f1a8f0f36',
+              'desktop-cpp/tests/startup_perf_fixture_main.cpp':'a40df53d65b1d55fb5e12e4e74752c08aae4c60e291bdd2eb148ed9f602346bd',
+          }
+          for path,digest in expected.items():
+              blob=git('show',actual+':'+path)
+              need(hashlib.sha256(blob).hexdigest()==digest and
+                   (repo/path).read_bytes().replace(b'\r\n',b'\n')==blob,'reviewed scale fixture input differs: '+path)
+              print('P0 scale verified',path,digest)
+          print('P0 scale exact raw merge parents:',base,head,'merge:',actual)
+          '@ | & $python -I -S -B -
+          if($LASTEXITCODE -ne 0){throw 'Scale merge parent or critical input proof failed; no fetch or fallback'}
+          $archive=Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          if((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'){throw 'Existing Qt archive mismatch'}
+          if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          $scratch=Join-Path $root 'scale-fixtures'
+          if(Test-Path -LiteralPath $scratch){throw 'Scale scratch already exists'}
+          [void][IO.Directory]::CreateDirectory($scratch)
+          $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($scratch))
+          if($disk.DriveType -ne [IO.DriveType]::Fixed -or $disk.DriveFormat -ine 'NTFS' -or $disk.AvailableFreeSpace -lt 1GB){throw 'Scale requires private fixed NTFS free space'}
+          # Screen only: exactly one new process per view/scale; no extra
+          # compile, retrieval, dependency, cache flush, native selftest or benchmark replay.
+          # Prior same-run selftest already verified this exact exe/lock.
+          foreach($rows in @(5000,20000)){
+            $os=Get-CimInstance Win32_OperatingSystem
+            if($null -eq $os -or [uint64]$os.FreePhysicalMemory -lt 2097152){throw 'Scale screen stopped: less than 2 GiB available physical memory'}
+            if($disk.AvailableFreeSpace -lt 1GB){throw 'Scale screen stopped: insufficient scratch disk'}
+            $argsForScale=@('-B','desktop-cpp/tests/startup_perf_fixture_driver.py','--exe',$exe,'--exe-sha256',$exeSha,
+              '--private-root',$scratch,'--repo',$schemaRepo,'--runtime-lock',$lock,'--runtime-lock-sha256',$lockSha,
+              '--rows',[string]$rows,'--mode','both','--trials','1','--cache-mode','fresh-process-cache-unknown')
+            $lines=@(& $python @argsForScale)
+            $rc=$LASTEXITCODE
+            if($rc -ne 0 -or $lines.Count -ne 1){throw "Scale fixture $rows failed; no retry or relaxed lock"}
+            $raw=[string]$lines[0]
+            $bytes=[Text.Encoding]::UTF8.GetBytes($raw)
+            if($bytes.Length -gt 128KB){throw 'Unexpected scale receipt size'}
+            $receipt=$raw|ConvertFrom-Json
+            if($receipt.schema -ne 2 -or $receipt.status -cne 'anonymous-native-fixture-only' -or $receipt.rows -ne $rows -or
+               $receipt.executable_sha256 -cne $exeSha -or $receipt.runtime_lock_sha256 -cne $lockSha -or
+               $receipt.samples.Count -ne 2 -or $receipt.comparison.cross_mode_delta_allowed -ne $false -or
+               $null -ne $receipt.paint_contract -or
+               @($receipt.samples|Where-Object {$_.mode -ceq 'list'}).Count -ne 1 -or
+               @($receipt.samples|Where-Object {$_.mode -ceq 'board'}).Count -ne 1){throw 'Scale receipt incomplete'}
+            foreach($sample in $receipt.samples){
+              if($sample.native.projection.table_ids -ne $rows -or
+                 ($sample.mode -ceq 'board' -and $sample.native.projection.board_ids -ne $rows)){throw 'Scale projection not verified'}
+            }
+            Require-SameSmokeBytes $exe $exeSha
+            Require-SameSmokeBytes $lock $lockSha
+            Require-SameSmokeBytes $python $pythonSha
+            $rawPath=Join-Path $root "scale-$rows.raw.json"
+            if(Test-Path -LiteralPath $rawPath){throw 'Scale receipt already exists'}
+            [IO.File]::WriteAllBytes($rawPath,$bytes)
+            $maxMemory=if($rows -eq 5000){512MB}else{1GB}
+            $withinScreenBudget=@($receipt.samples|Where-Object {$_.native.memory.peak_working_set_bytes -gt $maxMemory -or $_.native.memory.private_commit_bytes -gt $maxMemory}).Count -eq 0
+            # Omit the driver's trivial one-sample median field from report.
+            # Keep actual samples/provenance, never infer startup percentile or product ratio.
+            [ordered]@{kind='anonymous-native-scale-screen';source_head=$sourceHead;approved_base=$env:P0_SCALE_AUTH_BASE;approved_head=$env:P0_SCALE_AUTH_HEAD;rows=$rows;
+              fixture_db_sha256=$receipt.fixture_db_sha256;fixture_logical_sha256=$receipt.fixture_logical_sha256;
+              schema_source_blobs=$receipt.schema_source_blobs;executable_sha256=$exeSha;runtime_lock_sha256=$lockSha;
+              raw_receipt_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $rawPath).Hash.ToLowerInvariant();
+              prior_same_run_smoke_prewarmed=$true;cache_state=$receipt.cache_state;
+              memory_scope=$receipt.memory_scope;memory_read_point='after verified input, before untimed projection/module enumeration';
+              input_read_point_memory_threshold_bytes=$maxMemory;
+              within_screen_budget=$withinScreenBudget;comparison=$receipt.comparison;
+              statistics=[ordered]@{samples_per_mode=1;p50_ns=$null;p95_ns=$null};samples=$receipt.samples} |
+              ConvertTo-Json -Depth 20 -Compress | Write-Host
+            if(!$withinScreenBudget){throw "Scale screen $rows exceeded admission budget; no next scale or repeat"}
+          }
+          Write-Host 'Scale screen complete: one anonymous sample per view and scale, no percentiles, cross-mode delta, installed-product ratio or cold-cache claim.'
 
   # Internal draft PR only; repository owner must authorize exact reviewed head before a synchronize event.
   # Default: skipped. Not a release/deployment job or production dependency approval.
