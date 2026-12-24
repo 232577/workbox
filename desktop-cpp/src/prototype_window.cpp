@@ -1,6 +1,7 @@
 #include "prototype_window.hpp"
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
 #include "material_check_dialog.hpp"
+#include "material_check_trial.hpp"
 #endif
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
 #include "project_table_export_dialog.hpp"
@@ -1191,6 +1192,10 @@ public:
         materialCheckAction_->setObjectName("projectMaterialCheckAction");materialCheckAction_->hide();
         sideLayout->addWidget(materialCheckAction_);
         connect(materialCheckAction_,&QPushButton::clicked,this,[this]{showLocalMaterialCheck();});
+        emptyDeliveryReviewAction_=new QPushButton(QStringLiteral("无文件交付核查…"),side);
+        emptyDeliveryReviewAction_->setObjectName("projectEmptyDeliveryReviewAction");emptyDeliveryReviewAction_->hide();
+        sideLayout->addWidget(emptyDeliveryReviewAction_);
+        connect(emptyDeliveryReviewAction_,&QPushButton::clicked,this,[this]{showEmptyDeliveryReview();});
 #endif
         materialState_ = new QLabel(side);
         materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
@@ -1276,6 +1281,9 @@ public:
         message_ = new QLabel(store_.canEdit() && !importTrial_
             ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
             : QStringLiteral("此数据库未标记版本，暂仅浏览；不会修改原文件。"));
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+        message_->setObjectName("emptyDeliveryReviewStatus");
+#endif
         message_->setWordWrap(true);
         layout->addWidget(message_);
 
@@ -1457,6 +1465,8 @@ public:
         if(historyDialog_)historyDialog_->invalidate();
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
         if(materialCheckDialog_)materialCheckDialog_->invalidate();
+        if(emptyDeliveryReviewDialog_)emptyDeliveryReviewDialog_->reject();
+        clearEmptyDeliveryReviewStatus();
 #endif
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
         if(projectTableDialog_)projectTableDialog_->invalidate();
@@ -1587,6 +1597,8 @@ protected:
     {
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
         if(materialCheckDialog_)materialCheckDialog_->invalidate();
+        if(emptyDeliveryReviewDialog_)emptyDeliveryReviewDialog_->reject();
+        clearEmptyDeliveryReviewStatus();
 #endif
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
         if(projectTableDialog_)projectTableDialog_->invalidate();
@@ -2393,6 +2405,8 @@ private:
 #endif
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
             if(materialCheckDialog_)materialCheckDialog_->invalidate();
+            if(emptyDeliveryReviewDialog_)emptyDeliveryReviewDialog_->reject();
+            clearEmptyDeliveryReviewStatus();
 #endif
             if (siteBoardTrial_) render(ProjectListing{});
             showError(this, QStringLiteral("无法刷新项目清单"), error);
@@ -2492,6 +2506,12 @@ private:
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
         const bool materialAllowed=previewRow&&mayCheckLocalMaterials(*previewRow);
         materialCheckAction_->setVisible(materialAllowed);
+        const bool emptyAllowed=previewRow&&mayReviewEmptyDelivery(*previewRow);
+        emptyDeliveryReviewAction_->setVisible(emptyAllowed);
+        if(emptyDeliveryReviewStatusProject_&&(!emptyAllowed||emptyDeliveryReviewStatusProject_!=previewRow->id))
+            clearEmptyDeliveryReviewStatus();
+        if(emptyDeliveryReviewDialog_&&(!emptyAllowed||emptyDeliveryReviewProject_!=previewRow->id))
+            emptyDeliveryReviewDialog_->reject();
         if(materialCheckDialog_&&(!materialAllowed||materialCheckDialog_->projectId()!=previewRow->id))
             materialCheckDialog_->invalidate();
 #endif
@@ -2716,6 +2736,68 @@ private:
             const auto* current=selectedMaterialCheckProject();return current&&current->id==id;
         });
         materialCheckDialog_->open();
+    }
+    bool mayReviewEmptyDelivery(const Project& p) const{
+        return mayCheckLocalMaterials(p)&&p.status!=Status::delivered&&
+            p.collaboration!=SyncState::pending&&p.collaboration!=SyncState::review;
+    }
+    const Project* selectedEmptyDeliveryProject()const{
+        const auto* p=selectedMaterialCheckProject();return p&&mayReviewEmptyDelivery(*p)?p:nullptr;
+    }
+    void clearEmptyDeliveryReviewStatus(){
+        // Do not erase an unrelated ordinary-window status message.
+        if(message_&&emptyDeliveryReviewStatusProject_&&message_->text()==emptyDeliveryReviewLastStatus_)
+            message_->clear();
+        emptyDeliveryReviewStatusProject_=0;emptyDeliveryReviewLastStatus_.clear();
+    }
+    void setEmptyDeliveryReviewStatus(std::int64_t id,QString text){
+        emptyDeliveryReviewStatusProject_=id;emptyDeliveryReviewLastStatus_=std::move(text);
+        message_->setText(emptyDeliveryReviewLastStatus_);
+    }
+    void showEmptyDeliveryReview(){
+        using State=EmptyDeliveryReviewState;
+        const auto* selected=selectedEmptyDeliveryProject();
+        if(!selected||emptyDeliveryReviewDialog_)return;
+        const auto id=selected->id;
+        const auto root=source_.parent_path().u8string();
+        const auto guard=store_.readLocalEmptyDeliveryPlan(id,{reinterpret_cast<const char*>(root.data()),root.size()});
+        auto status=[this,id](State state){
+            switch(state){
+            case State::restricted:setEmptyDeliveryReviewStatus(id,QStringLiteral("项目范围或身份无法核对，未交付。"));break;
+            case State::recorded:setEmptyDeliveryReviewStatus(id,QStringLiteral("项目已有登记材料、ZIP或历史确认，请核对；未交付。"));break;
+            case State::directoryEntries:setEmptyDeliveryReviewStatus(id,QStringLiteral("当前目录有文件或其他待核查条目，未交付。"));break;
+            case State::changed:setEmptyDeliveryReviewStatus(id,QStringLiteral("核查期间范围或材料已变化，请重新核查；未交付。"));break;
+            case State::observedEmpty:setEmptyDeliveryReviewStatus(id,QStringLiteral("当前仅观察为空；没有安全写回权限，未交付。"));break;
+            default:setEmptyDeliveryReviewStatus(id,QStringLiteral("无法核对登记或工作目录，未交付。"));break;
+            }
+        };
+        if(guard.state!=EmptyDeliveryPlanState::ready){
+            status(guard.state==EmptyDeliveryPlanState::restricted?State::restricted:
+                   guard.state==EmptyDeliveryPlanState::recorded?State::recorded:State::unavailable);
+            return;
+        }
+        const auto first=reviewAnonymousEmptyDelivery(source_,id);
+        if(first.state!=State::observedEmpty){status(first.state);return;}
+        if(first.plan!=guard){status(State::changed);return;}
+        QMessageBox box(QMessageBox::Question,QStringLiteral("无文件交付核查"),
+            QStringLiteral("项目 #%1：当前仅观察到已登记目录为空。\n"
+                           "本版本仅支持只读核查，尚未交付。再次核查不代表确认交付，不会生成归档、计入文件交付统计或提交网页。")
+                .arg(static_cast<qlonglong>(id)),QMessageBox::Yes|QMessageBox::Cancel,this);
+        box.setObjectName("emptyDeliveryReviewDialog");box.setTextFormat(Qt::PlainText);
+        box.button(QMessageBox::Yes)->setText(QStringLiteral("再次核查"));
+        box.button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
+        box.setDefaultButton(QMessageBox::Cancel);box.setEscapeButton(QMessageBox::Cancel);
+        emptyDeliveryReviewProject_=id;emptyDeliveryReviewDialog_=&box;
+        const int answer=box.exec();
+        emptyDeliveryReviewDialog_.clear();emptyDeliveryReviewProject_=0;
+        const auto* current=selectedEmptyDeliveryProject();
+        if(!current||current->id!=id){clearEmptyDeliveryReviewStatus();return;}
+        if(answer!=QMessageBox::Yes){setEmptyDeliveryReviewStatus(id,QStringLiteral("已取消无文件核查，未交付。"));return;}
+        const auto second=reviewAnonymousEmptyDelivery(source_,id);
+        if(second.state!=State::observedEmpty){status(second.state);return;}
+        // Never retain an "empty" result across observed directory, registration
+        // or authority changes. No write is attempted even on a matching result.
+        status(first==second?State::observedEmpty:State::changed);
     }
 #endif
 
@@ -3085,6 +3167,11 @@ private:
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
     QPushButton* materialCheckAction_{};
     QPointer<MaterialCheckDialog> materialCheckDialog_;
+    QPushButton* emptyDeliveryReviewAction_{};
+    QPointer<QMessageBox> emptyDeliveryReviewDialog_;
+    std::int64_t emptyDeliveryReviewProject_{};
+    std::int64_t emptyDeliveryReviewStatusProject_{};
+    QString emptyDeliveryReviewLastStatus_;
 #endif
     QDialog* namePreviewDialog_{}; // Borrowed only while its modal event loop is running.
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL

@@ -132,4 +132,37 @@ MaterialCheckPlan ProjectStore::readLocalMaterialCheckPlan(std::int64_t id,std::
     }
     plan.state=MaterialPlanState::ready;return plan;
 }catch(...){return {};}
+EmptyDeliveryPlan ProjectStore::readLocalEmptyDeliveryPlan(std::int64_t id,std::string_view anonymousRoot) const try {
+    // readLocalMaterialCheckPlan already owns the stable-ID, strictly anonymous
+    // ownership and registered directory proof. This private memory snapshot
+    // is never a business writer or a durable delivery authorization.
+    auto materials=readLocalMaterialCheckPlan(id,anonymousRoot);
+    if(materials.state==MaterialPlanState::restricted)return {EmptyDeliveryPlanState::restricted};
+    if(materials.state!=MaterialPlanState::ready||!canEdit())return {};
+    auto* db=connection_.get();ReadSnapshot read(db);
+    Query row(db,R"sql(
+        SELECT p.status,p.updated_at,
+          p.delivered_at IS NOT NULL OR p.delivered_zip_id IS NOT NULL
+          OR EXISTS(SELECT 1 FROM work_files f WHERE f.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM zips z WHERE z.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM zip_project_links l WHERE l.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM zip_project_approvals a WHERE a.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM zip_project_file_counts c WHERE c.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM zip_file_count_policies c WHERE c.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM project_delivery_archives a WHERE a.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM project_delivery_archive_attempts a WHERE a.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM local_empty_deliveries e WHERE e.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM delivery_events e WHERE e.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM project_delivery_history_markers e WHERE e.project_id=p.id)
+          OR EXISTS(SELECT 1 FROM project_delivery_count_actions a WHERE a.project_id=p.id)
+        FROM projects p WHERE p.id=?)sql");
+    row.number(1,id);
+    if(!row.next())return {EmptyDeliveryPlanState::restricted};
+    auto status=row.text(0,32), updated=row.text(1,128);
+    const bool recorded=row.integer(2)!=0||!materials.registrations.empty();
+    require(!row.next()&&!updated.empty());
+    if(recorded)return {EmptyDeliveryPlanState::recorded};
+    if(status!="待开发"&&status!="开发中"&&status!="待交付")return {EmptyDeliveryPlanState::restricted};
+    return {EmptyDeliveryPlanState::ready,std::move(materials),std::move(status),std::move(updated)};
+}catch(...){return {};}
 }

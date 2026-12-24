@@ -22,4 +22,12 @@ struct MaterialCheckPlan {
     std::vector<std::string> boundaries,excludedPaths;
     bool operator==(const MaterialCheckPlan&)const=default;
 };
+// No-file review is evidence only. Even a ready plan does not authorize writing.
+enum class EmptyDeliveryPlanState { restricted, unavailable, recorded, ready };
+struct EmptyDeliveryPlan {
+    EmptyDeliveryPlanState state{EmptyDeliveryPlanState::unavailable};
+    MaterialCheckPlan materials;
+    std::string status,updatedAt;
+    bool operator==(const EmptyDeliveryPlan&)const=default;
+};
 }

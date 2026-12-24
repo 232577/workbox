@@ -274,6 +274,7 @@ class ProjectStore {
 public:
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
     MaterialCheckPlan readLocalMaterialCheckPlan(std::int64_t project,std::string_view anonymousRoot) const;
+    EmptyDeliveryPlan readLocalEmptyDeliveryPlan(std::int64_t project,std::string_view anonymousRoot) const;
 #endif
     std::optional<FrozenProjectExportSelection> freezeProjectExportSelection(
         const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> visibleIds) const;

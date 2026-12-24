@@ -375,4 +375,76 @@ MaterialCheckResult checkAnonymousLocalMaterials(const fs::path& source,std::int
     else {result.status=QStringLiteral("已按名称规则收齐（未验证文件内容）");result.complete=true;}
     return result;
 }catch(...){return {project,QStringLiteral("读取不完整：无法安全核查")};}
+EmptyDeliveryReview reviewAnonymousEmptyDelivery(const fs::path& source,std::int64_t project) try {
+    using State=EmptyDeliveryReviewState;
+    const auto root=source.parent_path();
+    if(!plain(utf8(source))||source.filename()!="fixture.sqlite"||
+       !utf8(root.filename()).starts_with("cpp-material-check-fixture-"))return {State::restricted};
+    DirectoryLease fixture;
+    if(!fixture.open(root))return {};
+    const auto rootIdentity=fixture.identity(),sourceIdentity=fixture.at("fixture.sqlite");
+    const auto noSidecars=[](const DirectoryLease& root){
+        return root.at("fixture.sqlite-wal").kind==ItemKind::missing&&
+               root.at("fixture.sqlite-shm").kind==ItemKind::missing&&
+               root.at("fixture.sqlite-journal").kind==ItemKind::missing;
+    };
+    // Do not attempt another SQLite open on an uncertain live/WAL source.
+    if(rootIdentity.kind!=ItemKind::directory||sourceIdentity.kind!=ItemKind::regular||
+       sourceIdentity.size>64*1024*1024||!noSidecars(fixture))return {};
+    const ProjectStore store(source);
+    const auto plan=store.readLocalEmptyDeliveryPlan(project,utf8(root));
+    const auto state=[](EmptyDeliveryPlanState s) {
+        switch(s){
+        case EmptyDeliveryPlanState::restricted:return State::restricted;
+        case EmptyDeliveryPlanState::recorded:return State::recorded;
+        default:return State::unavailable;
+        }
+    };
+    if(plan.state!=EmptyDeliveryPlanState::ready)return {state(plan.state)};
+    const auto workspace=plain(plan.materials.workspace);
+    if(!workspace||!equalPath(*workspace,root/"work"/("WB-"+std::to_string(project))))return {};
+    // Keep the exact same authorized area as FL05. No opening other projects.
+    for(const auto& raw:plan.materials.boundaries){
+        const auto p=plain(raw);if(!p||inside(*workspace,*p)||inside(*p,*workspace))return {};
+    }
+    // A registered ZIP at this directory is not "no files" even if the
+    // current link points elsewhere or the payload has been lost.
+    for(const auto& raw:plan.materials.excludedPaths){
+        const auto p=plain(raw);if(!p)return {};
+        if(inside(*workspace,*p)||inside(*p,*workspace))return {State::recorded};
+    }
+    if(plan.materials.archiveRoot){
+        const auto doc=QJsonDocument::fromJson(QByteArray("[")+QByteArray::fromStdString(*plan.materials.archiveRoot)+"]");
+        if(!doc.isArray()||doc.array().size()!=1||!doc.array().at(0).isString())return {};
+        const auto p=plain(doc.array().at(0).toString().toUtf8().toStdString());
+        if(!p||inside(*workspace,*p)||inside(*p,*workspace))return {};
+    }
+    DirectoryLease dir;if(!dir.open(*workspace))return {};
+    const auto identity=dir.identity();
+    if(identity.kind!=ItemKind::directory)return {};
+    const auto entries=dir.scan({});
+    if(!entries)return {};
+    // All entries, including temporary, hidden, nested, excluded/unknown or
+    // unsafe children, prevent treating the directory as observed empty.
+    if(!entries->empty())return {State::directoryEntries};
+    DirectoryLease againDirectory,againFixture;
+    if(dir.identity()!=identity||!againDirectory.open(*workspace)||againDirectory.identity()!=identity||
+       !againFixture.open(root)||againFixture.identity()!=rootIdentity||fixture.identity()!=rootIdentity||
+       fixture.at("fixture.sqlite")!=sourceIdentity||againFixture.at("fixture.sqlite")!=sourceIdentity||
+       !noSidecars(fixture)||!noSidecars(againFixture))return {State::changed};
+    const auto repeated=againDirectory.scan({});
+    if(!repeated)return {};
+    if(!repeated->empty())return {State::directoryEntries};
+    const ProjectStore fresh(source);
+    const auto verified=fresh.readLocalEmptyDeliveryPlan(project,utf8(root));
+    if(verified.state!=EmptyDeliveryPlanState::ready)return {state(verified.state)};
+    if(verified!=plan||againFixture.at("fixture.sqlite")!=sourceIdentity||dir.identity()!=identity||
+       againDirectory.identity()!=identity||!noSidecars(againFixture))return {State::changed};
+    auto facts=[](const Fact& f){return std::array<std::uint64_t,5>{f.volume,f.identity,f.size,f.mtime,f.mtimeExtra};};
+    EmptyDeliveryReview result{State::observedEmpty,plan};
+    auto out=result.observation.begin();
+    for(const auto& fact:{facts(rootIdentity),facts(sourceIdentity),facts(identity)})out=std::copy(fact.begin(),fact.end(),out);
+    // Observed facts only: directory handles cannot exclude later file creation.
+    return result;
+}catch(...){return {};}
 }
