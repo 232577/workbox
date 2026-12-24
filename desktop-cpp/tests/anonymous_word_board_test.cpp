@@ -2,6 +2,10 @@
 #include <windows.h>
 #include <winsqlite/winsqlite3.h>
 #include "anonymous_word_board.hpp"
+#include "prototype_window.hpp"
+#include <QFileDialog>
+#include <QDialogButtonBox>
+#include <QToolButton>
 #include <QApplication>
 #include <QAbstractItemModel>
 #include <QDialog>
@@ -207,6 +211,8 @@ AnonymousDropScope other(int generation,int serial) {
                   choice(8,"fixture-other","同名材料",generation,serial)}};
 }
 int main(int argc,char** argv) try {
+    // Drive Qt's actual cross-platform file dialog (no Windows shell UI automation).
+    if(argc==2)QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc,argv);
     const auto root=fs::current_path();
     CHECK(root.filename().wstring().starts_with(L"cpp-intake-fixture-"));
@@ -227,6 +233,80 @@ int main(int argc,char** argv) try {
     auto* window=&board->window();window->resize(1250,800);window->show();
     CHECK(!board->scopeReady()&&count(lanes(*window))==0);
     until([&]{return board->scopeReady();});
+    if(argc==2) {
+        const auto mode=QString::fromLocal8Bit(argv[1]);
+        CHECK(mode=="--picker-write" || mode=="--picker-reopen");
+        Db db;
+        auto closed=createPrototypeWindow(root/"fixture.sqlite",PrototypeLayout::boardFirst);
+        CHECK(!closed->findChild<QToolButton*>("boardWordFilePicker"));
+        closed.reset();
+        auto* pick=window->findChild<QToolButton*>("boardWordFilePicker");CHECK(pick);
+        auto& panel=board->intakePanel();
+        auto* list=panel.findChild<QListWidget*>("intakeCandidates");
+        auto* confirm=panel.findChild<QPushButton*>("intakeConfirm");
+        auto* cancel=panel.findChild<QPushButton*>("intakeCancel");
+        CHECK(list && confirm && cancel);
+        auto verifyEmpty=[&] {
+            CHECK(db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops")==0);
+            CHECK(db.scalar("SELECT count(*) FROM file_intake_events")==0);
+            CHECK(db.scalar("SELECT count(*) FROM work_files")==0);
+            CHECK(db.scalar("SELECT count(*) FROM projects")==10);
+            CHECK(fs::is_empty(root/"work"/"WB-2") && fs::is_empty(root/"work"/"WB-3"));
+        };
+        const auto source=root/"incoming"/L"同名材料.docx";
+        if(mode=="--picker-write") {
+            auto dialog=[&] {
+                QTest::mouseClick(pick,Qt::LeftButton);
+                auto* file=window->findChild<QFileDialog*>("boardWordFileDialog");CHECK(file && file->isVisible());
+                return QPointer<QFileDialog>(file);
+            };
+            auto select=[&](QPointer<QFileDialog> file){
+                // Qt 6.8's selectFile() intentionally leaves a visible focused
+                // filename edit unchanged. Drive the actual existing controls
+                // instead of relying on selectFile() or invoking accept().
+                auto* edit=file->findChild<QLineEdit*>("fileNameEdit");
+                auto* buttons=file->findChild<QDialogButtonBox*>("buttonBox");
+                CHECK(edit && buttons);
+                auto* open=buttons->button(QDialogButtonBox::Open);CHECK(open);
+                edit->setText(QString::fromStdWString(source.wstring()));
+                until([&]{return open->isEnabled();});
+                QTest::mouseClick(open,Qt::LeftButton);
+                until([&]{return file.isNull();});
+            };
+            auto dismissed=dialog();
+            auto* dismissBox=dismissed->findChild<QDialogButtonBox*>("buttonBox");CHECK(dismissBox);
+            auto* dismiss=dismissBox->button(QDialogButtonBox::Cancel);CHECK(dismiss);
+            QTest::mouseClick(dismiss,Qt::LeftButton);
+            until([&]{return dismissed.isNull();});
+            verifyEmpty();
+            // Scope changed before native picker completion; no review or fallback to the new account.
+            auto stale=dialog();trusted.reset();select(stale);verifyEmpty();
+            CHECK(panel.phase()!=P::choosing && workers.activeCount()==0);
+            trusted=material(1,7);
+            select(dialog());until([&]{return panel.phase()==P::choosing;});
+            CHECK(list->count()==2 && list->currentRow()==-1 && !confirm->isEnabled());
+            QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);verifyEmpty();
+            select(dialog());until([&]{return panel.phase()==P::choosing;});
+            choose(*list,3);QTest::mouseClick(confirm,Qt::LeftButton);
+            until([&]{return panel.phase()==P::completed;});
+            const auto receipt=panel.visibleReceipt();
+            CHECK(receipt && receipt->kind==IntakeReceiptKind::copied && receipt->workFileId==1 && receipt->intakeEventId==1);
+        } else {
+            CHECK(!panel.visibleReceipt());
+        }
+        const auto views=lanes(*window);
+        CHECK(cards(*views[1])==QStringList{QStringLiteral("同名材料")});
+        CHECK(cards(*views[0]).count(QStringLiteral("同名材料"))==1);
+        openCard(*views[1],QStringLiteral("同名材料"));
+        auto* files=window->findChild<QTreeWidget*>("registeredMaterials");
+        until([&]{return files && files->isVisible() && files->topLevelItemCount()==1;});
+        CHECK(files->topLevelItem(0)->text(0)==QStringLiteral("同名材料.docx"));
+        CHECK(db.scalar("SELECT count(*) FROM file_intake_events e JOIN work_files f ON f.id=e.work_file_id AND f.project_id=e.project_id JOIN wb_cpp_ordinary_intake_ops o ON o.file_id=f.id AND o.event_id=e.id AND o.project_id=f.project_id WHERE f.project_id=3 AND e.status='copied' AND o.phase='committed'")==1);
+        CHECK(db.scalar("SELECT count(*) FROM projects")==10 && db.scalar("SELECT count(*) FROM work_files")==1);
+        CHECK(fs::is_empty(root/"work"/"WB-2") && bytes(source)==bytes(root/"work"/"WB-3"/source.filename()));
+        board.reset();workers.drain();return 0;
+    }
+    CHECK(argc==1);
     const auto views=lanes(*window);auto* pending=views.at(0);auto* ready=views.at(1);auto* delivered=views.at(2);
     const auto* initialModel=pending->model();const auto* readyModel=ready->model();
     CHECK(count(views)==6&&cards(*pending).size()==6&&cards(*ready).empty()&&cards(*delivered).empty());

@@ -16,6 +16,7 @@ class QPushButton;
 class QDragEnterEvent;
 class QDropEvent;
 class QMimeData;
+class QUrl;
 class QThread;
 namespace workbox::prototype { class ProjectStore; }
 
@@ -115,6 +116,8 @@ public:
     // evidence of ownership; only the explicit subsequently confirmed ID is.
     bool acceptsDrop(const QMimeData*,Qt::DropActions) const;
     void receiveDrop(QDropEvent&);
+    bool canChooseWord() const { return !busy() && currentScope().has_value(); }
+    bool reviewChosenFile(const QUrl&,const AnonymousDropScope& openedScope);
 
     AnonymousDropPhase phase() const noexcept { return phase_; }
     std::optional<DurableIntakeReceipt> visibleReceipt() const { return visibleReceipt_; }
@@ -128,6 +131,8 @@ private:
     void cancel();
     bool busy() const noexcept;
     std::optional<std::filesystem::path> sourceForMime(const QMimeData*,Qt::DropActions) const;
+    std::optional<std::filesystem::path> sourceForUrl(const QUrl&) const;
+    void beginReview(const std::filesystem::path&,const AnonymousDropScope&);
     std::optional<AnonymousDropScope> currentScope() const;
     void setPhase(AnonymousDropPhase,const QString&);
 

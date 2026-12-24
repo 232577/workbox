@@ -11,12 +11,23 @@
 #include <vector>
 
 class QWidget;
+class QUrl;
 
 namespace workbox::prototype {
 
 enum class PrototypeLayout { projectList, boardFirst };
+// An owner with independent current authority may offer one file for review.
+// The callback is tied to the authority at picker-open, must recheck it at
+// acceptance, and must not interpret choosing a path as approving a target.
+struct BoardWordFileReview {
+    std::filesystem::path initialDirectory;
+    std::function<void(const QUrl&)> offer;
+};
+using BoardWordFileProvider = std::function<std::optional<BoardWordFileReview>()>;
+bool attachBoardWordFilePicker(QWidget&,BoardWordFileProvider);
 std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source,
-                                              PrototypeLayout layout = PrototypeLayout::projectList);
+                                              PrototypeLayout layout = PrototypeLayout::projectList,
+                                              BoardWordFileProvider wordFiles = {});
 // Fixture windows follow committed snapshots without permitting local edits.
 std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source);
 bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject);

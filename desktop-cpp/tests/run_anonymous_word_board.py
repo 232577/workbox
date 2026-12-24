@@ -15,7 +15,8 @@ HERE=pathlib.Path(__file__).resolve().parent
 SCHEMAS=HERE if (HERE/"native_intake_python_5c4e2897.sql").is_file() else HERE.parents[2]/"desktop-cpp/tests"
 if not __debug__:
     raise RuntimeError("Optimized Python would skip fixture assertions")
-if len(sys.argv)!=2:
+picker_cycle=len(sys.argv)==3 and sys.argv[2]=="--picker-cycle"
+if len(sys.argv)!=2 and not picker_cycle:
     raise SystemExit("Usage: run_anonymous_word_board.py <native-exe> OR --fixture-only")
 exe=None if sys.argv[1]=="--fixture-only" else pathlib.Path(sys.argv[1]).resolve(strict=True)
 with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.cwd()) as folder:
@@ -64,7 +65,27 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
         db.commit()
         assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    if exe is None:
+    if picker_cycle:
+        if exe is None: raise SystemExit("picker cycle requires the native executable")
+        env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"
+        subprocess.run([str(exe),"--picker-write"],cwd=root,env=env,check=True,timeout=40)
+        before=hashlib.sha256(dbfile.read_bytes()).digest()
+        subprocess.run([str(exe),"--picker-reopen"],cwd=root,env=env,check=True,timeout=35)
+        assert hashlib.sha256(dbfile.read_bytes()).digest()==before
+        with contextlib.closing(sqlite3.connect(dbfile)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            assert db.execute("SELECT project_id, work_file_id, status FROM file_intake_events").fetchall()==[(3,1,"copied")]
+            assert db.execute("SELECT project_id,file_id,event_id,phase FROM wb_cpp_ordinary_intake_ops").fetchall()==[(3,1,1,"committed")]
+            for table in ("delivery_events","original_site_deliveries"):
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone()==(0,)
+        for name,proof in sources.items():
+            src=incoming/name
+            assert (hashlib.sha256(src.read_bytes()).hexdigest(),src.stat().st_size,src.stat().st_mtime_ns)==proof
+        assert not list(work.rglob("~$workbox-intake-*.partial"))
+        assert [p.relative_to(work).as_posix() for p in work.rglob("*") if p.is_file()]==["WB-3/同名材料.docx"]
+        print("single-Word picker, two zero-write cancellations, explicit ID, bytes and independent process readback verified")
+    elif exe is None:
         print("native same-board exact-schema fixture creation only, not Qt execution")
     else:
         env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"

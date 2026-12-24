@@ -320,6 +320,9 @@ if(BUILD_TESTING)
             add_test(NAME cpp_anonymous_same_board_word_drop COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>")
             set_tests_properties(cpp_anonymous_same_board_word_drop PROPERTIES TIMEOUT 150)
+            add_test(NAME cpp_board_word_picker_restart COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>" --picker-cycle)
+            set_tests_properties(cpp_board_word_picker_restart PROPERTIES TIMEOUT 90)
         endif()
         add_executable(collaboration_http_test tests/collaboration_http_test.cpp src/collaboration_http.cpp)
         target_include_directories(collaboration_http_test PRIVATE src)

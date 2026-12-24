@@ -582,7 +582,9 @@ std::optional<fs::path> AnonymousWordDropWidget::sourceForMime(const QMimeData* 
     if (!mime || !(actions&Qt::CopyAction) || !mime->hasUrls()) return std::nullopt;
     const auto urls=mime->urls();
     if(urls.size()!=1)return std::nullopt;
-    const auto& url=urls.front();
+    return sourceForUrl(urls.front());
+}
+std::optional<fs::path> AnonymousWordDropWidget::sourceForUrl(const QUrl& url) const {
     if(!url.isLocalFile() || !url.host().isEmpty() || url.hasQuery() || url.hasFragment())return std::nullopt;
     fs::path p(url.toLocalFile().toStdWString());p.make_preferred();
     if(!plainLocal(p) ||
@@ -606,21 +608,37 @@ void AnonymousWordDropWidget::receiveDrop(QDropEvent& incoming) {
     auto* event=&incoming;
     if (busy()) { event->ignore(); return; }
     const auto src=sourceForMime(event->mimeData(),event->possibleActions()); const auto s=currentScope();
-    visibleReceipt_.reset(); approvedSource_.reset(); approvedReviewFence_.clear();proposedScope_.reset(); candidates_.clear();
     if (!src || !s) {
+        visibleReceipt_.reset();approvedSource_.reset();approvedReviewFence_.clear();proposedScope_.reset();candidates_.clear();
         event->ignore();setPhase(AnonymousDropPhase::refused,QStringLiteral("未收件：仅支持当前范围的单份本地 Word"));
         return;
     }
     event->setDropAction(Qt::CopyAction);event->accept();
-    source_=*src; proposedScope_=*s; candidates_.clear();candidateList_->clear();
+    beginReview(*src,*s);
+}
+bool AnonymousWordDropWidget::reviewChosenFile(const QUrl& url,const AnonymousDropScope& opened) {
+    const auto scope=currentScope();
+    if(busy() || !scope || !samePacket(opened,*scope))return false;
+    const auto source=sourceForUrl(url);
+    if(!source) {
+        visibleReceipt_.reset();approvedSource_.reset();approvedReviewFence_.clear();proposedScope_.reset();candidates_.clear();
+        setPhase(AnonymousDropPhase::refused,QStringLiteral("未收件：仅支持当前范围的单份本地 Word"));
+        return false;
+    }
+    beginReview(*source,*scope);
+    return true;
+}
+void AnonymousWordDropWidget::beginReview(const fs::path& source,const AnonymousDropScope& scope) {
+    visibleReceipt_.reset();approvedSource_.reset();approvedReviewFence_.clear();
+    source_=source;proposedScope_=scope;candidates_.clear();candidateList_->clear();
     const auto stop=std::make_shared<std::stop_source>();stop_=stop;
     auto result=std::make_shared<Review>();
     const bool requireCompleteBoard=static_cast<bool>(boardAdopter_);
-    auto* thread=workers_.create([root=root_,scope=*s,source=*src,stop,result,requireCompleteBoard]{
+    auto* thread=workers_.create([root=root_,scope,source,stop,result,requireCompleteBoard]{
         try{*result=review(root,scope,source,stop->get_token(),requireCompleteBoard);}catch(...){}
     },stop);
     if(!thread){stop_.reset();setPhase(AnonymousDropPhase::refused,QStringLiteral("后台任务不可用"));return;}
-    connect(thread,&QThread::finished,this,[this,result,scope=*s,stop]{
+    connect(thread,&QThread::finished,this,[this,result,scope,stop]{
         stop_.reset();
         if(stop->stop_requested()){setPhase(AnonymousDropPhase::cancelled,QStringLiteral("已取消，未收件"));return;}
         const auto now=currentScope();

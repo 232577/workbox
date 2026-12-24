@@ -25,6 +25,7 @@
 namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noexcept; }
 #endif
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QFontMetrics>
 #include <QFrame>
@@ -66,6 +67,7 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include <QTimeZone>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
@@ -78,6 +80,7 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include <future>
 #include <map>
 #include <numeric>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2681,10 +2684,53 @@ private:
 
 namespace workbox::prototype {
 
-std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source, PrototypeLayout layout)
+bool attachBoardWordFilePicker(QWidget& window,BoardWordFileProvider provide)
 {
-    return std::make_unique<PrototypeWindow>(source, DeliveryQueue::Archive{}, DeliveryTrialObserver{},
-                                             DeliveryTrialWake::poll, nullptr, layout);
+    if(!provide || !dynamic_cast<PrototypeWindow*>(&window) || window.findChild<QToolButton*>("boardWordFilePicker")) return false;
+    auto* header=window.findChild<QFrame*>("workspaceNavigation");
+    auto* nav=header?qobject_cast<QHBoxLayout*>(header->layout()):nullptr;
+    if(!nav) return false;
+    auto* button=new QToolButton(header);
+    button->setObjectName("boardWordFilePicker");
+    button->setText(QStringLiteral("选择 Word…"));
+    button->setToolTip(QStringLiteral("选择一份 Word，核对所属项目后收件；原件保留"));
+    button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    button->setIcon(window.style()->standardIcon(QStyle::SP_DialogOpenButton));
+    button->setAutoRaise(true);
+    nav->addWidget(button);
+    QObject::connect(button,&QToolButton::clicked,&window,[&window,provide=std::move(provide)] {
+        if(window.findChild<QFileDialog*>("boardWordFileDialog")) return;
+        auto review=provide();
+        if(!review || !review->offer) return;
+#ifdef _WIN32
+        const auto dir=QString::fromStdWString(review->initialDirectory.native());
+#else
+        const auto dir=QString::fromStdString(review->initialDirectory.string());
+#endif
+        auto* dialog=new QFileDialog(&window,QStringLiteral("选择要收进项目的 Word；原件保留"),dir,
+                                     QStringLiteral("Word 文档 (*.docx)"));
+        dialog->setObjectName("boardWordFileDialog");
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setFileMode(QFileDialog::ExistingFile);
+        dialog->setAcceptMode(QFileDialog::AcceptOpen);
+        dialog->setSupportedSchemes({QStringLiteral("file")});
+        QObject::connect(dialog,&QDialog::accepted,dialog,[dialog,offer=std::move(review->offer)]{
+            const auto files=dialog->selectedUrls();
+            if(files.size()==1 && files.front().isLocalFile()) offer(files.front());
+        });
+        static_cast<QDialog*>(dialog)->open();
+    });
+    return true;
+}
+
+std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source,PrototypeLayout layout,
+                                              BoardWordFileProvider wordFiles)
+{
+    auto window=std::make_unique<PrototypeWindow>(source,DeliveryQueue::Archive{},DeliveryTrialObserver{},
+                                                  DeliveryTrialWake::poll,nullptr,layout);
+    if(wordFiles && !attachBoardWordFilePicker(*window,std::move(wordFiles)))
+        throw std::invalid_argument("Word intake needs the board layout");
+    return window;
 }
 
 std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source)

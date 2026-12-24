@@ -80,6 +80,16 @@ AnonymousWordBoard::AnonymousWordBoard(std::filesystem::path root,ScopeProvider 
     button_->setAutoRaise(true);
     navigation->addWidget(button_);
     connect(button_.data(),&QToolButton::clicked,panel_.data(),[this]{panel_->show();panel_->raise();});
+    if(!attachBoardWordFilePicker(*board_,[this]()->std::optional<BoardWordFileReview>{
+        const auto opened=activeScope();
+        if(!opened || transitioning_ || suspendDeferred_ || !panel_->canChooseWord())return std::nullopt;
+        return BoardWordFileReview{root_/"incoming",[this,scope=*opened](const QUrl& url){
+            const auto now=activeScope();
+            if(!now || !sameAnonymousDropScope(*now,scope) || transitioning_ || suspendDeferred_)return;
+            panel_->show();panel_->raise();
+            panel_->reviewChosenFile(url,scope);
+        }};
+    }))throw std::runtime_error("board file picker unavailable");
     refreshTrustedScope();
 }
 std::unique_ptr<AnonymousWordDropWidget> AnonymousWordBoard::peerIntakeForTest() {
