@@ -398,6 +398,15 @@ if(BUILD_TESTING)
     add_test(NAME cpp_known_word_material_tail_projection COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_word_material_tail.py" "$<TARGET_FILE:word_material_tail_test>")
     set_tests_properties(cpp_known_word_material_tail_projection PROPERTIES TIMEOUT 45)
+    add_executable(project_store_merge_cycle_test tests/project_store_merge_cycle_test.cpp)
+    target_link_libraries(project_store_merge_cycle_test PRIVATE workbox_project_store)
+    if(NOT WIN32)
+        target_link_libraries(project_store_merge_cycle_test PRIVATE SQLite::SQLite3)
+    endif()
+    add_test(NAME cpp_project_store_merge_cycle_guard
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_project_store_merge_cycle.py"
+                "$<TARGET_FILE:project_store_merge_cycle_test>")
+    set_tests_properties(cpp_project_store_merge_cycle_guard PROPERTIES TIMEOUT 120)
     add_executable(project_store_test tests/project_store_test.cpp)
     target_link_libraries(project_store_test PRIVATE workbox_project_store)
     add_test(NAME cpp_project_store_contract

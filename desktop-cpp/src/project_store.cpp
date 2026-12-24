@@ -235,6 +235,10 @@ public:
         return sqlite3_column_int64(statement_.get(), column);
     }
 
+    int columnType(int column) const {
+        return sqlite3_column_type(statement_.get(), column);
+    }
+
     void appendEvidenceRow(std::string& out) const {
         out += 'R';
         for (int col=0; col<sqlite3_column_count(statement_.get()); ++col) {
@@ -260,6 +264,85 @@ private:
     sqlite3* connection_;
     std::unique_ptr<sqlite3_stmt, Finalize> statement_;
 };
+
+// Historical project_canonical uses recursive UNION ALL. A reachable cycle
+// can keep the SQLite read (and any window/worker owning it) alive without
+// returning, even when quick_check and foreign_key_check succeed. Inspect
+// only the copied database, before opening that view. A missing view keeps
+// the existing legacy path; no data/schema/cache or valid chain is changed.
+void rejectReachableMergeCycle(sqlite3* db)
+{
+    Statement view(db, "SELECT 1 FROM sqlite_master WHERE type='view' AND name='project_canonical'");
+    if (!view.next()) return;
+
+    using Id = std::int64_t;
+    enum class Visit { unseen, visiting, complete };
+    struct Node {
+        std::vector<Id> successors;
+        bool projectSeed = false;
+        bool unknownSuccessor = false;
+        Visit visit = Visit::unseen;
+    };
+    std::unordered_map<Id, Node> graph;
+    // Historic source_id is the INTEGER PRIMARY KEY. Scan real merge rows
+    // once, not all projects or every path in the recursive view. SQLite's
+    // own equality decides whether the target actually has a next merge
+    // source (historical source_id is indexed by its integer primary key).
+    // NULL/missing targets are terminal. Duplicate legacy source rows remain
+    // distinct edges; they must not invent a cycle.
+    Statement edges(db, R"sql(
+        SELECT m.source_id,
+            (SELECT n.source_id FROM project_merges n
+             WHERE n.source_id=m.target_id LIMIT 1),
+            EXISTS(SELECT 1 FROM projects p WHERE m.source_id=p.id)
+        FROM project_merges m
+    )sql");
+    while (edges.next()) {
+        // NULL source never equals a project's ID or a recursive join.
+        if (edges.columnType(0) == SQLITE_NULL) continue;
+        const bool seed = edges.integer(2) != 0;
+        if (edges.columnType(0) != SQLITE_INTEGER) {
+            // Official schemas have an integer primary key. Do not reinterpret
+            // an unknown identity as an integer (or reject a disconnected
+            // orphan solely because it has that unsupported shape).
+            if (seed) throw std::runtime_error("项目合并关系含无法核对的编号，未修改原数据库。");
+            continue;
+        }
+        auto& node = graph[edges.integer(0)];
+        node.projectSeed = node.projectSeed || seed;
+        if (edges.columnType(1) == SQLITE_INTEGER) node.successors.push_back(edges.integer(1));
+        else if (edges.columnType(1) != SQLITE_NULL) node.unknownSuccessor = true;
+    }
+
+    // Iterative DFS uses one state per source and one stack entry per current
+    // chain; each edge is visited at most once. As in the historical view,
+    // traversal starts from actual project IDs. A disconnected orphan cycle
+    // cannot be reached by that view. No recursion-depth limit on valid chains.
+    struct Frame { Node* node; std::size_t next = 0; };
+    std::vector<Frame> stack;
+    for (auto& [id, root] : graph) {
+        (void)id;
+        if (!root.projectSeed || root.visit != Visit::unseen) continue;
+        root.visit = Visit::visiting;
+        stack.push_back({&root});
+        while (!stack.empty()) {
+            auto& frame = stack.back();
+            if (frame.node->unknownSuccessor)
+                throw std::runtime_error("项目合并关系含无法核对的编号，未修改原数据库。");
+            if (frame.next == frame.node->successors.size()) {
+                frame.node->visit = Visit::complete;
+                stack.pop_back();
+                continue;
+            }
+            const auto target = graph.find(frame.node->successors[frame.next++]);
+            if (target == graph.end() || target->second.visit == Visit::complete) continue;
+            if (target->second.visit == Visit::visiting)
+                throw std::runtime_error("项目合并关系存在循环，未修改原数据库；请保留原库核对合并记录。");
+            target->second.visit = Visit::visiting;
+            stack.push_back({&target->second});
+        }
+    }
+}
 
 class WriteTransaction {
 public:
@@ -539,6 +622,7 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
         throw std::runtime_error("此数据库版本尚未在 C++ 原型中验证。");
     }
     editable_ = version.integer(0) == 1;
+    rejectReachableMergeCycle(snapshot);
     const Statement schema(snapshot, listingSql);
     if (editable_) {
         const Statement statusFields(snapshot,
