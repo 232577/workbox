@@ -1,3 +1,39 @@
+--- a/desktop-cpp/CMakeLists.txt
++++ b/desktop-cpp/CMakeLists.txt
+@@ -558,3 +558,33 @@
+         set_tests_properties(cpp_first_project_list_paint PROPERTIES TIMEOUT 100)
+     endif()
+ endif()
++
++# Candidate-only adapter. The normal prototype and all pre-existing tests link exactly as before.
++option(WORKBOX_CPP_FLUENT_QA "Build isolated upstream FluentQt window regression only" OFF)
++if(WORKBOX_CPP_FLUENT_QA)
++    if(NOT WORKBOX_CPP_BUILD_GUI OR NOT BUILD_TESTING OR NOT (WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8))
++        message(FATAL_ERROR "Fluent fixture requires an isolated Windows MSVC x64 test build")
++    endif()
++    find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Widgets Test)
++    find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
++    foreach(flag BUILD_TESTS BUILD_GALLERY BUILD_SPATIAL BUILD_EXAMPLES BUILD_PYSIDE6_BINDINGS BUILD_WEBASSEMBLY_SUPPORT INSTALL ENABLE_GALLERY_PACKAGING ENABLE_SANITIZERS)
++        set(FLUENT_QT_${flag} OFF)
++    endforeach()
++    add_subdirectory(third_party/FluentQt EXCLUDE_FROM_ALL)
++    set(driver "${CMAKE_CURRENT_BINARY_DIR}/fluent_window_driver.cpp")
++    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_window_test.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fluent_driver.py")
++    execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fluent_driver.py"
++        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_window_test.cpp" "${driver}" COMMAND_ERROR_IS_FATAL ANY)
++    add_executable(workbox_fluent_window_qa "${driver}" src/prototype_window.cpp
++        src/delivery_queue.cpp src/tray_session.cpp src/startup_preference.cpp src/startup_settings_row.cpp)
++    target_compile_definitions(workbox_fluent_window_qa PRIVATE WORKBOX_CPP_FLUENT_QA=1)
++    target_compile_options(workbox_fluent_window_qa PRIVATE /utf-8)
++    target_compile_features(workbox_fluent_window_qa PRIVATE cxx_std_20)
++    target_link_libraries(workbox_fluent_window_qa PRIVATE workbox_project_store workbox_original_site_snapshot
++        FluentQt::FluentQt Qt6::Widgets Qt6::Test Threads::Threads)
++    add_test(NAME cpp_fluent_window_qa COMMAND "${Python3_EXECUTABLE}" -B
++        "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py" --test "$<TARGET_FILE:workbox_fluent_window_qa>"
++        --extra-projects 695 --verify-original-groups)
++    set_tests_properties(cpp_fluent_window_qa PROPERTIES TIMEOUT 300)
++endif()
 --- a/desktop-cpp/src/prototype_window.cpp
 +++ b/desktop-cpp/src/prototype_window.cpp
 @@ -35,6 +35,11 @@
@@ -130,45 +166,9 @@
          archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
          if (boardFirst_) {
              auto* statusActions = new QHBoxLayout;
---- a/desktop-cpp/CMakeLists.txt
-+++ b/desktop-cpp/CMakeLists.txt
-@@ -558,3 +558,33 @@
-         set_tests_properties(cpp_first_project_list_paint PROPERTIES TIMEOUT 100)
-     endif()
- endif()
-+
-+# Candidate-only adapter. The normal prototype and all pre-existing tests link exactly as before.
-+option(WORKBOX_CPP_FLUENT_QA "Build isolated upstream FluentQt window regression only" OFF)
-+if(WORKBOX_CPP_FLUENT_QA)
-+    if(NOT WORKBOX_CPP_BUILD_GUI OR NOT BUILD_TESTING OR NOT (WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8))
-+        message(FATAL_ERROR "Fluent fixture requires an isolated Windows MSVC x64 test build")
-+    endif()
-+    find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Widgets Test)
-+    find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
-+    foreach(flag BUILD_TESTS BUILD_GALLERY BUILD_SPATIAL BUILD_EXAMPLES BUILD_PYSIDE6_BINDINGS BUILD_WEBASSEMBLY_SUPPORT INSTALL ENABLE_GALLERY_PACKAGING ENABLE_SANITIZERS)
-+        set(FLUENT_QT_${flag} OFF)
-+    endforeach()
-+    add_subdirectory(third_party/FluentQt EXCLUDE_FROM_ALL)
-+    set(driver "${CMAKE_CURRENT_BINARY_DIR}/fluent_window_driver.cpp")
-+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_window_test.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fluent_driver.py")
-+    execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fluent_driver.py"
-+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_window_test.cpp" "${driver}" COMMAND_ERROR_IS_FATAL ANY)
-+    add_executable(workbox_fluent_window_qa "${driver}" src/prototype_window.cpp
-+        src/delivery_queue.cpp src/tray_session.cpp src/startup_preference.cpp src/startup_settings_row.cpp)
-+    target_compile_definitions(workbox_fluent_window_qa PRIVATE WORKBOX_CPP_FLUENT_QA=1)
-+    target_compile_options(workbox_fluent_window_qa PRIVATE /utf-8)
-+    target_compile_features(workbox_fluent_window_qa PRIVATE cxx_std_20)
-+    target_link_libraries(workbox_fluent_window_qa PRIVATE workbox_project_store workbox_original_site_snapshot
-+        FluentQt::FluentQt Qt6::Widgets Qt6::Test Threads::Threads)
-+    add_test(NAME cpp_fluent_window_qa COMMAND "${Python3_EXECUTABLE}" -B
-+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py" --test "$<TARGET_FILE:workbox_fluent_window_qa>"
-+        --extra-projects 695 --verify-original-groups)
-+    set_tests_properties(cpp_fluent_window_qa PROPERTIES TIMEOUT 300)
-+endif()
 --- /dev/null
 +++ b/desktop-cpp/tests/make_fluent_driver.py
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,103 @@
 +from pathlib import Path
 +import hashlib, sys
 +source,out=(Path(s) for s in sys.argv[1:])
@@ -177,6 +177,7 @@
 +edits=[('#include <QApplication>',
 +  '#ifdef WORKBOX_CPP_FLUENT_QA\n'
 +  '#include <FluentQt/FluentQt.h>\n'
++  '#include "fluent_picker_visibility_probe.hpp"\n'
 +  '#include "components/basicinput/Button.h"\n'
 +  '#include "components/basicinput/ComboBox.h"\n'
 +  '#include "components/textfields/LineEdit.h"\n'
@@ -249,49 +250,19 @@
 +  '            auto& field = control<fluent::textfields::LineEdit>(*window, QStringLiteral("搜索项目"));\n'
 +  '            auto* clear = '
 +  'field.findChild<fluent::basicinput::Button*>(QStringLiteral("fluentLineEditClearButton"));\n'
-+  '            check(clear && !field.QLineEdit::isClearButtonEnabled(), "Actual upstream clear control '
-+  'missing or duplicated.");\n'
++  '            check(clear && !field.QLineEdit::isClearButtonEnabled(), "UPSTREAM_ASSERT U01 Actual upstream '
++  'clear control missing or duplicated.");\n'
++  '            std::cout << "UPSTREAM_ASSERT U01 PASS" << std::endl;\n'
 +  '            QTest::mouseClick(&field, Qt::LeftButton);\n'
 +  '            field.setText(QStringLiteral("临时搜索"));\n'
 +  '            QTest::qWait(80);\n'
-+  '            check(clear->isVisible(), "Focused upstream clear action missing.");\n'
++  '            check(clear->isVisible(), "UPSTREAM_ASSERT U02 Focused upstream clear action missing.");\n'
++  '            std::cout << "UPSTREAM_ASSERT U02 PASS" << std::endl;\n'
 +  '            QTest::mouseClick(clear, Qt::LeftButton);\n'
-+  '            check(field.text().isEmpty(), "Clicking actual upstream icon did not clear project '
-+  'search.");\n'
-+  '            // IN03 compatibility: picker must remain absent without a provider,\n'
-+  '            // appear with trusted caller injection, reject duplicate attachment,\n'
-+  '            // restrict to local existing Word files and cancel without offering.\n'
-+  '            using namespace workbox::prototype;\n'
-+  '            check(!window->findChild<QToolButton*>("boardWordFilePicker"), "Picker leaked without '
-+  'provider.");\n'
-+  '            int providerCalls = 0;\n'
-+  '            int offered = 0;\n'
-+  '            const auto initial = nativePath(app.arguments().at(2)).parent_path();\n'
-+  '            const BoardWordFileProvider provider = [&]() -> std::optional<BoardWordFileReview> {\n'
-+  '                ++providerCalls;\n'
-+  '                return BoardWordFileReview{initial, [&](const QUrl&) { ++offered; }};\n'
-+  '            };\n'
-+  '            check(attachBoardWordFilePicker(*window, provider), "Picker cannot attach to Fluent '
-+  'window.");\n'
-+  '            check(!attachBoardWordFilePicker(*window, provider), "Duplicate picker was accepted.");\n'
-+  '            auto* pick = window->findChild<QToolButton*>("boardWordFilePicker");\n'
-+  '            check(pick && pick->isVisible(), "Original IN03 picker button is missing or clipped.");\n'
-+  '            QTest::mouseClick(pick, Qt::LeftButton);\n'
-+  '            QTest::qWait(80);\n'
-+  '            QPointer<QFileDialog> picker(window->findChild<QFileDialog*>("boardWordFileDialog"));\n'
-+  '            check(picker && picker->isVisible() && providerCalls == 1 && offered == 0,\n'
-+  '                  "IN03 chooser not opened exactly once from trusted provider.");\n'
-+  '            check(picker->fileMode() == QFileDialog::ExistingFile &&\n'
-+  '                  picker->acceptMode() == QFileDialog::AcceptOpen &&\n'
-+  '                  picker->supportedSchemes() == QStringList{QStringLiteral("file")} &&\n'
-+  '                  picker->nameFilters() == QStringList{QStringLiteral("Word 文档 (*.docx)")},\n'
-+  '                  "IN03 chooser file/scheme restrictions changed.");\n'
-+  '            auto* buttons = picker->findChild<QDialogButtonBox*>("buttonBox");\n'
-+  '            check(buttons && buttons->button(QDialogButtonBox::Cancel), "Original picker cancel '
-+  'missing.");\n'
-+  '            QTest::mouseClick(buttons->button(QDialogButtonBox::Cancel), Qt::LeftButton);\n'
-+  '            for (int i = 0; picker && i < 20; ++i) QTest::qWait(20);\n'
-+  '            check(!picker && offered == 0, "Cancel must close chooser without offering a Word file.");\n'
++  '            check(field.text().isEmpty(), "UPSTREAM_ASSERT U03 Clicking actual upstream icon did not '
++  'clear project search.");\n'
++  '            std::cout << "UPSTREAM_ASSERT U03 PASS" << std::endl;\n'
++  '            workbox::pickerqa::verify(*window,nativePath(app.arguments().at(2)).parent_path());\n'
 +  '            return 0;\n'
 +  '        }\n'
 +  '        if (app.arguments().size() == 3 && app.arguments().at(1) == '
@@ -301,3 +272,156 @@
 +    text=text.replace(before,after)
 +if out.resolve()==source.resolve(): raise SystemExit('Refusing to overwrite original test')
 +out.write_text(text, encoding='utf-8')
+--- /dev/null
++++ b/desktop-cpp/src/fluent_picker_visibility_probe.hpp
+@@ -0,0 +1,115 @@
++#pragma once
++// Shared anonymous probe for the actual original and Fluent windows.
++// No application layout modifications, forced show, size increase, or real Word offer.
++#include "prototype_window.hpp"
++#include <QCursor>
++#include <QDialogButtonBox>
++#include <QElapsedTimer>
++#include <QFileDialog>
++#include <QLayout>
++#include <QPointer>
++#include <QPushButton>
++#include <QRegion>
++#include <QTest>
++#include <QToolButton>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <utility>
++
++namespace workbox::pickerqa {
++inline void check(bool ok,const char* id,const char* what) {
++    std::cout << "PICKER_ASSERT " << id << (ok ? " PASS " : " FAIL ") << what << std::endl;
++    if(!ok) throw std::runtime_error(std::string("PICKER_ASSERT ")+id+" "+what);
++}
++inline std::string box(const QRect& r) {
++    return std::to_string(r.x())+","+std::to_string(r.y())+","+std::to_string(r.width())+","+std::to_string(r.height());
++}
++inline bool wholeRegion(const QWidget& widget) {
++    return !widget.rect().isEmpty() && QRegion(widget.rect()).subtracted(widget.visibleRegion()).isEmpty();
++}
++inline bool withinAncestors(const QWidget& w) {
++    for(auto* a=w.parentWidget();a;a=a->parentWidget()) {
++        const QRect mapped(w.mapTo(a,QPoint(0,0)),w.size());
++        if(!a->isVisible() || a->isHidden() || !a->rect().contains(mapped)) return false;
++    }
++    return true;
++}
++inline void diagnostic(const char* phase,const QWidget& window,const QToolButton* picker,qint64 elapsed) {
++    const auto cursor=window.mapFromGlobal(QCursor::pos());
++    std::cout << "PICKER_DIAG " << phase << " elapsed_ms=" << elapsed
++              << " window=" << box(window.rect()) << " cursor_local=" << cursor.x() << "," << cursor.y()
++              << " exists=" << bool(picker);
++    if(!picker) { std::cout << std::endl;return; }
++    auto* parent=picker->parentWidget();auto* layout=parent?parent->layout():nullptr;
++    std::cout << " visible=" << picker->isVisible() << " hidden=" << picker->isHidden()
++              << " enabled=" << picker->isEnabled() << " geometry=" << box(picker->geometry())
++              << " visible_region=" << box(picker->visibleRegion().boundingRect())
++              << " region_full=" << wholeRegion(*picker) << " ancestors_full=" << withinAncestors(*picker)
++              << " layout_index=" << (layout?layout->indexOf(const_cast<QToolButton*>(picker)):-1) << std::endl;
++    int depth=0;
++    for(auto* a=picker->parentWidget();a;a=a->parentWidget()) {
++        const QRect mapped(picker->mapTo(a,QPoint(0,0)),picker->size());
++        std::cout << "PICKER_DIAG " << phase << " ancestor_depth=" << depth++
++                  << " rect=" << box(a->rect()) << " mapped_widget=" << box(mapped)
++                  << " visible=" << a->isVisible() << " hidden=" << a->isHidden()
++                  << " contains=" << a->rect().contains(mapped) << std::endl;
++    }
++}
++inline void verify(QWidget& window,const std::filesystem::path& initial) {
++    using namespace workbox::prototype;
++    check(window.isVisible() && window.size()==QSize(1200,780),"P01","Same initially shown 1200x780 board");
++    check(!window.findChild<QToolButton*>("boardWordFilePicker"),"P02","Picker absent without provider");
++    struct Counts { int provider=0; int offer=0; };
++    const auto counts=std::make_shared<Counts>();
++    const BoardWordFileProvider provider=[initial,counts]() -> std::optional<BoardWordFileReview> {
++        ++counts->provider;
++        return BoardWordFileReview{initial,[counts](const QUrl&) { ++counts->offer; }};
++    };
++    const QSize initialSize=window.size();
++    check(attachBoardWordFilePicker(window,provider),"P03","Actual IN03 dynamic attach with caller authority");
++    auto* pick=window.findChild<QToolButton*>("boardWordFilePicker");
++    diagnostic("immediate",window,pick,0);
++    check(pick,"P04","Attached picker object exists immediately");
++    check(!attachBoardWordFilePicker(window,provider),"P05","Duplicate picker attachment rejected");
++    // Allow real Qt's queued child show and layout events; no explicit show
++    // or geometry changes. Demand two successive full, stable measurements.
++    QElapsedTimer elapsed;elapsed.start();
++    std::string previous;int stable=0;
++    do {
++        QTest::qWait(20);
++        const bool full=pick->isVisible() && !pick->isHidden() && pick->isEnabled() &&
++                        window.size()==initialSize && withinAncestors(*pick) && wholeRegion(*pick);
++        std::string signature=box(pick->geometry())+";"+box(window.rect());
++        for(auto* a=pick->parentWidget();a;a=a->parentWidget())
++            signature+=";"+box(a->rect())+";"+box(QRect(pick->mapTo(a,QPoint(0,0)),pick->size()));
++        if(full && signature==previous) ++stable;
++        else stable=full?1:0;
++        previous=std::move(signature);
++    } while(stable<2 && elapsed.elapsed()<600);
++    diagnostic("settled",window,pick,elapsed.elapsed());
++    auto* parent=pick->parentWidget();auto* layout=parent?parent->layout():nullptr;
++    check(window.size()==initialSize,"P06","Initial board size did not grow");
++    check(layout && layout->indexOf(pick)>=0,"P07","Picker remains in real navigation layout");
++    check(pick->isVisible() && !pick->isHidden() && pick->isEnabled(),"P08","Picker genuinely visible/enabled");
++    check(withinAncestors(*pick),"P09","Entire picker mapped rectangle contained by every visible ancestor");
++    check(wholeRegion(*pick),"P10","Entire picker visible region unoccluded");
++    check(stable>=2,"P11","Two full stable picker and ancestor geometry samples within 600ms");
++    auto* hit=window.childAt(pick->mapTo(&window,pick->rect().center()));
++    check(hit && (hit==pick || pick->isAncestorOf(hit)),"P11b","Actual center hit-test reaches the picker");
++    check(counts->provider==0 && counts->offer==0,"P12","No provider call or file offer before click");
++    QTest::mouseClick(pick,Qt::LeftButton);
++    QTest::qWait(80);
++    QPointer<QFileDialog> dialog(window.findChild<QFileDialog*>("boardWordFileDialog"));
++    check(dialog && dialog->isVisible() && counts->provider==1 && counts->offer==0,"P13","Real picker click opens one trusted dialog");
++    check(dialog->fileMode()==QFileDialog::ExistingFile && dialog->acceptMode()==QFileDialog::AcceptOpen &&
++          dialog->supportedSchemes()==QStringList{QStringLiteral("file")} &&
++          dialog->nameFilters()==QStringList{QStringLiteral("Word 文档 (*.docx)")},"P14","Existing local Word-only restrictions intact");
++    auto* buttons=dialog->findChild<QDialogButtonBox*>("buttonBox");
++    check(buttons && buttons->button(QDialogButtonBox::Cancel),"P15","Original Qt chooser cancel button exists");
++    QTest::mouseClick(buttons->button(QDialogButtonBox::Cancel),Qt::LeftButton);
++    for(int i=0;dialog && i<20;++i) QTest::qWait(20);
++    check(!dialog && counts->offer==0,"P16","Cancel closed chooser without offering a Word file");
++}
++} // namespace workbox::pickerqa
+--- /dev/null
++++ b/desktop-cpp/tests/fluent_plain_picker_control.cpp
+@@ -0,0 +1,32 @@
++// The unstyled original window with the exact same dynamic-attach probe.
++#include "fluent_picker_visibility_probe.hpp"
++#include <QApplication>
++#include <QLineEdit>
++#include <QSettings>
++#include <QTemporaryDir>
++int main(int argc,char** argv) {
++    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
++    QApplication app(argc,argv);
++    try {
++        workbox::pickerqa::check(app.arguments().size()==2,"C01","One anonymous input");
++        const QTemporaryDir settings;
++        workbox::pickerqa::check(settings.isValid(),"C02","Isolated settings");
++        QSettings::setDefaultFormat(QSettings::IniFormat);
++        QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,settings.path());
++        QSettings::setPath(QSettings::IniFormat,QSettings::SystemScope,settings.path());
++        const std::filesystem::path source(app.arguments()[1].toStdWString());
++        auto window=workbox::prototype::createPrototypeWindow(source,workbox::prototype::PrototypeLayout::boardFirst);
++        window->show();
++        QTest::qWait(100);
++        QLineEdit* search=nullptr;
++        for(auto* child:window->findChildren<QLineEdit*>())
++            if(child->accessibleName()==QStringLiteral("搜索项目")) {search=child;break;}
++        workbox::pickerqa::check(search,"C03","Original search accessible object");
++        QTest::mouseClick(search,Qt::LeftButton);
++        search->setText(QStringLiteral("临时搜索"));
++        QTest::qWait(80);
++        search->clear();
++        workbox::pickerqa::verify(*window,source.parent_path());
++        return 0;
++    } catch(const std::exception& e) { std::cerr << e.what() << std::endl;return 1; }
++}

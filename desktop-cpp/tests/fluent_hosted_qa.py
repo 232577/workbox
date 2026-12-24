@@ -6,13 +6,13 @@ from pathlib import Path, PurePosixPath
 HERE=Path(__file__).resolve().parent
 SHA='227764dba3dcd33db393c7640a0d8642d89b1e38'
 URL='https://github.com/calvinhxx/Fluent-Qt.git'
-MARKERS={f'test: verify #146 FluentQt source QWidget QA ({p})':p for p in ('windows','offscreen')}
+MARKERS={f'test: verify #146 FluentQt picker-layout diagnostic ({p})':p for p in ('windows','offscreen')}
 FILE_LOCKS={
-'fluent-adapter.patch':'043fc06d84ba3d186315f436efc4081ecfea6324e652e861b94e32f52dde3239',
+'fluent-adapter.patch':'6d635036667c73553270ec6840b91d848af4646236948000578ac24f3a5ba952',
 'fluent-upstream-files.tsv':'50b44ce90257a1d6dcffdb5bf19442229af12c4344e67cbc095c8bd23bc56b9d',
 }
 BASE='5c4e2897bcbcc919e767a0b2a877a17052826f89'
-EXPECTED_PARENT='bfa4331e02d66375453bc16783c5d65d815ca327'  # replaced only after parent run terminal; fail closed until reviewed
+EXPECTED_PARENT='d998182d2a5700a5064730d9c7d59e33c8774472'  # replaced only after parent run terminal; fail closed until reviewed
 GIT_SHA=re.compile(r'^[0-9a-f]{40}$')
 BASENAME='workbox-fluent-source-qa'
 SHOTS={'board-1200.png':'board-wide','board-910.png':'board-mid','board-660.png':'board-compact',
@@ -67,9 +67,13 @@ def admitted(root,head,event_base):
     check(rawparents(root,merge)==[BASE,head] and merge==os.environ.get('GITHUB_SHA'),'Actual hosted merge parents differ')
     check(event_base in {BASE,'c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8'},'Unrecognized base event metadata')
     expected={'desktop-cpp/tests/fluent_hosted_qa.py','desktop-cpp/tests/fluent-adapter.patch',
-              'desktop-cpp/tests/fluent-upstream-files.tsv','.github/workflows/cpp-prototype.yml'}
+              '.github/workflows/cpp-prototype.yml'}
     changed=set(git(root,'diff','--name-only',EXPECTED_PARENT,head,'--').decode().splitlines())
     check(changed==expected,'Unreviewed changed path(s)')
+    check(ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent-adapter.patch')=='bc51a2d63a1edaf5cfdda102da494a3ea9b9fd27' and
+          ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent_hosted_qa.py')=='57ef1bf6deffa65ffd2a6638b3dfbe98d3cff1be' and
+          ident(root,'HEAD:desktop-cpp/tests/fluent-upstream-files.tsv')=='756ce862cdcb2405ffda32c197764321dd4a3e89',
+          'Previous failure candidate or immutable 388-file manifest differs')
     for p in ('desktop-cpp/src','desktop-cpp/CMakeLists.txt','desktop-cpp/tests/project_window_test.cpp','desktop-cpp/tests/create_fixture.py'):
         check(ident(root,'HEAD:'+p)==ident(root,EXPECTED_PARENT+':'+p),'Ordinary workload changed: '+p)
     pins={'desktop-cpp/src':'38b2c441866571a24a3bedf2ce904246bc3fb9bc',
@@ -111,8 +115,17 @@ def source_stage(root,work,upstream,remote):
 def receipt_file(out,name,data):
     (out/name).write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 def logged(args,root,env,log,seconds):
-    with log.open('xb') as handle:
-        p=subprocess.run([str(x) for x in args],cwd=root,env=env,stdout=handle,stderr=subprocess.STDOUT,timeout=seconds)
+    try:
+        with log.open('xb') as handle:
+            p=subprocess.run([str(x) for x in args],cwd=root,env=env,stdout=handle,stderr=subprocess.STDOUT,timeout=seconds)
+    finally:
+        if log.name in {'plain-picker-interaction.log','upstream-interaction.log'} and log.exists():
+            # Only fixed anonymous probe lines, no arbitrary build logs or paths.
+            print('BEGIN '+log.name,flush=True)
+            lines=log.read_text(encoding='utf-8',errors='replace').splitlines()
+            for line in [v for v in lines if v.startswith(('PICKER_DIAG ','PICKER_ASSERT ','UPSTREAM_ASSERT '))][:80]:
+                print(line[:600],flush=True)
+            print('END '+log.name,flush=True)
     check(p.returncode==0,str(log.name)+' failed with exit '+str(p.returncode))
 
 def capture(exe,source,fixture,out,platform,candidate,base_env):
@@ -189,6 +202,18 @@ def main():
     # sharing its earlier ordinary-job binary or rerunning all ordinary tests.
     original_source=work/'original-source';original_source.mkdir()
     extract(root,tree(root,'HEAD',('desktop-cpp','workbox')),original_source)
+    # Same dedicated probe in the original and candidate, but never patch
+    # original product code, original regression driver or the Git checkout.
+    for name in ('src/fluent_picker_visibility_probe.hpp','tests/fluent_plain_picker_control.cpp'):
+        to=original_source/'desktop-cpp'/name
+        check(not to.exists(),'Would overwrite original source: '+name)
+        shutil.copyfile(src/'desktop-cpp'/name,to)
+    with (original_source/'desktop-cpp/CMakeLists.txt').open('a',encoding='utf-8') as cm:
+        cm.write('\nadd_executable(workbox_plain_picker_control tests/fluent_plain_picker_control.cpp)\n'
+                 'target_link_libraries(workbox_plain_picker_control PRIVATE workbox_prototype_window Qt6::Test)\n'
+                 'target_include_directories(workbox_plain_picker_control PRIVATE src)\n'
+                 'target_compile_features(workbox_plain_picker_control PRIVATE cxx_std_20)\n'
+                 'target_compile_options(workbox_plain_picker_control PRIVATE /utf-8)\n')
     original_build=work/'original-build'
     logged(['cmake','-S',original_source/'desktop-cpp','-B',original_build,'-A','x64',
             '-DCMAKE_TRY_COMPILE_CONFIGURATION=Release','-DCMAKE_PREFIX_PATH='+str(qt),
@@ -200,11 +225,14 @@ def main():
             val=re.search(r'^'+name+r':PATH=(.+)$',cache,re.M)
             check(val and Path(val[1].strip()).resolve().is_relative_to(qt),'Unexpected Qt installation: '+name)
     verify_qt_cache(original_build)
-    logged(['cmake','--build',original_build,'--config','Release','--target','project_window_test','--parallel','1'],
+    logged(['cmake','--build',original_build,'--config','Release','--target','project_window_test','workbox_plain_picker_control','--parallel','1'],
            original_source,b_env,out/'original-build.log',240)
     orig=original_build/'Release/project_window_test.exe'
     check(orig.is_file(),'Original Windows window test did not build')
     original_sha=sha(orig)
+    plain_probe=original_build/'Release/workbox_plain_picker_control.exe'
+    check(plain_probe.is_file(),'Original picker comparison test did not build')
+    plain_probe_sha=sha(plain_probe)
     logged(['cmake','-S',src/'desktop-cpp','-B',build,'-A','x64',
             '-DCMAKE_TRY_COMPILE_CONFIGURATION=Release','-DCMAKE_PREFIX_PATH='+str(qt),
             '-DWORKBOX_CPP_FLUENT_QA=ON','-DWORKBOX_CPP_WEBENGINE_PROBE=OFF','-DBUILD_TESTING=ON',
@@ -219,22 +247,35 @@ def main():
     test_env={k:v for k,v in b_env.items() if not k.startswith(('WORKBOX_CPP_', 'QT_'))}
     test_env['QT_QPA_PLATFORM']=platform
     fixture_before=sha(fixture)
-    logged([exe,'--fluent-upstream-contract',fixture],src,test_env,out/'upstream-interaction.log',45)
-    check(sha(fixture)==fixture_before,'Actual clear/search interaction modified original anonymous input')
+    probe_inputs=work/'probe-inputs';probe_inputs.mkdir()
+    failures=[]
+    # Execute both probes even if one fails (but never continue over mutated input).
+    for label,command,source_dir in (
+        ('plain-picker-interaction',[plain_probe],original_source),
+        ('upstream-interaction',[exe,'--fluent-upstream-contract'],src)):
+        case=probe_inputs/(label+'.db');shutil.copyfile(fixture,case)
+        check(sha(case)==fixture_before,'Different input prior to picker probe')
+        try:
+            logged(command+[case],source_dir,test_env,out/(label+'.log'),45)
+        except (RuntimeError,subprocess.TimeoutExpired) as exc:
+            failures.append(label)
+            print('PICKER_PROBE_FAILED '+label,flush=True)
+        check(sha(case)==fixture_before==sha(fixture),'Picker probe modified anonymous fixture')
+    check(not failures,'Picker interaction probe failed: '+','.join(failures))
     # Fresh snapshots from same bytes, same hosted runner and requested backend. No fallback.
     ordinary=capture(orig,original_source,fixture,out/'ordinary',platform,False,b_env)
     candidate=capture(exe,src,fixture,out/'fluent',platform,True,b_env)
     semantic_compare(ordinary,candidate)
     logged(['ctest','--test-dir',build,'-C','Release','-R','^cpp_fluent_window_qa$','--output-on-failure'],src,test_env,out/'full-window-contract.log',300)
     check('100% tests passed, 0 tests failed out of 1' in (out/'full-window-contract.log').read_text(encoding='utf-8',errors='replace'),'Expected candidate group did not run exactly once')
-    check(sha(exe)==captured_sha and sha(orig)==original_sha,'Executable changed during QA')
+    check(sha(exe)==captured_sha and sha(orig)==original_sha and sha(plain_probe)==plain_probe_sha,'Executable changed during QA')
     receipt_file(out,'manifest.json',{'complete':True,'scope':'hosted anonymous QWidget render; not personal desktop',
         'platform':platform,'head':head,'merge':merge,'upstream':SHA,'upstream_file_count':UPSTREAM_COUNT,
         'prototype_source_tree':ident(root,'HEAD:desktop-cpp/src'),'adapter_sha256':FILE_LOCKS['fluent-adapter.patch'],
-        'ordinary_exe_sha256':original_sha,'original_same_job_rebuild':True,'fluent_exe_sha256':captured_sha,'fixture_sha256':sha(fixture),
+        'ordinary_exe_sha256':original_sha,'original_plain_picker_exe_sha256':plain_probe_sha,'original_same_job_rebuild':True,'fluent_exe_sha256':captured_sha,'fixture_sha256':sha(fixture),
         'ordinary':ordinary,'fluent':candidate,'same_fixture':True,'same_capture_platform_dpi_state':True,
         'native_windows_window':platform=='windows','ordinary_product_unchanged':True,
-        'full_candidate_window_contract':'PASS','upstream_interaction':'PASS','picker_compatibility':'PASS: anonymous Qt dialog attach/open/reject/cancel; full IN03 intake covered separately by ordinary regression, no actual Word submission in this candidate probe','runner_image':os.environ.get('ImageVersion'),
+        'full_candidate_window_contract':'PASS','upstream_interaction':'PASS','original_picker_interaction':'PASS','picker_compatibility':'PASS: anonymous Qt dialog attach/open/reject/cancel; full IN03 intake covered separately by ordinary regression, no actual Word submission in this candidate probe','runner_image':os.environ.get('ImageVersion'),
         'run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT']})
     print('COMPLETE: 388 verified upstream sources, original/candidate same-fixture QWidget snapshots with semantic state, candidate window contract PASS, platform='+platform)
 if __name__=='__main__':
