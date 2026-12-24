@@ -2,6 +2,9 @@
 
 #include "zip_source_integrity.hpp"
 #include "delivery_history.hpp"
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+#include "material_check_data.hpp"
+#endif
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
 #include "durable_ordinary_intake.hpp"
 #endif
@@ -269,6 +272,9 @@ private:
 // The source is opened read-only. Edits apply to this process's private snapshot.
 class ProjectStore {
 public:
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+    MaterialCheckPlan readLocalMaterialCheckPlan(std::int64_t project,std::string_view anonymousRoot) const;
+#endif
     std::optional<FrozenProjectExportSelection> freezeProjectExportSelection(
         const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> visibleIds) const;
     std::optional<std::vector<ProjectExportSourceRow>> readFrozenProjectExportSelection(

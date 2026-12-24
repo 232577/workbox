@@ -1,4 +1,7 @@
 #include "prototype_window.hpp"
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+#include "material_check_dialog.hpp"
+#endif
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
 #include "project_table_export_dialog.hpp"
 #endif
@@ -1183,6 +1186,12 @@ public:
         historyAction_->hide();
         sideLayout->addWidget(historyAction_);
         connect(historyAction_,&QPushButton::clicked,this,[this]{showProjectDeliveryHistory();});
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+        materialCheckAction_=new QPushButton(QStringLiteral("材料检查…"),side);
+        materialCheckAction_->setObjectName("projectMaterialCheckAction");materialCheckAction_->hide();
+        sideLayout->addWidget(materialCheckAction_);
+        connect(materialCheckAction_,&QPushButton::clicked,this,[this]{showLocalMaterialCheck();});
+#endif
         materialState_ = new QLabel(side);
         materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
         materialState_->setTextFormat(Qt::PlainText);
@@ -1446,6 +1455,9 @@ public:
         // Keep the high-water mark after logout so an in-flight callback cannot restore it.
         if (namePreviewDialog_) namePreviewDialog_->reject();
         if(historyDialog_)historyDialog_->invalidate();
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+        if(materialCheckDialog_)materialCheckDialog_->invalidate();
+#endif
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
         if(projectTableDialog_)projectTableDialog_->invalidate();
 #endif
@@ -1573,6 +1585,9 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override
     {
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+        if(materialCheckDialog_)materialCheckDialog_->invalidate();
+#endif
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
         if(projectTableDialog_)projectTableDialog_->invalidate();
 #endif
@@ -2376,6 +2391,9 @@ private:
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
             if(projectTableDialog_)projectTableDialog_->invalidate();
 #endif
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+            if(materialCheckDialog_)materialCheckDialog_->invalidate();
+#endif
             if (siteBoardTrial_) render(ProjectListing{});
             showError(this, QStringLiteral("无法刷新项目清单"), error);
             return false;
@@ -2471,6 +2489,12 @@ private:
 #endif
         const bool historyAllowed=previewRow&&mayViewLocalHistory(*previewRow);
         historyAction_->setVisible(historyAllowed);
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+        const bool materialAllowed=previewRow&&mayCheckLocalMaterials(*previewRow);
+        materialCheckAction_->setVisible(materialAllowed);
+        if(materialCheckDialog_&&(!materialAllowed||materialCheckDialog_->projectId()!=previewRow->id))
+            materialCheckDialog_->invalidate();
+#endif
         if(historyDialog_&&(!historyAllowed||historyDialog_->projectId()!=previewRow->id))
             historyDialog_->invalidate();
         selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
@@ -2663,6 +2687,35 @@ private:
             source_.parent_path().filename().string().starts_with("cpp-project-export-fixture-");
         projectTableDialog_=new ProjectTableExportDialog(this,std::move(*payload),std::move(read),source_,fixture);
         projectTableDialog_->open();
+    }
+#endif
+
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+    bool mayCheckLocalMaterials(const Project& project) const{
+        return !importTrial_&&!nativeSiteBoard_&&!siteBoardTrial_&&!delivery_&&!archivedView()&&
+            !searchTimer_.isActive()&&!project.blocked&&!project.websiteCompleted&&!project.originalSiteBinding&&
+            source_.filename()=="fixture.sqlite"&&
+            source_.parent_path().filename().string().starts_with("cpp-material-check-fixture-");
+    }
+    const Project* selectedMaterialCheckProject()const{
+        const auto rows=table_->selectionModel()->selectedRows();
+        if(rows.size()!=1)return nullptr;
+        const auto* p=model_->projectAt(rows.first().row());
+        return p&&mayCheckLocalMaterials(*p)?p:nullptr;
+    }
+    void showLocalMaterialCheck(){
+        const auto* selected=selectedMaterialCheckProject();
+        if(!selected||materialCheckDialog_)return;
+        const auto id=selected->id;
+        const auto root=source_.parent_path().u8string();
+        const auto guard=store_.readLocalMaterialCheckPlan(id,{reinterpret_cast<const char*>(root.data()),root.size()});
+        if(guard.state!=MaterialPlanState::ready){
+            message_->setText(QStringLiteral("项目材料检查未获匿名范围证明或登记无法核对。"));return;
+        }
+        materialCheckDialog_=new MaterialCheckDialog(this,source_,id,[this,id]{
+            const auto* current=selectedMaterialCheckProject();return current&&current->id==id;
+        });
+        materialCheckDialog_->open();
     }
 #endif
 
@@ -3029,6 +3082,10 @@ private:
     QPushButton* namePreviewAction_{};
     QPushButton* historyAction_{};
     QPointer<DeliveryHistoryDialog> historyDialog_;
+#ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
+    QPushButton* materialCheckAction_{};
+    QPointer<MaterialCheckDialog> materialCheckDialog_;
+#endif
     QDialog* namePreviewDialog_{}; // Borrowed only while its modal event loop is running.
 #ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
     QPushButton* projectTableAction_{};
