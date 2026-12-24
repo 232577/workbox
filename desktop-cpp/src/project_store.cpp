@@ -1,6 +1,9 @@
 #include "project_store.hpp"
 #include "project_name_comparison.hpp"
 #include "zip_source_integrity.hpp"
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+#include "startup_perf_fixture.hpp"
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -488,6 +491,9 @@ void ProjectStore::denyAnonymousBoardProjectReadForTest() {
 #endif
 
 ProjectStore::ProjectStore(const std::filesystem::path& source) {
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::sourceOpenStart);
+#endif
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
     anonymousFixtureOrigin_=source;
 #endif
@@ -500,6 +506,9 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
                                  SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, nullptr);
     std::unique_ptr<sqlite3, CloseDatabase> input(original);
     requireOk(result, original, "无法以只读方式打开数据库。");
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::sourceOpenDone);
+#endif
 
     sqlite3* snapshot = nullptr;
     result = sqlite3_open_v2(":memory:", &snapshot, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
@@ -508,6 +517,9 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
     requireOk(result, snapshot, "无法创建内存副本。");
 
     copyDatabase(snapshot, original);
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::backupDone);
+#endif
     execute(snapshot, "PRAGMA foreign_keys=ON");
     Statement version(snapshot, "PRAGMA user_version");
     if (!version.next() || (version.integer(0) != 0 && version.integer(0) != 1)) {
@@ -597,6 +609,9 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
             collaborationByProject_.clear();
         }
     }
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::databaseReady);
+#endif
 }
 
 std::filesystem::path ProjectStore::saveTrialCopy(const std::filesystem::path& newDirectory) const {
@@ -693,6 +708,9 @@ RegisteredMaterials ProjectStore::listRegisteredMaterials(std::int64_t projectId
 ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
                                          bool archivedOnly, std::optional<std::int64_t> receiptId,
                                          const SiteBoardScope* scope, const ProjectCreatedDateRange* created) const {
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::queryBegin);
+#endif
     search = trimSearch(search);
     if (search.size() > 4000) {
         throw std::invalid_argument("搜索文字过长。");
@@ -816,6 +834,9 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                                        statement.text(9), statement.text(10)});
         }
     }
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::queryDone);
+#endif
     return result;
 }
 

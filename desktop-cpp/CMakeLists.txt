@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(WorkBoxCppPrototype LANGUAGES CXX)
 
 option(WORKBOX_CPP_BUILD_GUI "Build the Qt Widgets prototype" ON)
+option(WORKBOX_CPP_STARTUP_PERF_FIXTURE "Build the isolated anonymous startup instrumentation executable" OFF)
 # Historical SDK comparison only; default build and installer remain unchanged.
 option(WORKBOX_CPP_ZIP_METADATA_CHECKER "Build the isolated native ZIP metadata comparison" OFF)
 set(WORKBOX_CPP_ZIP_QA_NTFS_ROOT "" CACHE PATH "Verified private NTFS working directory for ZIP fixture tests")
@@ -132,8 +133,36 @@ if(WORKBOX_CPP_BUILD_GUI)
     endif()
 endif()
 
+if(WORKBOX_CPP_STARTUP_PERF_FIXTURE)
+    if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT WORKBOX_CPP_BUILD_GUI OR
+       WORKBOX_CPP_WEBENGINE_PROBE OR WORKBOX_CPP_LIBARCHIVE_PROBE OR WORKBOX_CPP_ZIP_METADATA_CHECKER OR
+       WORKBOX_CPP_PROFILE_INCLUDE OR WORKBOX_CPP_SPDLOG_INCLUDE)
+        message(FATAL_ERROR "Startup performance fixture requires isolated Windows MSVC x64 Qt Widgets, no other trials")
+    endif()
+    find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Widgets Test)
+    # Compile the same prototype/store sources into an explicitly opted-in
+    # executable. No macro or new linked object on the ordinary app/library.
+    add_executable(workbox_startup_perf_fixture tests/startup_perf_fixture_main.cpp
+        src/prototype_window.cpp src/project_store.cpp src/zip_source_integrity.cpp
+        src/durable_ordinary_intake.cpp src/delivery_queue.cpp src/tray_session.cpp
+        src/startup_preference.cpp src/startup_settings_row.cpp)
+    target_include_directories(workbox_startup_perf_fixture PRIVATE src)
+    target_compile_features(workbox_startup_perf_fixture PRIVATE cxx_std_20)
+    target_compile_definitions(workbox_startup_perf_fixture PRIVATE WORKBOX_CPP_STARTUP_PERF_FIXTURE)
+    target_compile_options(workbox_startup_perf_fixture PRIVATE /utf-8)
+    target_link_libraries(workbox_startup_perf_fixture PRIVATE workbox_original_site_snapshot
+        Qt6::Widgets Qt6::Test Threads::Threads winsqlite3 bcrypt psapi)
+endif()
+
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    if(TARGET workbox_startup_perf_fixture)
+        # Pure parser/schema-fixture tests only. Native run is a separate,
+        # explicit reviewed command, never part of the ordinary CTest gate.
+        add_test(NAME cpp_startup_perf_contract COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/startup_perf_contract_test.py")
+        set_tests_properties(cpp_startup_perf_contract PROPERTIES TIMEOUT 120)
+    endif()
     if(WORKBOX_CPP_ZIP_METADATA_CHECKER)
         if(NOT IS_ABSOLUTE "${WORKBOX_CPP_ZIP_QA_NTFS_ROOT}" OR NOT IS_DIRECTORY "${WORKBOX_CPP_ZIP_QA_NTFS_ROOT}" OR
            NOT IS_ABSOLUTE "${WORKBOX_CPP_ZIP_QA_SDK_BIN}" OR NOT IS_DIRECTORY "${WORKBOX_CPP_ZIP_QA_SDK_BIN}")

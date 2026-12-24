@@ -3,6 +3,9 @@
 #include "project_store.hpp"
 #include "startup_settings_row.hpp"
 #include "startup_preference.hpp"
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+#include "startup_perf_fixture.hpp"
+#endif
 
 #include <QAbstractListModel>
 #include <QAbstractTableModel>
@@ -231,6 +234,12 @@ public:
         if (!project) {
             return {};
         }
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+        if (role == workbox::startup_perf::projectIdRole && index.column() == 0)
+            return QVariant::fromValue(static_cast<qlonglong>(project->id));
+        if (role == workbox::startup_perf::projectStatusRole && index.column() == 0)
+            return static_cast<int>(project->status);
+#endif
         if (role == Qt::ToolTipRole && index.column() == 0) {
             return QStringLiteral("<qt>%1</qt>").arg(decode(project->name).toHtmlEscaped());
         }
@@ -302,6 +311,12 @@ public:
             if (role == Qt::ToolTipRole) return QStringLiteral("批次总数不随当前筛选变化。");
             return {};
         }
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+        if (role == workbox::startup_perf::projectIdRole)
+            return QVariant::fromValue(static_cast<qlonglong>(entry.projectId));
+        if (role == workbox::startup_perf::projectStatusRole)
+            return source_.index(entry.sourceRow, 0).data(role);
+#endif
         if (role == Qt::DisplayRole) return entry.title;
         if (role == urgencyCaptionRole) return entry.urgency;
         if (role == Qt::ToolTipRole || role == Qt::AccessibleTextRole) {
@@ -455,6 +470,24 @@ private:
 
 // The board uses Qt's existing virtualized list and selection. An explicit
 // open gesture is independent of Qt style's single-click activation setting.
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+class StartupPerfTableView final : public QTableView {
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        workbox::startup_perf::beginViewportPaint(this,event->region());
+        QTableView::paintEvent(event);
+        workbox::startup_perf::endViewportPaint(this);
+    }
+};
+class StartupPerfTableDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index) const override {
+        QStyledItemDelegate::paint(painter,option,index);
+        workbox::startup_perf::completedRowPaint(qobject_cast<QAbstractItemView*>(parent()),option,index);
+    }
+};
+#endif
 class WorkspaceLaneView final : public QListView {
 public:
     using QListView::QListView;
@@ -487,7 +520,13 @@ public:
 protected:
     void paintEvent(QPaintEvent* event) override
     {
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+        workbox::startup_perf::beginViewportPaint(this,event->region());
+#endif
         QListView::paintEvent(event);
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+        workbox::startup_perf::endViewportPaint(this);
+#endif
         scheduleDeliveryControls();
     }
     void resizeEvent(QResizeEvent* event) override
@@ -597,6 +636,9 @@ public:
         const auto urgency = index.data(urgencyCaptionRole).toString();
         if (urgency.isEmpty() || content.rect.width() < 32) {
             QStyledItemDelegate::paint(painter, content, index);
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+            workbox::startup_perf::completedRowPaint(qobject_cast<QAbstractItemView*>(parent()),content,index);
+#endif
             return;
         }
         initStyleOption(&content, index);
@@ -627,6 +669,9 @@ public:
         painter->drawText(badge, Qt::AlignCenter | Qt::TextSingleLine,
                           metrics.elidedText(urgency, Qt::ElideRight, width - 6));
         painter->restore();
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+        workbox::startup_perf::completedRowPaint(qobject_cast<QAbstractItemView*>(parent()),content,index);
+#endif
     }
 protected:
     void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
@@ -687,6 +732,9 @@ public:
           importTrial_(importTrial || siteBoardTrial.has_value()), siteBoardTrial_(std::move(siteBoardTrial)),
           newestSiteBoardGeneration_(siteBoardTrial_ ? siteBoardTrial_->sessionGeneration : std::nullopt)
     {
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::widgetBegin);
+#endif
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
         resize(boardFirst_ ? 1200 : 1010, boardFirst_ ? 780 : 620);
         setMinimumSize(boardFirst_ ? 660 : 760, boardFirst_ ? 480 : 450);
@@ -851,7 +899,13 @@ public:
         layout->addWidget(counts_);
 
         auto* splitter = new QSplitter(Qt::Horizontal);
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+        table_ = new StartupPerfTableView;
+        table_->setItemDelegate(new StartupPerfTableDelegate(table_));
+        table_->setObjectName(QStringLiteral("startupPerfProjectTable"));
+#else
         table_ = new QTableView;
+#endif
         model_ = new ProjectModel(table_);
         table_->setModel(model_);
         table_->setAccessibleName(QStringLiteral("项目清单"));
@@ -913,6 +967,9 @@ public:
             sideLayout->addLayout(header);
         }
         details_ = new QLabel;
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+        details_->setObjectName(QStringLiteral("startupPerfDetails"));
+#endif
         details_->setWordWrap(true);
         details_->setTextFormat(Qt::PlainText);
         sideLayout->addWidget(details_);
@@ -1690,6 +1747,9 @@ private:
     void ensureBoard()
     {
         if (projectViews_->count() > 1) return;
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::boardBegin);
+#endif
         auto* board = new QWidget;
         auto* layout = new QHBoxLayout(board);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -1711,6 +1771,10 @@ private:
             column->addWidget(laneHeaders_[i]);
             auto* workspaceLane = boardFirst_ ? new WorkspaceLaneView(pane) : nullptr;
             auto* lane = workspaceLane ? workspaceLane : new QListView(pane);
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+            lane->setObjectName(QStringLiteral("startupPerfLane"));
+            lane->setProperty("startupPerfLaneKind",static_cast<int>(i));
+#endif
             lane->setAccessibleName(i == 2 ? QStringLiteral("已完成列") : statusName(keys[i]) + QStringLiteral("列"));
             auto* proxy = new ProjectLaneModel(*model_, keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
             lane->setModel(proxy);
@@ -1783,6 +1847,9 @@ private:
             layout->addWidget(pane, 1);
         }
         projectViews_->addWidget(board);
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::boardDone);
+#endif
     }
 
     QModelIndexList syncLaneSelection(QListView& lane, const ProjectLaneModel& proxy,
@@ -2038,6 +2105,9 @@ private:
 
     void render(ProjectListing listing)
     {
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::renderBegin);
+#endif
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
         QScopedValueRollback<bool> rendering(anonymousWordBoardRendering_,true);
 #endif
@@ -2104,6 +2174,9 @@ private:
             counts_->setText(counts_->text() + QStringLiteral("  ·  有收件回执无法核实，保留已确认的批次依据"));
         }
         updateDetails();
+#ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
+    workbox::startup_perf::mark(workbox::startup_perf::Event::renderDone);
+#endif
     }
 
     void updateDetails()

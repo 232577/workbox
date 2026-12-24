@@ -69,6 +69,119 @@ jobs:
         run: python -m pip install -r requirements-lock.txt
       - name: Measure the same anonymous project list on one runner
         run: python desktop-cpp/tests/startup_comparison.py .local/cpp-ci/Release/WorkBoxCppPrototype.exe
+      - name: Read exact historical P0 fixture schema (two files only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 8231d539fd540f66de9987f6c4fe027541223ad0
+          path: .local/workbox-startup-perf-schema
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            workbox/projects/database.py
+            workbox/desktop/desktop_service.py
+          sparse-checkout-cone-mode: false
+      - name: P0 anonymous native startup smoke (existing Qt SDK)
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'P0 requires hosted Windows x64'}
+          $sourceHead=(& git rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $sourceHead -cnotmatch '^[0-9a-f]{40}$' -or $sourceHead -cne $env:GITHUB_SHA){throw 'Unexpected source checkout'}
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=(& git -C $schemaRepo rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Wrong historical P0 schema'}
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Native source changed since normal checkout'}
+          Write-Host "P0 candidate checkout=$sourceHead; historical schema=$schemaHead; image=$env:ImageOS/$env:ImageVersion"
+          # Reuse the archive already obtained and verified by the normal job.
+          # No new Qt/WebEngine/ZIP SDK or dependency fetch.
+          $archive=Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          $verifiedArchive='41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine $verifiedArchive){throw 'Existing Qt archive no longer matches'}
+          $qt=(Resolve-Path -LiteralPath $env:WORKBOX_QT_ROOT).Path
+          $expectedQt=Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3'
+          if($qt -ine $expectedQt){throw 'Different Qt SDK root'}
+          $root=Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if(Test-Path -LiteralPath $root){throw 'P0 root already exists'}
+          [void][IO.Directory]::CreateDirectory($root)
+          $scratch=Join-Path $root 'fixtures'
+          [void][IO.Directory]::CreateDirectory($scratch)
+          $build=Join-Path $root 'build'
+          # Immutable expected module set and bytes BEFORE configure/launch.
+          # QtBase 6.8.3 Widgets/Test/offscreen only, SQLite from actual x64 OS.
+          # An unexpected extra Qt6 module fails; never auto-admit after launch.
+          $paths=@(
+            (Join-Path $qt 'bin\Qt6Core.dll'),
+            (Join-Path $qt 'bin\Qt6Gui.dll'),
+            (Join-Path $qt 'bin\Qt6Widgets.dll'),
+            (Join-Path $qt 'bin\Qt6Test.dll'),
+            (Join-Path $qt 'plugins\platforms\qoffscreen.dll'),
+            (Join-Path $env:WINDIR 'System32\winsqlite3.dll'))
+          $modules=[ordered]@{}
+          foreach($path in $paths){
+            $item=Get-Item -LiteralPath $path
+            if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid expected runtime module'}
+            $key=$item.Name.ToLowerInvariant()
+            if($modules.Contains($key)){throw 'Duplicate runtime module'}
+            $modules[$key]=[ordered]@{path=$item.FullName;sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant()}
+          }
+          if($modules.Count -ne 6){throw 'Runtime module lock incomplete'}
+          $lock=Join-Path $root 'runtime-lock.json'
+          $raw=[ordered]@{schema=1;modules=$modules}|ConvertTo-Json -Depth 4 -Compress
+          [IO.File]::WriteAllText($lock,$raw,[Text.UTF8Encoding]::new($false))
+          $lockSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash.ToLowerInvariant()
+          Write-Host "Existing Qt archive SHA256=$verifiedArchive; prelaunch runtime lock SHA256=$lockSha"
+          Write-Host $raw
+          # Only opt in here, in a separate runner-temp build. Original job's
+          # build, 34 CTests, Python comparison and historical ZIP job untouched.
+          $configureArgs=@('-S','desktop-cpp','-B',$build,'-A','x64','-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
+            "-DCMAKE_PREFIX_PATH=$qt","-DQt6_DIR:PATH=$qt\lib\cmake\Qt6",
+            '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE',
+            '-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DBUILD_TESTING=OFF','-DWORKBOX_CPP_BUILD_GUI=ON',
+            '-DWORKBOX_CPP_STARTUP_PERF_FIXTURE=ON','-DWORKBOX_CPP_WEBENGINE_PROBE=OFF',
+            '-DWORKBOX_CPP_LIBARCHIVE_PROBE=OFF','-DWORKBOX_CPP_ZIP_METADATA_CHECKER=OFF',
+            '-DWORKBOX_CPP_PROFILE_INCLUDE=','-DWORKBOX_CPP_SPDLOG_INCLUDE=')
+          & cmake @configureArgs
+          if($LASTEXITCODE -ne 0){throw 'P0 opt-in configure failed'}
+          $cache=Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt') -Raw
+          foreach($pkg in @('Qt6','Qt6Core','Qt6Gui','Qt6Widgets','Qt6Test')){
+            $entry=[regex]::Match($cache,('(?m)^'+[regex]::Escape($pkg)+'_DIR:PATH=(.+?)\r?$'))
+            if(!$entry.Success){throw "P0 could not prove CMake resolved $pkg"}
+            $actual=(Resolve-Path -LiteralPath $entry.Groups[1].Value).Path
+            $expected=(Resolve-Path -LiteralPath (Join-Path $qt "lib\cmake\$pkg")).Path
+            if($actual -ine $expected){throw "P0 CMake selected different $pkg"}
+            Write-Host "$pkg=$actual"
+          }
+          & cmake --build $build --config Release --target workbox_startup_perf_fixture --parallel 1
+          if($LASTEXITCODE -ne 0){throw 'P0 fixture compile/link failed'}
+          $exe=(Resolve-Path -LiteralPath (Join-Path $build 'Release\workbox_startup_perf_fixture.exe')).Path
+          if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          $exeSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          Write-Host "P0 executable=$exe SHA256=$exeSha"
+          $python=(Get-Command python -CommandType Application).Source
+          # Driver invokes --paint-contract-only and independently verifies its
+          # actual module list and executable, then both 100-row modes once.
+          # Old SQL is read from the pinned sparse Git blobs, not imported.
+          $smokeArgs=@('-B','desktop-cpp/tests/startup_perf_fixture_driver.py','--exe',$exe,'--exe-sha256',$exeSha,
+            '--private-root',$scratch,'--repo',$schemaRepo,'--runtime-lock',$lock,'--runtime-lock-sha256',$lockSha,
+            '--paint-contract','--rows','100','--mode','both','--trials','1','--cache-mode','fresh-process-cache-unknown')
+          $lines=@(& $python @smokeArgs)
+          $rc=$LASTEXITCODE
+          foreach($line in $lines){Write-Host ([string]$line)}
+          if($rc -ne 0 -or $lines.Count -ne 1){throw 'P0 fixture failed; no skip or revised runtime lock'}
+          $receipt=[string]$lines[0]|ConvertFrom-Json
+          if($receipt.schema -ne 2 -or $receipt.status -cne 'anonymous-native-fixture-only' -or $receipt.rows -ne 100 -or
+             $receipt.executable_sha256 -cne $exeSha -or $receipt.runtime_lock_sha256 -cne $lockSha -or
+             $receipt.paint_contract.native.kind -cne 'paint-contract' -or $receipt.samples.Count -ne 2 -or
+             $receipt.comparison.cross_mode_delta_allowed -ne $false -or
+             @($receipt.samples|Where-Object {$_.mode -ceq 'list'}).Count -ne 1 -or
+             @($receipt.samples|Where-Object {$_.mode -ceq 'board'}).Count -ne 1){
+            throw 'P0 anonymous receipt incomplete'
+          }
+          Write-Host 'P0 smoke only: verified anonymous Qt paint/input, 100 IDs and runtime paths. No production launch, installed-app speed ratio, cold disk or login claim.'
 
   # Internal draft PR only; repository owner must authorize exact reviewed head before a synchronize event.
   # Default: skipped. Not a release/deployment job or production dependency approval.
