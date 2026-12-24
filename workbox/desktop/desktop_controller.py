@@ -10,6 +10,7 @@ from PySide6.QtGui import QDesktopServices, QRegion
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QMessageBox, QPlainTextEdit, QSystemTrayIcon, QVBoxLayout
 import shiboken6
 
+from workbox.storage.ordinal_intake import needs_numeric_check
 from workbox.desktop.compact_ui import CompactPanel, zip_delivery_hint
 from workbox.desktop.floating import FloatingBall, decode_mime
 from workbox.desktop.floating_settings import DEFAULT_FLOATING_SIZE, validate_floating_size
@@ -895,11 +896,32 @@ class FloatingController(QObject):
         else:
             self.show_panel()
 
+    @staticmethod
+    def _folder_result_stale(result, personal_site):
+        if not isinstance(result,dict) or result.get('kind')!='folder_result':
+            return False
+        token=result.get('folder_generation')
+        if token is not None:
+            return token.is_set() or bool(personal_site and personal_site.intake_generation() is not token)
+        return bool(personal_site and personal_site.intake_account() is not None)
+
+    @staticmethod
+    def _stale_folder_message(result):
+        return (f"账号或待办已变化。文件夹已确认收进 {result['copied']} 个文件、"
+                f"重复 {result['duplicate']} 个、ZIP 待归档 {result['watching']} 个；"
+                "原件及已提交记录保留，其余请核对。不会打开先前会话的项目。")
+
     def show_feedback(self):
         target = self.bubble.navigation_target
         if not self.show_panel() or target is None:
             return
         kind, value = target
+        if kind == 'folder-result':
+            target, token = value
+            if FloatingController._folder_result_stale(
+                    dict(kind='folder_result',folder_generation=token), getattr(self,'personal_site',None)):
+                return
+            kind,value = target
         if kind == 'projects':
             self.panel.focus_projects(value)
         elif kind == 'receipt':
@@ -1026,8 +1048,30 @@ class FloatingController(QObject):
                     continue
                 account = self.personal_site.intake_account() if self.personal_site is not None else None
                 account_options = {'personal_account': account} if account else {}
-                self.enqueue('收进文件或文件夹：' + Path(path).name,
-                    lambda p=path, options=account_options, **kw: self.service.receive_path(p, **options, **kw),
+                generation = (self.personal_site.intake_generation()
+                              if self.personal_site else None)
+                scope = self.personal_site.review_scope() if generation else None
+                numeric = needs_numeric_check(path)
+                expected_folder = Path(path).is_dir() if self.personal_site else False
+                def intake(p=path, options=account_options, token=generation, review_scope=scope,
+                           numeric_path=numeric, folder_expected=expected_folder, **kw):
+                    # The existing direct numeric guard and the new per-folder
+                    # authority share the captured generation, not live Qt.
+                    if token and token.is_set() and (numeric_path or folder_expected):
+                        raise ValueError('账号或待办已变化，原件保留。')
+                    folder_options = (dict(folder_generation=token, folder_scope=review_scope,
+                                           folder_expected=folder_expected) if token else {})
+                    result = self.service.receive_path(p, **options, **folder_options, **kw)
+                    if isinstance(result, dict) and result.get('kind') == 'folder_result':
+                        result['folder_generation'] = token
+                        result['folder_account'] = options.get('personal_account')
+                    if isinstance(result, dict) and result.get('routing', {}).get('number_review'):
+                        result['review_generation'] = token if numeric_path else None
+                        result['review_scope'] = review_scope
+                        result['review_choices'] = self.service.prepare_number_review(
+                            p, result['routing'], review_scope, cancel_event=kw.get('cancel_event'))
+                    return result
+                self.enqueue('收进文件或文件夹：' + Path(path).name, intake,
                     on_cancel=lambda p=path: self.service.record_file_decision(p, 'cancelled', {},
                         message='已取消尚未开始的收录，尚未判断归属；原件保留'))
         else:
@@ -1277,7 +1321,8 @@ class FloatingController(QObject):
             if dialog is not None and shiboken6.isValid(dialog) and dialog.isVisible():
                 dialog.show_preview(serial, plan, error)
             return
-        target = None if worker.cancelled or worker.error else self._result_target(worker.result)
+        stale_folder = FloatingController._folder_result_stale(worker.result,getattr(self,'personal_site',None))
+        target = None if worker.cancelled or worker.error or stale_folder else self._result_target(worker.result)
         notice_kind = 'persistent'
         changed_project_id = None
         keep_project_detail = False
@@ -1287,24 +1332,30 @@ class FloatingController(QObject):
             message = '处理失败：' + worker.error
             self.errors.append(self.caption + '：' + worker.error)
         elif isinstance(worker.result, dict) and 'intake_choice' in worker.result:
-            message = '请为文件选择对应的项目；原件保留。'
+            message = ('' if worker.result.get('routing', {}).get('number_review')
+                       else '请为文件选择对应的项目；原件保留。')
         elif isinstance(worker.result, dict) and worker.result.get('kind') == 'folder_result':
             result = worker.result
-            message = (f"文件夹处理{'已取消' if result.get('cancelled') else '完成'}："
+            folder_state = ('已取消' if result.get('cancelled') else
+                            ('已停止，待核对' if result.get('personal_folder') and result['needs_choice'] else '完成'))
+            message = (f"文件夹处理{folder_state}："
                        f"收进 {result['copied']} 个文件，重复 {result['duplicate']} 个，"
                        f"ZIP 待归档 {result['watching']} 个，"
                        f"失败 {result['failed']} 个，待选择 {result['needs_choice']} 个。原件保留。")
-            if result['watching']:
-                message += '\nZIP 稳定后复制归档。' + zip_delivery_hint(self.service.workspaces.settings())
-            details = [item.get('source_path', '') + '：' + item.get('message', '')
-                       for item in result.get('items', []) if item.get('status') in ('failed', 'needs_choice')]
-            if details:
-                message += '\n' + '\n'.join(details[:20])
-            if result['failed']:
-                self.errors.append(message)
-            if (not result.get('cancelled') and not result['failed'] and not result['needs_choice']
-                    and not result['watching'] and result['copied'] + result['duplicate'] > 0):
-                notice_kind = 'intake-success'
+            if stale_folder:
+                message = FloatingController._stale_folder_message(result)
+            else:
+                if result['watching']:
+                    message += '\nZIP 稳定后复制归档。' + zip_delivery_hint(self.service.workspaces.settings())
+                details = [item.get('source_path', '') + '：' + item.get('message', '')
+                           for item in result.get('items', []) if item.get('status') in ('failed', 'needs_choice')]
+                if details:
+                    message += '\n' + '\n'.join(details[:20])
+                if result['failed']:
+                    self.errors.append(message)
+                if (not result.get('cancelled') and not result['failed'] and not result['needs_choice']
+                        and not result['watching'] and result['copied'] + result['duplicate'] > 0):
+                    notice_kind = 'intake-success'
         elif isinstance(worker.result, dict) and 'state' in worker.result:
             result = worker.result
             message = '已保留消息，请点击「待核对」检查项目名。' if result['state'] == 'needs-review' else f"{'已收录过，未重复创建' if result.get('duplicate') else '已收录'} {len(result['project_ids'])} 个项目。"
@@ -1391,7 +1442,7 @@ class FloatingController(QObject):
                 item.get('error', '') + '\n来源：' + item['source'] + '\n目标：' + item['destination'] for item in worker.result)
         else:
             message = self.caption
-        if (isinstance(worker.result, dict) and worker.result.get('created_project_ids')
+        if (not stale_folder and isinstance(worker.result, dict) and worker.result.get('created_project_ids')
                 and not worker.result.get('workspace_error') and not worker.error and not worker.cancelled):
             message = f"已新建 {len(worker.result['created_project_ids'])} 个项目及工作目录。" + message
         if (self.silent_current and isinstance(worker.result, dict) and 'archived' in worker.result
@@ -1410,6 +1461,15 @@ class FloatingController(QObject):
                 message = f'本次有 {len(self.errors)} 项失败，其余文件独立处理。\n' + '\n'.join(self.errors)
             target = None
             notice_kind = 'persistent'
+        if isinstance(worker.result,dict) and worker.result.get('kind')=='folder_result':
+            # Refresh and a later click can both follow a session change;
+            # retain confirmed counts without carrying old account targets.
+            if FloatingController._folder_result_stale(worker.result,getattr(self,'personal_site',None)):
+                target=None
+                message=FloatingController._stale_folder_message(worker.result)
+                notice_kind='persistent'
+            elif target is not None and worker.result.get('folder_generation') is not None:
+                target=('folder-result',(target,worker.result['folder_generation']))
         if message:
             self.notify(message, target=target, kind=notice_kind)
         if (not self.storage_blocked and not worker.cancelled and not worker.error
@@ -1419,6 +1479,61 @@ class FloatingController(QObject):
     def _resolve_intake_choices(self, result):
         if self.quitting or self.closed:
             return
+        routing = result.get('routing') or {}
+        if routing.get('number_review'):
+            token = result.get('review_generation')
+            if (not self.personal_site or not token or token.is_set()
+                    or self.personal_site.intake_account() != routing['review_account']):
+                self.notify('当前账号未核实或待办已变化，本次未收录，原件保留。')
+                return
+            choices = result.get('review_choices', ())
+            scope = result.get('review_scope')
+            if not choices or not scope or self.personal_site.review_scope() != scope:
+                ids = []
+                if scope and self.personal_site.review_scope() == scope and not token.is_set():
+                    snapshot = scope[0]
+                    from workbox.team_delivery.contracts import MATERIAL_PREPARATION_STAGES
+                    live = {(t.id,t.title) for t in snapshot.tasks if t.owner_id==snapshot.account.id
+                            and t.stage in MATERIAL_PREPARATION_STAGES}
+                    ids = ['原站 #' + r['original_task_id'] + ' / 本机 #' + str(r['id'])
+                           for r in routing['candidates']
+                           if r.get('original_account_username')==routing['review_account']
+                           and (r.get('original_task_id'),r.get('original_task_title')) in live][:10]
+                self.notify(routing['basis'] + ' 仅支持当前已绑定项目的新 Word/PDF/TXT；已有同名、未核实目录或任务变化均未收录。'
+                            + (' 当前候选：' + '、'.join(ids) if ids else ''))
+                return
+            self.choosing_intake = True
+            self._sync_panel_busy()
+            try:
+                picked = self.panel.choose_reviewed_file_project(Path(result['intake_choice']).name, choices, token)
+                if picked is None:
+                    self.notify('已取消项目核对，原件保留。')
+                    return
+                if (self.quitting or self.closed or token.is_set()
+                        or self.personal_site.review_scope() != scope):
+                    self.notify('当前账号或待办已变化，本次未收录，原件保留。')
+                    return
+                choice = next((c for c in choices if c.project_id == picked), None)
+                if choice is None:
+                    self.notify('候选项目已变化，本次未收录，原件保留。')
+                    return
+                self.enqueue('收件核对：' + Path(result['intake_choice']).name,
+                    lambda c=choice, **kw: self.service.receive_confirmed_number(c, **kw))
+            finally:
+                self.choosing_intake = False
+                self._sync_panel_busy()
+            return
+        folder_token = None
+        if result.get('kind') == 'folder_result':
+            # A personal result (including a stale/blocked result) cannot open
+            # the unrelated unrestricted local chooser or manufacture a retry.
+            current = self.personal_site.intake_account() if self.personal_site else None
+            folder_token = result.get('folder_generation')
+            if (result.get('personal_folder') or result.get('folder_account') is not None
+                    or current is not None or (folder_token and folder_token.is_set())):
+                return
+            if not folder_token and self.personal_site:
+                folder_token = self.personal_site.intake_generation()
         if (result.get('intake_choice') or result.get('needs_choice')) and not self.service.list_projects():
             self.notify('还没有可选项目。请先用「粘贴消息」创建项目，或恢复已有项目，再收进文件；原件保留。')
             return
@@ -1450,7 +1565,15 @@ class FloatingController(QObject):
                 if folder_items and len(folder_items) > 1:
                     title = f"同目录的 {len(folder_items)} 个待选择文件\n" + '\n'.join(
                         Path(item['retry_path']).name for item in folder_items[:5]) + '\n' + explanation
+                if folder_items and ((folder_token and folder_token.is_set()) or
+                        (self.personal_site and self.personal_site.intake_account() is not None)):
+                    self.notify('文件夹核对期间账号已变化，原件保留。')
+                    continue
                 project_id = self.panel.choose_file_project(title)
+                if folder_items and ((folder_token and folder_token.is_set()) or
+                        (self.personal_site and self.personal_site.intake_account() is not None)):
+                    self.notify('文件夹核对期间账号已变化，原件保留。')
+                    continue
                 if project_id is None:
                     for cancelled_path in ([item['retry_path'] for item in folder_items] if folder_items else [path]):
                         self.service.record_file_decision(cancelled_path, 'cancelled', routing,
@@ -1458,8 +1581,9 @@ class FloatingController(QObject):
                     self.notify('已取消该项，原件保留：' + Path(path).name)
                 else:
                     self.enqueue('收进文件或文件夹：' + Path(path).name,
-                        lambda p=path, pid=project_id, items=folder_items, **kw:
-                            self.service.receive_path(p, pid, manual=True, folder_items=items, **kw))
+                        lambda p=path, pid=project_id, items=folder_items, tok=folder_token, **kw:
+                            self.service.receive_path(p, pid, manual=True, folder_items=items,
+                                                      **({'folder_generation':tok} if items and tok else {}), **kw))
         finally:
             self.choosing_intake = False
             self._sync_panel_busy()
@@ -1488,6 +1612,8 @@ class FloatingController(QObject):
 
     def _result_target(self, result):
         if not isinstance(result, dict):
+            return None
+        if FloatingController._folder_result_stale(result,getattr(self,'personal_site',None)):
             return None
         if result.get('state') == 'needs-review' and result.get('receipt_id'):
             return ('receipt', result['receipt_id'])

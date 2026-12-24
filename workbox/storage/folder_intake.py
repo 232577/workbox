@@ -6,6 +6,7 @@ import os
 import stat
 from concurrent.futures import CancelledError
 from pathlib import Path
+from dataclasses import replace
 
 from workbox.storage.native_files import ZipLease, cancelled, path_is_within
 from workbox.storage.workspace_manager import _folder_name, _path, _zip_structure
@@ -13,6 +14,11 @@ from workbox.storage.bundle_analyzer import analyze_bundle
 from workbox.storage.file_matcher import match_work_file_projects
 from workbox.projects.workflow_policy import creation_disabled_message
 from workbox.projects.project_names import project_name_key as _normalized
+from workbox.storage.ordinal_intake import decimal_review_matches
+from workbox.storage.ordinal_confirmation import ReceiptGuard, publication_pending
+from workbox.storage.personal_folder_scope import (
+    CombinedCancel, FolderHold, HOLD, authorization, current_binding, prepare_choice,
+)
 
 
 class FolderIntake:
@@ -79,7 +85,209 @@ class FolderIntake:
                     requires_choice=protected or len(candidates) > 1,
                     basis='目录名称完整匹配' if candidates else '未识别目录名称')
 
-    def _plan(self, root, files, project_id, manual, *, grouped=None, personal_account=None):
+    @staticmethod
+    def _held_plan(source, root):
+        return dict(source=source, relative_path=source.relative_to(root),
+                    routing=dict(candidates=[], requires_choice=True, basis=HOLD),
+                    grouped=False, is_bundle=False, project_id=None, personal_folder_hold=True)
+
+    @staticmethod
+    def _personal_result(path, *, held=False):
+        return dict(kind='folder_result', personal_folder=True, source_path=str(path),
+                    copied=0, duplicate=0, watching=0, failed=0, needs_choice=1 if held else 0,
+                    cancelled=False, items=([dict(source_path=str(path), status='needs_choice',
+                        personal_folder_hold=True, candidate_ids=[], basis=HOLD, message=HOLD)] if held else []),
+                    project_ids=[], created_project_ids=[])
+
+    def _personal_plan(self, root, files, project_id, manual, personal_account, scope):
+        """Check all original directory evidence before any manual target override."""
+        projects = self.service.list_projects(archived=None, deleted=None)
+        by_id = {row['id']: row for row in projects}
+        def directory_names(names):
+            candidates = {}
+            for name in names:
+                route = self._directory_route([name], projects)
+                if route['requires_choice']:
+                    raise FolderHold()
+                named = {row['id']:row for row in route['candidates']}
+                exact = set()
+                for row in projects:
+                    # These are objections/identity evidence only, not guessed
+                    # aliases. Exact former names or weak dotted source titles
+                    # must not be swallowed by higher ranked current names.
+                    if any(value and _normalized(value)==_normalized(name) for value in
+                           (row.get('original_task_title'), row.get('copy_name'), *row.get('name_aliases', []))):
+                        named[row['id']] = row
+                    if any(value and _normalized(value)==_normalized(name) for value in
+                           (row.get('name'), row.get('original_task_title'))):
+                        exact.add(row['id'])
+                    if row.get('original_task_title') and decimal_review_matches(name+'.txt', row['original_task_title']):
+                        raise FolderHold()
+                # A weak/alias-only directory name can veto but cannot prove
+                # ownership of generic files in an otherwise unknown folder.
+                if named and (len(named)!=1 or not set(named).issubset(exact)):
+                    raise FolderHold()
+                candidates.update(named)
+            return candidates
+        try:
+            if not scope or not files:
+                raise FolderHold()
+            root_named = directory_names([root.name])
+            if project_id is not None and (manual is not True or project_id not in by_id):
+                raise FolderHold()
+            plans = []
+            chosen = set()
+            with self.service.db.connect() as c:
+                c.execute('BEGIN')
+                for source in files:
+                    relative = source.relative_to(root)
+                    if source.suffix.casefold()=='.zip' or self.service.is_bundle_candidate(source.name):
+                        raise FolderHold()
+                    inner = directory_names(relative.parts[:-1])
+                    named = self.service.direct_file_routing(source, personal_account=personal_account)
+                    if named.get('requires_choice') or named.get('number_review'):
+                        raise FolderHold()
+                    candidates = {**root_named, **inner, **{r['id']:r for r in named['candidates']}}
+                    if not candidates or (project_id is not None and project_id not in candidates):
+                        raise FolderHold()
+                    if len(candidates)!=1:
+                        raise FolderHold()
+                    pid,row = next(iter(candidates.items()))
+                    # No names/other IDs escape this internal comparison.
+                    current_binding(self.service, c, scope, row)
+                    chosen.add(pid)
+                    if len(chosen)!=1:
+                        raise FolderHold()
+                    cut = 0
+                    if not root_named and project_id is None:
+                        for index,part in enumerate(relative.parts[:-1]):
+                            if pid in directory_names([part]):
+                                cut = index+1
+                    plans.append(dict(source=source, relative_path=Path(*relative.parts[cut:]),
+                        routing=dict(candidates=[row], requires_choice=False, basis='当前已核实项目文件夹'),
+                        grouped=False, is_bundle=False, project_id=pid))
+            return plans
+        except Exception:
+            return [self._held_plan(source, root) for source in files]
+
+    def _receive_personal(self, path, project_id, manual, personal_account, scope, token,
+                          cancel_event, progress):
+        result = self._personal_result(path)
+        cancel = CombinedCancel(cancel_event, token)
+        plans, committed = [], 0
+        guard = None
+        try:
+            if publication_pending(self.service.db):
+                raise FolderHold()
+            cancelled(cancel)
+            root = _path(path)
+            if not root.is_dir():
+                raise FolderHold()
+            # Source is independent of all retained/archived/merged project
+            # paths and the history/archive boundaries, even if not visible.
+            with self.service.db.connect() as c:
+                roots = [Path(row[0]) for row in c.execute(
+                    'SELECT path FROM project_workspaces UNION SELECT group_path FROM project_workspaces '
+                    'UNION SELECT path FROM workflow_archive_roots UNION SELECT path FROM document_history_roots')]
+            roots.append(Path(self.workspaces.settings()['work_root']))
+            roots.extend(map(Path, self.workspaces.archive_roots()))
+            if any(path_is_within(root, target) or path_is_within(target, root) for target in roots):
+                raise FolderHold()
+            files = self._scan(root, cancel)
+            if not files:
+                raise FolderHold()
+            plans = self._personal_plan(root, files, project_id, manual, personal_account, scope)
+            if any(item['routing']['requires_choice'] for item in plans):
+                raise FolderHold()
+            # Every source route, target and file is proved before first write.
+            # Hold same-name materials across the group rather than later
+            # rotating one accepted item into history.
+            names = [_normalized(item['source'].name) for item in plans]
+            if len(set(names)) != len(names):
+                raise FolderHold()
+            choices = [prepare_choice(self.service, root, item, scope, cancel_event) for item in plans]
+            dirs = {root, *(parent for source in files for parent in source.parents
+                             if parent.is_relative_to(root))}
+            def directory_state():
+                return {d:(s.st_dev,s.st_ino,s.st_mtime_ns) for d in dirs for s in (d.stat(),)}
+            before = directory_state()
+            if self._scan(root, cancel)!=files:
+                raise FolderHold()
+            for index,(item,choice) in enumerate(zip(plans,choices)):
+                cancelled(cancel)
+                if (publication_pending(self.service.db) or directory_state()!=before
+                        or self.service.personal_folder_context()!=scope):
+                    raise FolderHold()
+                fresh = self._personal_plan(root,[item['source']],project_id,manual,personal_account,scope)[0]
+                if (fresh['project_id']!=choice.project_id or fresh['relative_path']!=choice.relative_path
+                        or fresh['routing']['requires_choice']):
+                    raise FolderHold()
+                # The first successful local receipt sets the local project
+                # state to 待交付. Only that exact self-caused transition is allowed
+                # between members; source revision/round/batch/identity may not drift.
+                with self.service.db.connect() as c:
+                    key, _, _ = current_binding(self.service,c,scope,fresh['routing']['candidates'][0])
+                if key!=choice.binding_key:
+                    if (not committed or key[:10]!=choice.binding_key[:10]
+                            or key[11:]!=choice.binding_key[11:] or key[10]!='待交付'):
+                        raise FolderHold()
+                    choice=replace(choice,binding_key=key)
+                guard=ReceiptGuard(self.service.db,choice,cancel_event)
+                self.service._number_review_running=True
+                imported = None
+                try:
+                    imported=self.workspaces.import_file(choice.source,choice.project_id,
+                        relative_path=choice.relative_path,cancel_event=guard,review_guard=guard,
+                        routing=dict(basis='当前已核实项目文件夹',candidate_ids=(choice.project_id,),manual=bool(manual)))
+                finally:
+                    self.service._number_review_running=False
+                    # SQLite committed is the receipt fact, not successful
+                    # return from cleanup or a caller's guessed file record.
+                    if guard.committed:
+                        committed+=1
+                        result['copied']+=1
+                        result['project_ids']=[choice.project_id]
+                        receipt = dict(source_path=str(choice.source),status='copied',
+                            basis='当前已核实项目文件夹',message='',project_id=choice.project_id)
+                        if imported is not None:
+                            receipt['file']=imported['file']
+                        result['items'].append(receipt)
+                if not guard.committed or publication_pending(self.service.db):
+                    raise FolderHold()
+                if progress:
+                    progress(committed,len(plans))
+            if directory_state()!=before or self._scan(root,cancel)!=files:
+                raise FolderHold()
+        except Exception as error:
+            result['cancelled']=isinstance(error,CancelledError)
+            pending = publication_pending(self.service.db) or bool(guard and guard.cleanup_failed)
+            remaining=max(1,len(plans)-committed)
+            result['needs_choice']+=remaining
+            if pending:
+                message = (f'目录收录已停止，确认已登记 {committed} 项。存在待恢复发布记录；'
+                           '剩余材料未确认收录，禁止自动重试或删除，请保留现场核对。')
+            else:
+                message = HOLD if not committed else (
+                    f'目录收录已停止，已收录 {committed} 项保留，剩余或变化的材料未收录；请刷新待办再核对。')
+            result['items'].append(dict(source_path=str(path),status='needs_choice',
+                personal_folder_hold=True,candidate_ids=[],basis=HOLD,message=message))
+        if token.is_set() or self.service.personal_folder_context()!=scope:
+            # A prior account's committed fact is preserved but target IDs
+            # and records must not be exposed in the newly active UI.
+            result['project_ids']=[]
+            for row in result['items']:
+                row.pop('project_id',None)
+                row.pop('file',None)
+        return result
+
+    def _plan(self, root, files, project_id, manual, *, grouped=None, personal_account=None,
+              folder_scope=None, folder_generation=None):
+        try:
+            scope, _ = authorization(self.service, personal_account, folder_scope, folder_generation)
+        except FolderHold:
+            return [self._held_plan(source, root) for source in files]
+        if scope:
+            return self._personal_plan(root, files, project_id, manual, personal_account, scope)
         projects = self.service.list_projects(archived=None, deleted=None)
         by_id = {row['id']: row for row in projects}
         root_route = self._directory_route([root.name], projects)
@@ -137,12 +345,21 @@ class FolderIntake:
         return self.service.record_file_decision(item['source'], status, item['routing'],
             project_id=project_id, manual=manual, message=message)
 
-    def receive(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None, personal_account=None):
+    def receive(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None, personal_account=None,
+                folder_scope=None, folder_generation=None):
         """后台调用；progress 为已处理条目数/扫描条目总数。
 
         needs_choice 条目的 retry_path 可交给文件收录或再次显式选择文件夹项目。
         结果中的成功项已经提交，取消或部分失败均不回滚这些成功项。
         """
+        try:
+            scope, token = authorization(self.service,personal_account,folder_scope,folder_generation)
+        except FolderHold:
+            return self._personal_result(path,held=True)
+        if scope:
+            return self._receive_personal(path,project_id,manual,personal_account,scope,token,cancel_event,progress)
+        if token:
+            cancel_event = CombinedCancel(cancel_event,token)
         result = dict(kind='folder_result', source_path=str(path), copied=0, duplicate=0,
                       watching=0, failed=0, needs_choice=0, cancelled=False, items=[],
                       project_ids=[], created_project_ids=[])
@@ -183,10 +400,12 @@ class FolderIntake:
             files = self._scan(root, cancel_event)
             if not files:
                 raise ValueError('文件夹内没有可收录的普通文件。')
-            plans = self._plan(root, files, project_id, manual, personal_account=personal_account)
+            plans = self._plan(root, files, project_id, manual, personal_account=personal_account,
+                               folder_generation=token)
             for index, item in enumerate(plans):
                 try:
                     cancelled(cancel_event)
+                    authorization(self.service,None,generation=token)
                     source = _path(item['source'], allow_network=True)
                     if item['routing']['requires_choice']:
                         self._log(item, 'needs-choice', '归属有歧义或涉及受保护项目，请明确选择。')
@@ -242,6 +461,7 @@ class FolderIntake:
                             self._log(item, 'needs-choice', '请明确选择项目，不能自动采用已有目录。')
                             append(item, 'needs_choice', '同名目标文件夹已存在，请明确选择项目。')
                             continue
+                        authorization(self.service,None,generation=token)
                         created = self.service._capture_file_projects(root, [item['provision_name']])
                         if len(created['project_ids']) != 1:
                             raise ValueError('项目名称冲突，请重新选择。')
@@ -249,12 +469,13 @@ class FolderIntake:
                         result['created_project_ids'].extend(created.get('created_project_ids', []))
                     else:
                         fresh = self._plan(root, [source], project_id, manual, grouped=item['grouped'],
-                                           personal_account=personal_account)[0]
+                                           personal_account=personal_account, folder_generation=token)[0]
                         if fresh['routing']['requires_choice'] or fresh['project_id'] != pid:
                             item['routing'] = fresh['routing']
                             self._log(item, 'needs-choice', '项目归属发生变化，请重新选择。')
                             append(item, 'needs_choice', '项目归属发生变化，请重新选择。')
                             continue
+                    authorization(self.service,None,generation=token)
                     with self.service.db.connect() as connection:
                         self.service.db._assert_intake_targets(connection, pid)
                     if is_zip:
@@ -270,6 +491,12 @@ class FolderIntake:
                         imported = self.workspaces.import_file(source, pid, relative_path=item['relative_path'], cancel_event=cancel_event, routing=decision)
                         append(item, 'duplicate' if imported['duplicate'] else 'copied', project_id=pid, file=imported['file'])
                     result['project_ids'].append(pid)
+                except FolderHold:
+                    result['personal_folder']=True
+                    result['needs_choice']+=1
+                    result['items'].append(dict(source_path=str(root),status='needs_choice',
+                        personal_folder_hold=True,candidate_ids=[],basis=HOLD,message=HOLD))
+                    break
                 except CancelledError as error:
                     self._log(item, 'cancelled', str(error))
                     append(item, 'cancelled', str(error))
@@ -292,8 +519,17 @@ class FolderIntake:
         result['created_project_ids'] = list(dict.fromkeys(result['created_project_ids']))
         return result
 
-    def receive_item(self, item, project_id, *, cancel_event=None, progress=None):
+    def receive_item(self, item, project_id, *, cancel_event=None, progress=None, personal_account=None,
+                     folder_scope=None, folder_generation=None):
         """只重试用户明确选定的一项，并保持最初扫描的目标相对路径。"""
+        try:
+            scope, token = authorization(self.service,personal_account,folder_scope,folder_generation)
+            if scope or (isinstance(item,dict) and item.get('personal_folder_hold')):
+                raise FolderHold()
+        except FolderHold:
+            return self._personal_result(item.get('source_path','') if isinstance(item,dict) else '',held=True)
+        if token:
+            cancel_event = CombinedCancel(cancel_event,token)
         source_value = item.get('source_path', '')
         routing = dict(candidates=[], basis='人工选择文件夹内单个文件的所属项目')
         decision = dict(source=source_value, routing=routing)
@@ -306,7 +542,8 @@ class FolderIntake:
             decision['source'] = source
             if source.is_dir():
                 # 目录级受保护边界仍须在整目录规则中复查。
-                result = self.receive(source, project_id, cancel_event=cancel_event, progress=progress, manual=True)
+                result = self.receive(source, project_id, cancel_event=cancel_event, progress=progress,
+                                      manual=True, folder_generation=token)
                 result['manual_choice_attempted'] = True
                 return result
             root = _path(item.get('root_path', ''), allow_network=True)
@@ -321,6 +558,7 @@ class FolderIntake:
             if any(path_is_within(root, Path(archive)) or path_is_within(Path(archive), root)
                    for archive in self.workspaces.archive_roots()):
                 raise ValueError('来源已与归档目录重叠，请重新选择普通来源文件夹。')
+            authorization(self.service,None,generation=token)
             with self.service.db.connect() as connection:
                 self.service.db._assert_intake_targets(connection, project_id)
             row = dict(source_path=str(source), root_path=str(root), relative_path=str(relative),
@@ -347,6 +585,8 @@ class FolderIntake:
             result['project_ids'] = [project_id]
             if progress:
                 progress(1, 1)
+        except FolderHold:
+            return self._personal_result(source_value,held=True)
         except Exception as error:
             is_cancelled = isinstance(error, CancelledError)
             result['cancelled'] = is_cancelled
@@ -358,22 +598,36 @@ class FolderIntake:
                 result['failed'] = 1
         return result
 
-    def receive_items(self, items, project_id, *, cancel_event=None, progress=None):
+    def receive_items(self, items, project_id, *, cancel_event=None, progress=None, personal_account=None,
+                      folder_scope=None, folder_generation=None):
         """同一选择只作用于待选条目；逐项提交并汇总，取消保留已成功项。"""
-        if not isinstance(items, (list, tuple)) or not 1 <= len(items) <= self.limits[0]:
+        valid = isinstance(items,(list,tuple)) and 1 <= len(items) <= self.limits[0]
+        supplied = items[0].get('source_path','') if valid and isinstance(items[0],dict) else ''
+        try:
+            scope, token=authorization(self.service,personal_account,folder_scope,folder_generation)
+            if scope or (valid and any(isinstance(item, dict) and item.get('personal_folder_hold') for item in items)):
+                raise FolderHold()
+        except FolderHold:
+            return self._personal_result(supplied,held=True)
+        if not valid:
             raise ValueError('请选择有界的待收录文件列表。')
+        if token:
+            cancel_event=CombinedCancel(cancel_event,token)
         result = dict(kind='folder_result', source_path=items[0].get('root_path', items[0].get('source_path', '')),
                       copied=0, duplicate=0, watching=0, failed=0, needs_choice=0,
                       cancelled=False, items=[], project_ids=[], created_project_ids=[],
                       manual_choice_attempted=True)
         for index, item in enumerate(items):
-            received = self.receive_item(item, project_id, cancel_event=cancel_event)
+            received = self.receive_item(item, project_id, cancel_event=cancel_event,folder_generation=token)
             for key in ('copied', 'duplicate', 'watching', 'failed', 'needs_choice'):
                 result[key] += received[key]
             for key in ('items', 'project_ids', 'created_project_ids'):
                 result[key].extend(received[key])
             if progress:
                 progress(index + 1, len(items))
+            if received.get('personal_folder'):
+                result['personal_folder']=True
+                break
             if received['cancelled']:
                 result['cancelled'] = True
                 break

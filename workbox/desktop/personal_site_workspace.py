@@ -1,5 +1,5 @@
 """Connect the signed-in original site to the desktop project's intake and delivery queue."""
-from threading import Event
+from workbox.storage.ordinal_confirmation import ReviewGeneration
 from time import monotonic
 from sqlite3 import Error as DatabaseError
 
@@ -11,7 +11,8 @@ from workbox.desktop.dialog_lifecycle import transient_dialog
 from workbox.projects.original_site import OriginalSiteProjects
 from workbox.projects.project_names import original_site_name_match
 from workbox.team_delivery.contracts import Outcome, Stage
-from workbox.team_delivery.personal_matching import matching_personal_word_tasks
+from workbox.team_delivery.personal_matching import personal_word_route
+from workbox.storage.ordinal_intake import REVIEW_HINT, needs_numeric_check
 from workbox.team_delivery.site_attempt import site_account
 
 
@@ -26,7 +27,9 @@ class PersonalSiteWorkspace(QObject):
         self._snapshot = self._imported = self._in_flight = None
         self._start_queue = {}
         self._start_in_flight = None
-        self._superseded = Event()
+        self._superseded = ReviewGeneration()
+        self._folder_pending = False
+        self.desktop.service.observe_personal_folder_context(None, self._superseded)
         self._loading = False
         self._retry_after = {}
         self._unlinked = ()
@@ -42,14 +45,19 @@ class PersonalSiteWorkspace(QObject):
 
     def _observe(self, snapshot):
         previous = self._snapshot
-        # Only the live observation owns this ephemeral proof; a late worker
-        # must never restore it after sign-out or replacement of the account.
+        # Revoke the old local generation before refreshing the ready cache or UI.
+        pending = getattr(self.site, 'personal_folder_authority_pending', lambda:False)()
+        if snapshot != previous or pending != self._folder_pending:
+            self._superseded.set()
+            self._superseded = ReviewGeneration()
+            self._snapshot = snapshot
+            self._folder_pending = pending
+            if pending:
+                self._superseded.set()
+        self.desktop.service.observe_personal_folder_context(snapshot, self._superseded)
+        # Only live observation owns this ephemeral ready proof.
         if self.desktop.service.db.observe_ready_snapshot(snapshot):
             self.desktop.refresh()
-        if snapshot != previous:
-            self._superseded.set()
-            self._superseded = Event()
-            self._snapshot = snapshot
         if snapshot is None or (previous is not None and previous.account != snapshot.account):
             self._imported = None
             self._set_unlinked(())
@@ -237,7 +245,7 @@ class PersonalSiteWorkspace(QObject):
         snapshot = self.site.current_personal_snapshot()
         if snapshot is None:
             return False
-        matches = matching_personal_word_tasks(filename, snapshot)
+        matches, weak = personal_word_route(filename, snapshot)
         if not matches:
             return False
         if self._imported != snapshot:
@@ -245,12 +253,26 @@ class PersonalSiteWorkspace(QObject):
             return True
         if not any(task in self._unlinked for task in matches):
             return False
+        if weak or (needs_numeric_check(filename) and self.desktop.service.direct_file_routing(
+                filename, personal_account=self.intake_account()).get('number_review')):
+            self._message('文件未收录', REVIEW_HINT + ' 当前候选原站编号：' +
+                          '、'.join('#' + t.id for t in matches[:10]))
+            return True
         self.desktop.panel.open_team_delivery()
         if self.desktop.panel.team_page.busy:
             self._message('正在核对待办', '请稍后再拖入此文件。')
         else:
             self.site.submit_file(filename, None)
         return True
+
+    def review_scope(self):
+        snapshot = self.site.current_personal_snapshot()
+        if snapshot is None or snapshot != self._snapshot or snapshot != self._imported:
+            return None
+        return snapshot, self._superseded
+
+    def intake_generation(self):
+        return self._superseded
 
     def intake_account(self) -> str | None:
         snapshot = self.site.current_personal_snapshot()

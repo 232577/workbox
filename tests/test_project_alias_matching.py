@@ -102,8 +102,10 @@ def test_full_registered_alias_name_prevents_bundle_misclassification(tmp_path):
 
 def test_folder_root_and_child_alias_match_canonical_project_and_keep_conflicts():
     rows = [project(1, '甲系统', ['旧甲系统']), project(2, '乙系统', ['旧乙系统'])]
+    # Explicitly model the verified signed-out local planning context.
     service = SimpleNamespace(workspaces=None, list_projects=lambda **kwargs: rows,
-        file_routing=lambda path: match_work_file_projects(str(path), rows), is_bundle_candidate=lambda name: False)
+        file_routing=lambda path: match_work_file_projects(str(path), rows), is_bundle_candidate=lambda name: False,
+        personal_folder_context=lambda: None)
     intake = FolderIntake(service)
     assert intake._named('旧甲系统', rows) == [rows[0]]
     root = Path('D:/isolated/旧甲系统')

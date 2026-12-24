@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from concurrent.futures import CancelledError
 from datetime import datetime
 
@@ -53,7 +52,8 @@ class FileJob(QThread):
     def __init__(self, operation, parent=None):
         super().__init__(parent)
         self.operation = operation
-        self.cancel_event = threading.Event()
+        from workbox.storage.ordinal_confirmation import ReviewGeneration
+        self.cancel_event = ReviewGeneration()
         self.result = None
         self.error = ""
         self.cancelled = False
