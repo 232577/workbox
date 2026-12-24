@@ -440,7 +440,7 @@
 +}
 --- /dev/null
 +++ b/desktop-cpp/src/qa_chinese_font.hpp
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,102 @@
 +#pragma once
 +// Isolated QA font only: actual upstream OFL Noto Sans SC face, same bytes
 +// for ordinary and Fluent runs. No system install, font drawing or fake text.
@@ -502,29 +502,36 @@
 +            digest.result().toHex()==QByteArrayLiteral("faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9"),
 +            "F01","Pinned actual Noto OTF byte digest");
 +    file.close();
-+    const auto beforeFont=QApplication::font();
-+    const auto beforeRaw=QRawFont::fromFont(beforeFont);
-+    std::cout << "FONT_DIAG before app_family=" << beforeFont.family().toStdString()
-+              << " raw_family=" << beforeRaw.familyName().toStdString()
-+              << " platform_cjk_families=" << QFontDatabase::families(QFontDatabase::SimplifiedChinese).size()
-+              << " mixed_sample_missing=" << missing(beforeRaw,sample()) << std::endl;
++    // Some offscreen backends have no initial platform font at all.
++    // Install the verified process-local face before asking Qt for any
++    // default/raw face, font families, or fallback font metrics.
++    std::cout << "FONT_STEP register-pinned-otf begin" << std::endl;
++    const int fontId=QFontDatabase::addApplicationFont(path);
++    std::cout << "FONT_STEP register-pinned-otf returned id=" << fontId << std::endl;
++    require(fontId>=0 && QFontDatabase::applicationFontFamilies(fontId).contains(QStringLiteral("Noto Sans SC")),
++            "F03","Actual font registered for this process only");
++    std::cout << "FONT_STEP pinned-raw-face begin" << std::endl;
 +    const QRawFont raw(path,12.0);
 +    require(raw.isValid() && raw.familyName()==QStringLiteral("Noto Sans SC") && missing(raw,sample())==0,
 +            "F02","Actual pinned Noto raw face covers representative real UI text");
-+    const int fontId=QFontDatabase::addApplicationFont(path);
-+    require(fontId>=0 && QFontDatabase::applicationFontFamilies(fontId).contains(QStringLiteral("Noto Sans SC")),
-+            "F03","Actual font registered for this process only");
 +    const auto family=QStringLiteral("Noto Sans SC");
++    std::cout << "FONT_STEP register-script-fallback begin" << std::endl;
 +    QFontDatabase::addApplicationFallbackFontFamily(QChar::Script_Han,family);
 +    QFontDatabase::addApplicationFallbackFontFamily(QChar::Script_Common,family);
 +    if(fluent) {
 +        for(const auto& name:{QStringLiteral("FluentQt UI Text"),QStringLiteral("FluentQt UI Heading"),QStringLiteral("FluentQt UI Display")})
 +            QFont::insertSubstitution(name,family);
 +    }
++    std::cout << "FONT_STEP set-known-app-font begin" << std::endl;
 +    QApplication::setFont(QFont(family,9));
++    std::cout << "FONT_STEP resolve-known-app-raw begin" << std::endl;
 +    const auto actual=QRawFont::fromFont(QApplication::font());
 +    require(actual.isValid() && actual.familyName()==family && missing(actual,sample())==0,
 +            "F04","Ordinary widget app font resolves to full Noto face");
++    std::cout << "FONT_DIAG after app_family=" << QApplication::font().family().toStdString()
++              << " raw_family=" << actual.familyName().toStdString()
++              << " cjk_families_after_registration=" << QFontDatabase::families(QFontDatabase::SimplifiedChinese).size()
++              << " mixed_sample_missing=" << missing(actual,sample()) << std::endl;
 +    require(QFontDatabase::applicationFallbackFontFamilies(QChar::Script_Han).contains(family),
 +            "F05","Qt 6.8 Han fallback registration");
 +    layoutCheck("app-mixed",QApplication::font(),sample());

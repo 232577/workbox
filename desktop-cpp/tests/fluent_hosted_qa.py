@@ -6,13 +6,13 @@ from pathlib import Path, PurePosixPath
 HERE=Path(__file__).resolve().parent
 SHA='227764dba3dcd33db393c7640a0d8642d89b1e38'
 URL='https://github.com/calvinhxx/Fluent-Qt.git'
-MARKERS={f'test: verify #146 FluentQt Chinese-font scroll diagnostic ({p})':p for p in ('windows','offscreen')}
+MARKERS={f'test: verify #146 FluentQt font-init order diagnostic ({p})':p for p in ('windows','offscreen')}
 FILE_LOCKS={
-'fluent-adapter.patch':'92262daf9ae5ec89fd2b95633f9648899d4fb2fe0b22450e83223c26494b728f',
+'fluent-adapter.patch':'2d3631ec478d0e7a7ed63960d551003c4dc137eb450b68167dd969d5b355a556',
 'fluent-upstream-files.tsv':'50b44ce90257a1d6dcffdb5bf19442229af12c4344e67cbc095c8bd23bc56b9d',
 }
 BASE='5c4e2897bcbcc919e767a0b2a877a17052826f89'
-EXPECTED_PARENT='585474fa14e6c4b890ad2422b18efd268f1308fd'  # replaced only after parent run terminal; fail closed until reviewed
+EXPECTED_PARENT='21985a2d6fd7b22be667767e5ea7a63eeab5994c'  # replaced only after parent run terminal; fail closed until reviewed
 GIT_SHA=re.compile(r'^[0-9a-f]{40}$')
 BASENAME='workbox-fluent-source-qa'
 SHOTS={'board-1200.png':'board-wide','board-910.png':'board-mid','board-660.png':'board-compact',
@@ -85,8 +85,8 @@ def admitted(root,head,event_base):
               '.github/workflows/cpp-prototype.yml'}
     changed=set(git(root,'diff','--name-only',EXPECTED_PARENT,head,'--').decode().splitlines())
     check(changed==expected,'Unreviewed changed path(s)')
-    check(ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent-adapter.patch')=='32e1b32fe8e376a0c3feaeb07e1f44be3c89f2ab' and
-          ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent_hosted_qa.py')=='957f163657317d6d08507cb037935525f530ca11' and
+    check(ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent-adapter.patch')=='5ca396782928e9a468b00a1767975470d7daf0b0' and
+          ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent_hosted_qa.py')=='3653cc2360fe43868fda9ca0e08dd235bb7e2eb9' and
           ident(root,'HEAD:desktop-cpp/tests/fluent-upstream-files.tsv')=='756ce862cdcb2405ffda32c197764321dd4a3e89',
           'Previous failure candidate or immutable 388-file manifest differs')
     for p in ('desktop-cpp/src','desktop-cpp/CMakeLists.txt','desktop-cpp/tests/project_window_test.cpp','desktop-cpp/tests/create_fixture.py'):
@@ -133,6 +133,9 @@ def logged(args,root,env,log,seconds):
     try:
         with log.open('xb') as handle:
             p=subprocess.run([str(x) for x in args],cwd=root,env=env,stdout=handle,stderr=subprocess.STDOUT,timeout=seconds)
+    except subprocess.TimeoutExpired:
+        print('PROCESS_TIMEOUT '+log.name+' limit_seconds='+str(seconds),flush=True)
+        raise
     finally:
         if log.name in {'plain-picker-interaction.log','upstream-interaction.log','ordinary-scroll-contract.log','fluent-scroll-contract.log','full-window-contract.log','window-tests.log'} and log.exists():
             # Only fixed anonymous probe lines, no arbitrary build logs or paths.
@@ -140,10 +143,11 @@ def logged(args,root,env,log,seconds):
             lines=log.read_text(encoding='utf-8',errors='replace').splitlines()
             urgent=[v for v in lines if v.startswith('SCROLL_DIAG ') or
                     (v.startswith('FONT_ASSERT ') and ' FAIL ' in v) or v.startswith('The upper row must not move;')]
-            routine=[v for v in lines if v.startswith(('PICKER_DIAG ','PICKER_ASSERT ','UPSTREAM_ASSERT ','FONT_DIAG ','FONT_ASSERT ')) and v not in urgent]
+            routine=[v for v in lines if v.startswith(('PICKER_DIAG ','PICKER_ASSERT ','UPSTREAM_ASSERT ','FONT_DIAG ','FONT_ASSERT ','FONT_STEP ')) and v not in urgent]
             for line in (urgent+routine)[:100]:
                 print(line[:900],flush=True)
             print('END '+log.name,flush=True)
+    print('PROCESS_EXIT '+log.name+' code='+str(p.returncode),flush=True)
     check(p.returncode==0,str(log.name)+' failed with exit '+str(p.returncode))
 
 def capture(exe,source,fixture,out,platform,candidate,base_env):
