@@ -297,6 +297,11 @@ bool copyRecordedZipForTrial(const std::filesystem::path& file, std::int64_t exp
 // Defined only by the anonymous test executable; never linked into production.
 bool ordinaryStageTestFalseRenameReceipt() noexcept;
 #endif
+#ifdef WORKBOX_DURABLE_INTAKE_COPY_TEST
+// Only the durable coordinator test target defines this symbol: exercise a
+// second real SQLite connection during a real ordinary-file hash/copy chunk.
+bool ordinaryStageTestCopyProgress() noexcept;
+#endif
 namespace {
 using StageResult = OrdinaryStageResult;
 using FsPath = std::filesystem::path;
@@ -510,6 +515,9 @@ OrdinaryStageResult OrdinaryFileStage::prepare(OrdinaryStageRequest req, Ordinar
     p->ownershipRecorded = true;
     bool writeFailed = false;
     if (!visitHeldBytes(p->source.value, req.bytes, req.sha256, stop, [&](const void* block, DWORD count) {
+#ifdef WORKBOX_DURABLE_INTAKE_COPY_TEST
+        if (!ordinaryStageTestCopyProgress()) return false;
+#endif
         DWORD written{};
         writeFailed = !WriteFile(p->stage.value, block, count, &written, nullptr) || written != count;
         return !writeFailed;

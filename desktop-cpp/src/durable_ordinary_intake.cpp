@@ -70,13 +70,16 @@ private:
     void bindOne(int n, std::int64_t value) { require(sqlite3_bind_int64(stmt_, n, value) == SQLITE_OK); }
     sqlite3_stmt* stmt_{};
 };
-class Write {
+class Transaction {
 public:
-    explicit Write(sqlite3* db): db_(db) { require(sqlite3_get_autocommit(db_)); execute(db_, "BEGIN IMMEDIATE"); }
-    ~Write() { if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
+    explicit Transaction(sqlite3* db, bool writer = true): db_(db) {
+        require(sqlite3_get_autocommit(db_));
+        execute(db_, writer ? "BEGIN IMMEDIATE" : "BEGIN");
+    }
+    ~Transaction() { if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
     void commit() { execute(db_, "COMMIT"); }
-    Write(const Write&) = delete;
-    Write& operator=(const Write&) = delete;
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
 private:
     sqlite3* db_;
 };
@@ -269,7 +272,7 @@ DurableIntakeReceipt intakeImpl(
         const auto p=paths(choice,r);
         OrdinaryFileStage stage;
         {
-            Write tx(db);
+            Transaction tx(db);
             if (!fresh(db,choice,r,p)) return {};
             const auto seen=existing(db,choice,r,p);
             if (seen==Existing::mismatch) return {};
@@ -295,27 +298,52 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved')
             tx.commit();
         }
         const auto pending=DurableIntakeReceipt{State::pending,0,0};
-        auto guard=[&](const OrdinaryStageRequest& staged) {
+        auto requestMatches=[&](const OrdinaryStageRequest& staged) {
             return staged.source==r.source && staged.directory==r.directory &&
-                staged.operationId==r.operationId && staged.bytes==r.bytes && staged.sha256==r.sha256 &&
-                fresh(db,choice,r,p) && emptySlot(db,choice,p);
+                staged.operationId==r.operationId && staged.bytes==r.bytes && staged.sha256==r.sha256;
         };
-        OrdinaryStageIntent intent;
-        std::string verifiedEvidence;
-        {
-            Write tx(db);
-            if (!guard(r) || stop.stop_requested() || existing(db,choice,r,p)!=Existing::samePending) return pending;
-            {
-                Query reserved(db,"SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE op_id=? AND request_key=? AND phase='reserved'");
-                if (!reserved.bind(r.operationId,p.key).row()) return pending;
+        auto current=[&](const char* phase) {
+            if (!fresh(db,choice,r,p) || !emptySlot(db,choice,p) ||
+                existing(db,choice,r,p)!=Existing::samePending) return false;
+            Query q(db,"SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE op_id=? AND request_key=? AND phase=?");
+            return q.bind(r.operationId,p.key,phase).row();
+        };
+        bool preparing=true;
+        auto guard=[&](const OrdinaryStageRequest& staged) {
+            if (!requestMatches(staged)) return false;
+            if (preparing) {
+                // Before opening/copying the source, spend only a short read
+                // snapshot on authority. End it (no SQLite transaction/lock)
+                // before returning to OrdinaryFileStage's read/hash/write loop.
+                if (!sqlite3_get_autocommit(db)) return false;
+                Transaction snapshot(db,false);
+                const bool allowed=current("reserved") && !stop.stop_requested();
+                snapshot.commit();
+                return allowed && sqlite3_get_autocommit(db)!=0;
             }
-            if (stage.prepare(r,guard,stop)!=OrdinaryStageResult::ready) return pending;
-            const auto evidence=stage.intent();
-            if (!evidence || evidence->operationId!=r.operationId || utf8(evidence->stagedPath)!=p.stage ||
-                utf8(evidence->sourcePath)!=p.source || utf8(evidence->finalPath)!=p.final ||
-                evidence->verifiedBytes!=r.bytes || evidence->verifiedSha256!=r.sha256) return pending;
-            intent=*evidence;
-            verifiedEvidence=evidenceKey(intent);
+            // The same callback is called later by publish while the caller
+            // holds BEGIN IMMEDIATE. It must never gain permission if called
+            // outside the final transaction.
+            return !sqlite3_get_autocommit(db) && current("prepared");
+        };
+
+        // The durable reserved row and one-unresolved-project constraint
+        // serialize the project, not the database. No long SQLite lock around
+        // disk reads, SHA-256, copy, flush, reread or source/destination handles.
+        if (!sqlite3_get_autocommit(db) || stop.stop_requested() ||
+            stage.prepare(r,guard,stop)!=OrdinaryStageResult::ready) return pending;
+        if (!sqlite3_get_autocommit(db)) return pending;
+        const auto evidence=stage.intent();
+        if (!evidence || evidence->operationId!=r.operationId || utf8(evidence->stagedPath)!=p.stage ||
+            utf8(evidence->sourcePath)!=p.source || utf8(evidence->finalPath)!=p.final ||
+            evidence->verifiedBytes!=r.bytes || evidence->verifiedSha256!=r.sha256) return pending;
+        const auto intent=*evidence;
+        const auto verifiedEvidence=evidenceKey(intent);
+        {
+            Transaction tx(db);
+            // Authority, scope and registration may have changed during copy.
+            // Never promote a former snapshot's stage after such a change.
+            if (stop.stop_requested() || !current("reserved")) return pending;
             Query record(db,R"sql(
 UPDATE wb_cpp_ordinary_intake_ops SET phase='prepared',evidence=?,mtime_ns=?
  WHERE op_id=? AND request_key=? AND phase='reserved'
@@ -324,9 +352,10 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='prepared',evidence=?,mtime_ns=?
             require(sqlite3_changes(db)==1);
             tx.commit();
         }
+        preparing=false;
         {
-            Write tx(db);
-            if (stop.stop_requested() || !guard(r) || existing(db,choice,r,p)!=Existing::samePending) return pending;
+            Transaction tx(db);
+            if (stop.stop_requested() || !guard(r)) return pending;
             {
                 Query proof(db,R"sql(SELECT 1 FROM wb_cpp_ordinary_intake_ops
                     WHERE op_id=? AND request_key=? AND phase='prepared' AND evidence=? AND mtime_ns=?)sql");
@@ -378,9 +407,11 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=?,event_id=?
         // Fresh readback of exactly one matching committed file and log receipt.
         // Holds stage's published handle through this boundary.
         {
-            Write tx(db);
+            Transaction readback(db,false);
             if (!fresh(db,choice,r,p)) return pending;
-            return readReceipt(db,choice,r,p,State::committed);
+            const auto receipt=readReceipt(db,choice,r,p,State::committed);
+            readback.commit();
+            return receipt;
         }
     } catch (...) {
         // Stage RAII only abandons provable own hidden stage, never a published

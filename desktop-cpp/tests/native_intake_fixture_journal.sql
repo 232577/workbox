@@ -28,7 +28,10 @@ CREATE TABLE wb_cpp_ordinary_intake_ops(
 CREATE UNIQUE INDEX wb_cpp_ordinary_one_unresolved_project ON wb_cpp_ordinary_intake_ops(project_id) WHERE phase!='committed';
 -- Protect against accidental edits; these are not an authentication/anti-tamper mechanism.
 CREATE TRIGGER wb_cpp_ordinary_insert_reserved BEFORE INSERT ON wb_cpp_ordinary_intake_ops
-WHEN NEW.phase!='reserved' BEGIN SELECT RAISE(ABORT,'fixture intent must start reserved'); END;
+WHEN NEW.phase!='reserved'
+ OR EXISTS(SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE op_id=NEW.op_id)
+ OR EXISTS(SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE project_id=NEW.project_id AND phase!='committed')
+BEGIN SELECT RAISE(ABORT,'fixture intent must start reserved without replacing any recorded operation'); END;
 CREATE TRIGGER wb_cpp_ordinary_advance_only BEFORE UPDATE ON wb_cpp_ordinary_intake_ops
 WHEN (NEW.op_id COLLATE BINARY IS NOT OLD.op_id COLLATE BINARY OR
       NEW.project_id COLLATE BINARY IS NOT OLD.project_id COLLATE BINARY OR

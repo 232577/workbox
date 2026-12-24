@@ -9,13 +9,22 @@
 #include <string_view>
 #include <stdexcept>
 #include <cstring>
+#include <functional>
+#include <utility>
 
 using namespace workbox::prototype;
 namespace fs = std::filesystem;
 using S = DurableIntakeState;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 static std::stop_source* cancelAtActualRename=nullptr;
+static std::function<void()> duringCopy;
 namespace workbox::prototype {
+bool ordinaryStageTestCopyProgress() noexcept {
+    if (!duringCopy) return true;
+    // one-shot: nested intake on another connection copies real bytes too
+    auto once=std::exchange(duringCopy,std::function<void()>{});
+    try { once(); return true; } catch(...) { return false; }
+}
 bool ordinaryStageTestFalseRenameReceipt() noexcept {
     if (cancelAtActualRename) cancelAtActualRename->request_stop();
     return false;
@@ -50,7 +59,7 @@ std::string data(const fs::path& p) {
 }
 
 int main(int argc, char** argv) try {
-    CHECK(argc==4);
+    CHECK(argc==6);
     const bool repeat=std::string_view(argv[1])=="replay";
     CHECK(repeat || std::string_view(argv[1])=="exercise");
     const std::string digest=argv[2];
@@ -59,6 +68,15 @@ int main(int argc, char** argv) try {
     CHECK(root.filename().wstring().starts_with(L"cpp-intake-fixture-"));
     const auto src=root/"incoming"/"anonymous.docx";
     const auto original=data(src);
+    const auto longSource=root/"incoming"/"long-copy.docx";
+    const auto longOriginal=data(longSource);
+    CHECK(longOriginal.size()>2*64*1024);
+    const std::string longDigest=argv[4];
+    const auto longBytes=std::stoll(argv[5]);
+    CHECK(longOriginal.size()==static_cast<std::size_t>(longBytes));
+    auto longReq=[&](int n,unsigned operation) {
+        return OrdinaryStageRequest{longSource,root/"work"/("WB-"+std::to_string(n)),longBytes,longDigest,id(operation)};
+    };
     auto req=[&](int n,unsigned operation) {
         return OrdinaryStageRequest{src,root/"work"/("WB-"+std::to_string(n)),bytes,digest,id(operation)};
     };
@@ -71,7 +89,13 @@ int main(int argc, char** argv) try {
         CHECK(first.state==(repeat?S::replayed_receipt:S::committed));
         CHECK(first.workFileId==1 && first.intakeEventId==1);
         CHECK(data(req(1,1).directory/src.filename())==original);
-        if (repeat) return 0; // separate process reopens persistent store
+        if (repeat) {
+            const auto outer=intakeAnonymousRegisteredWord(db.db,choice(14),longReq(14,14));
+            const auto inner=intakeAnonymousRegisteredWord(db.db,choice(15),longReq(15,15));
+            CHECK(outer.state==S::replayed_receipt && outer.workFileId==4 && outer.intakeEventId==4);
+            CHECK(inner.state==S::replayed_receipt && inner.workFileId==3 && inner.intakeEventId==3);
+            return 0; // separate process reopens persistent store
+        }
 
         auto second=intake(db,1,1);
         CHECK(second.state==S::replayed_receipt && second.workFileId==first.workFileId && second.intakeEventId==first.intakeEventId);
@@ -166,6 +190,63 @@ int main(int argc, char** argv) try {
         CHECK(data(req(13,13).directory/src.filename())==original);
         Database check;
         CHECK(intake(check,13,13).state==S::pending);
+    }
+    {
+        // Distinct real SQLite handles, simultaneous logical operations.
+        // Hook fires inside the actual hash/copy loop after ReadFile and hashing.
+        // Nested writer on the second handle must not wait for the whole copy.
+        Database first,second;
+        bool entered=false;
+        duringCopy=[&] {
+            entered=true;
+            CHECK(sqlite3_get_autocommit(first.db));
+            CHECK(sqlite3_get_autocommit(second.db));
+            CHECK(intakeAnonymousRegisteredWord(second.db,choice(14),longReq(14,14)).state==S::pending);
+            CHECK(intakeAnonymousRegisteredWord(second.db,choice(14),longReq(14,140)).state==S::pending);
+
+            // REPLACE's implicit DELETE need not execute DELETE triggers with
+            // recursive_triggers=OFF. A BEFORE INSERT guard must still reject.
+            second.sql("PRAGMA recursive_triggers=OFF");
+            const std::string columns="(op_id,project_id,request_key,account,generation,serial,task,title,revision,"
+                "remote_round,local_round,source_path,workspace,final_path,stage_path,bytes,sha256,phase)";
+            const std::string facts=",project_id,request_key,account,generation,serial,task,title,revision,"
+                "remote_round,local_round,source_path,workspace,final_path,stage_path,bytes,sha256,'reserved' "
+                "FROM wb_cpp_ordinary_intake_ops WHERE project_id=";
+            second.denied(("INSERT OR REPLACE INTO wb_cpp_ordinary_intake_ops"+columns+
+                " SELECT op_id"+facts+"14").c_str());
+            second.denied(("INSERT OR REPLACE INTO wb_cpp_ordinary_intake_ops"+columns+
+                " SELECT '00000000000000000000000000000140'"+facts+"14").c_str());
+            second.denied(("INSERT OR REPLACE INTO wb_cpp_ordinary_intake_ops"+columns+
+                " SELECT op_id"+facts+"1").c_str()); // committed prior operation
+
+            const auto disjoint=intakeAnonymousRegisteredWord(second.db,choice(15),longReq(15,15));
+            CHECK(disjoint.state==S::committed && disjoint.workFileId==3 && disjoint.intakeEventId==3);
+            CHECK(data(longReq(15,15).directory/longSource.filename())==longOriginal);
+        };
+        const auto outer=intakeAnonymousRegisteredWord(first.db,choice(14),longReq(14,14));
+        duringCopy={};
+        CHECK(entered && outer.state==S::committed && outer.workFileId==4 && outer.intakeEventId==4);
+        CHECK(data(longReq(14,14).directory/longSource.filename())==longOriginal);
+        CHECK(data(longSource)==longOriginal);
+    }
+    {
+        Database first,second;
+        bool entered=false;
+        duringCopy=[&] {
+            entered=true;
+            CHECK(sqlite3_get_autocommit(first.db));
+            second.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=8 WHERE singleton=1");
+        };
+        // Scope changed while the held handles were copying, NOT after the
+        // prepared receipt. A stale reservation can neither publish nor retry.
+        const auto stale=intakeAnonymousRegisteredWord(first.db,choice(16),longReq(16,16));
+        duringCopy={};
+        CHECK(entered && stale.state==S::pending && !fs::exists(longReq(16,16).directory/longSource.filename()));
+        auto newer=choice(16); newer.observationSerial=8;
+        CHECK(intakeAnonymousRegisteredWord(second.db,newer,longReq(16,160)).state==S::pending);
+        second.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=7 WHERE singleton=1");
+        CHECK(intakeAnonymousRegisteredWord(second.db,choice(16),longReq(16,16)).state==S::pending);
+        CHECK(data(longSource)==longOriginal);
     }
     // Reopen immediately before separate process replay, no reliance on memory.
     Database db;
