@@ -227,6 +227,14 @@ int main(int argc,char** argv) try {
         choice(1,"fixture-material","长材料"),choice(2,"fixture-material","同名材料"),
         choice(3,"fixture-material","同名材料"),choice(5,"fixture-material","换号材料"),
         choice(6,"fixture-material","待查回执"),choice(7,"fixture-material","未收件")}};
+    const bool materialMode=argc==2&&(QString::fromLocal8Bit(argv[1])=="--material-write"||
+                                     QString::fromLocal8Bit(argv[1])=="--material-reopen");
+    if(materialMode){
+        trusted->tasks.push_back(choice(12,"fixture-material","长材料_操作手册"));
+        trusted->tasks.push_back(choice(13,"fixture-material","版本系统 V1.0"));
+        trusted->tasks.push_back(choice(14,"fixture-material","版本系统 V2.0"));
+        trusted->tasks.push_back(choice(15,"fixture-material","版本系统 V1.0（2）"));
+    }
     AnonymousDropWorkers workers;
     auto provider=[&]{return trusted;};
     auto board=AnonymousWordBoard::create(root,provider,workers);CHECK(board);
@@ -236,7 +244,7 @@ int main(int argc,char** argv) try {
     if(argc==2) {
         const auto mode=QString::fromLocal8Bit(argv[1]);
         const bool folderMode=mode=="--folder-write" || mode=="--folder-reopen";
-        CHECK(folderMode || mode=="--picker-write" || mode=="--picker-reopen");
+        CHECK(folderMode || materialMode || mode=="--picker-write" || mode=="--picker-reopen");
         Db db;
         auto closed=createPrototypeWindow(root/"fixture.sqlite",PrototypeLayout::boardFirst);
         CHECK(!closed->findChild<QToolButton*>("boardWordFilePicker"));
@@ -251,12 +259,50 @@ int main(int argc,char** argv) try {
             CHECK(db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops")==0);
             CHECK(db.scalar("SELECT count(*) FROM file_intake_events")==0);
             CHECK(db.scalar("SELECT count(*) FROM work_files")==0);
-            CHECK(db.scalar("SELECT count(*) FROM projects")==10);
+            CHECK(db.scalar("SELECT count(*) FROM projects")== (materialMode?15:10));
             CHECK(fs::is_empty(root/"work"/"WB-2") && fs::is_empty(root/"work"/"WB-3"));
         };
         const auto folder=root/"incoming-folders"/L"同名材料";
-        const auto source=(folderMode?folder:root/"incoming")/L"同名材料.docx";
-        if(mode=="--folder-write"){
+        const auto source=(folderMode?folder:root/"incoming")/(materialMode?L"同名材料_用户手册.docx":L"同名材料.docx");
+        if(mode=="--material-write"){
+            auto views=lanes(*window);auto* lane=views[0];
+            for(const auto& pair:std::vector<std::pair<fs::path,int>>{
+                {L"长材料_操作手册.docx",12},{L"长材料_操作手册(1).docx",12},
+                {L"版本系统 V1.0_操作手册(1).docx",13},
+                {L"版本系统 V1.0（2）_申请表（1）.docx",15}}){
+                CHECK(drop(*lane,{url(root/"incoming"/pair.first)}));
+                until([&]{return panel.phase()==P::choosing;});
+                CHECK(list->count()==1&&list->currentRow()==-1&&!confirm->isEnabled());
+                CHECK(list->item(0)->text().endsWith(QStringLiteral("[项目 %1]").arg(pair.second)));
+                QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);verifyEmpty();
+            }
+            CHECK(drop(*lane,{url(root/"incoming"/L"未收件_申请书.docx")}));
+            until([&]{return panel.phase()==P::refused;});
+            CHECK(list->count()==0&&!panel.visibleReceipt());verifyEmpty();
+            CHECK(drop(*lane,{url(source)}));until([&]{return panel.phase()==P::choosing;});
+            CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+            QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);verifyEmpty();
+            // Explicit native file chooser and the same existing review widget.
+            QTest::mouseClick(pick,Qt::LeftButton);
+            QPointer<QFileDialog> file=window->findChild<QFileDialog*>("boardWordFileDialog");
+            CHECK(file&&file->isVisible());
+            auto* edit=file->findChild<QLineEdit*>("fileNameEdit");
+            auto* buttons=file->findChild<QDialogButtonBox*>("buttonBox");CHECK(edit&&buttons);
+            auto* open=buttons->button(QDialogButtonBox::Open);CHECK(open);
+            edit->setText(QString::fromStdWString(source.wstring()));
+            until([&]{return open->isEnabled();});QTest::mouseClick(open,Qt::LeftButton);
+            until([&]{return file.isNull()&&panel.phase()==P::choosing;});
+            CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+            choose(*list,3);QTest::mouseClick(confirm,Qt::LeftButton);
+            until([&]{return panel.phase()==P::completed;});
+            const auto receipt=panel.visibleReceipt();
+            CHECK(receipt&&receipt->kind==IntakeReceiptKind::copied&&receipt->workFileId==1&&receipt->intakeEventId==1);
+            CHECK(drop(*views[1],{url(source)}));until([&]{return panel.phase()==P::choosing;});
+            choose(*list,3);QTest::mouseClick(confirm,Qt::LeftButton);
+            until([&]{return panel.phase()==P::completed;});
+            CHECK(panel.visibleReceipt()&&panel.visibleReceipt()->kind==IntakeReceiptKind::duplicate&&
+                  panel.visibleReceipt()->workFileId==1&&panel.visibleReceipt()->intakeEventId==2);
+        }else if(mode=="--folder-write"){
             auto views=lanes(*window);
             auto* lane=views[0];
             CHECK(!drop(*lane,{url(source)})); // cannot bypass whole-folder review
@@ -343,9 +389,9 @@ int main(int argc,char** argv) try {
         openCard(*views[1],QStringLiteral("同名材料"));
         auto* files=window->findChild<QTreeWidget*>("registeredMaterials");
         until([&]{return files && files->isVisible() && files->topLevelItemCount()==1;});
-        CHECK(files->topLevelItem(0)->text(0)==QStringLiteral("同名材料.docx"));
+        CHECK(files->topLevelItem(0)->text(0)==QString::fromStdWString(source.filename().wstring()));
         CHECK(db.scalar("SELECT count(*) FROM file_intake_events e JOIN work_files f ON f.id=e.work_file_id AND f.project_id=e.project_id JOIN wb_cpp_ordinary_intake_ops o ON o.file_id=f.id AND o.event_id=e.id AND o.project_id=f.project_id WHERE f.project_id=3 AND e.status='copied' AND o.phase='committed'")==1);
-        CHECK(db.scalar("SELECT count(*) FROM projects")==10 && db.scalar("SELECT count(*) FROM work_files")==1);
+        CHECK(db.scalar("SELECT count(*) FROM projects")== (materialMode?15:10) && db.scalar("SELECT count(*) FROM work_files")==1);
         CHECK(fs::is_empty(root/"work"/"WB-2") && bytes(source)==bytes(root/"work"/"WB-3"/source.filename()));
         board.reset();workers.drain();return 0;
     }

@@ -1,5 +1,6 @@
 #include "anonymous_word_drop_widget.hpp"
 #include "project_store.hpp"
+#include "word_material_name.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QByteArrayView>
@@ -203,15 +204,24 @@ bool sameBindings(const IntakeReviewProjection& a,const IntakeReviewProjection& 
 template<class Resolve>
 std::optional<FileRoute> routeSource(const fs::path& root,const AnonymousDropScope& scope,
                                     const fs::path& source,Resolve&& resolve){
-    const auto names=spellings(source);
+    const bool isFolderMember=source.parent_path().parent_path()==root/"incoming-folders";
+    const auto material=isFolderMember?std::optional<std::vector<std::string>>{}:
+        orderedManualWordTiers(utf8(source.stem()));
+    const auto names=material?*material:spellings(source);
+    const auto mode=material?FileIntakeNameMode::orderedKnownWordMaterialTail:FileIntakeNameMode::existingSpellings;
     std::vector<std::string_view> views;for(const auto& n:names)views.push_back(n);
-    auto file=resolve(views);
+    auto file=resolve(views,mode);
     if(!file)return std::nullopt;
     auto key=fileReviewKey(scope,views,*file);
-    if(source.parent_path().parent_path()==root/"incoming-folders"){
+    if(material){
+        const auto input=std::string("anonymous-known-word-material-v1:")+key;
+        key=QCryptographicHash::hash(QByteArrayView(input.data(),static_cast<qsizetype>(input.size())),
+                                      QCryptographicHash::Sha256).toHex().toStdString();
+    }
+    if(isFolderMember){
         const auto folderName=utf8(source.parent_path().filename());
         const std::array<std::string_view,1> directoryNames{folderName};
-        const auto folder=resolve(directoryNames);
+        const auto folder=resolve(directoryNames,FileIntakeNameMode::existingSpellings);
         if(!folder||folder->ordinalNeedsProof||file->ordinalNeedsProof||!sameBindings(*file,*folder)||
            file->bindings.empty())return std::nullopt;
         const auto directoryKey=fileReviewKey(scope,directoryNames,*folder);
@@ -226,9 +236,9 @@ AnonymousFileReviewCheck reviewCheck(fs::path root,AnonymousDropScope s,fs::path
     return [root=std::move(root),s=std::move(s),source=std::move(source),memo=std::move(memo)](sqlite3* db,const AnonymousIntakeChoice& selected,const OrdinaryStageRequest& req){
         if(req.source!=source||req.reviewFenceKey.empty()||!validPacket(s))return false;
         const PacketViews packet(s);
-        const auto route=routeSource(root,s,source,[&](auto names){
+        const auto route=routeSource(root,s,source,[&](auto names,FileIntakeNameMode mode){
             return projectFileIntakeReviewInTransaction(db,packet.scope,s.tasks.front().sessionGeneration,
-                s.tasks.front().observationSerial,packet.observed,names,packet.fullBindings,memo.get());
+                s.tasks.front().observationSerial,packet.observed,names,packet.fullBindings,memo.get(),mode);
         });
         if(!route||route->projection.ordinalNeedsProof||route->fenceKey!=req.reviewFenceKey)return false;
         return std::any_of(route->projection.bindings.begin(),route->projection.bindings.end(),[&](const auto& b){
@@ -279,9 +289,9 @@ Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& i
     const PacketViews packet(s);
     ProjectStore store(root/"fixture.sqlite");
     if(requireCompleteBoard && !completeBoardSnapshot(store,s))return {};
-    auto route=routeSource(root,s,source,[&](auto names){
+    auto route=routeSource(root,s,source,[&](auto names,FileIntakeNameMode mode){
         return store.projectFileIntakeReview(packet.scope,static_cast<std::uint64_t>(s.tasks.front().sessionGeneration),
-            packet.observed,names,packet.fullBindings,memo);
+            packet.observed,names,packet.fullBindings,memo,mode);
     });
     if (!route || stop.stop_requested()) return {};
     const auto* projected=&route->projection;
@@ -408,9 +418,9 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
     auto board=requireCompleteBoard?readAnonymousWordBoardSnapshot(root,s,stop):
         std::make_unique<ProjectStore>(root/"fixture.sqlite");
     if(!board)return;
-    const auto route=routeSource(root,s,result.request->source,[&](auto names){
+    const auto route=routeSource(root,s,result.request->source,[&](auto names,FileIntakeNameMode mode){
         return board->projectFileIntakeReview(packet.scope,s.tasks.front().sessionGeneration,packet.observed,
-                                             names,packet.fullBindings,memo.get());
+                                             names,packet.fullBindings,memo.get(),mode);
     });
     if(!route||route->projection.ordinalNeedsProof||route->fenceKey!=result.request->reviewFenceKey)return;
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE

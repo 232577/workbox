@@ -286,6 +286,11 @@ if(BUILD_TESTING)
     add_test(NAME cpp_project_store_intake_projection
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_store_intake_fixture.py"
                 "$<TARGET_FILE:project_store_intake_projection_test>")
+    add_executable(word_material_tail_test tests/word_material_tail_test.cpp)
+    target_link_libraries(word_material_tail_test PRIVATE workbox_project_store)
+    add_test(NAME cpp_known_word_material_tail_projection COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_word_material_tail.py" "$<TARGET_FILE:word_material_tail_test>")
+    set_tests_properties(cpp_known_word_material_tail_projection PROPERTIES TIMEOUT 45)
     add_executable(project_store_test tests/project_store_test.cpp)
     target_link_libraries(project_store_test PRIVATE workbox_project_store)
     add_test(NAME cpp_project_store_contract
@@ -340,6 +345,9 @@ if(BUILD_TESTING)
             add_test(NAME cpp_board_single_word_folder_restart COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>" --folder-cycle)
             set_tests_properties(cpp_board_single_word_folder_restart PROPERTIES TIMEOUT 110)
+            add_test(NAME cpp_board_known_word_material_tail_restart COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>" --material-cycle)
+            set_tests_properties(cpp_board_known_word_material_tail_restart PROPERTIES TIMEOUT 110)
         endif()
         add_executable(collaboration_http_test tests/collaboration_http_test.cpp src/collaboration_http.cpp)
         target_include_directories(collaboration_http_test PRIVATE src)

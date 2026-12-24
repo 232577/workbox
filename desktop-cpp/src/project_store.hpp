@@ -201,6 +201,7 @@ struct IntakeReviewProjection {
     // Only actual current, visible source_intake_alias proofs; no hidden records.
     std::vector<std::pair<IntakeReviewId,std::string>> ordinalAliases;
 };
+enum class FileIntakeNameMode { existingSpellings, orderedKnownWordMaterialTail };
 
 // Pure ICU comparison memo, owned by one serialized review worker. Exact
 // raw suffix bytes are the key, never an access decision. Bound retained text
@@ -218,7 +219,8 @@ private:
 std::optional<IntakeReviewProjection> projectFileIntakeReviewInTransaction(
     sqlite3*,const SiteBoardScope&,std::uint64_t,std::int64_t,
     std::span<const CopiedSiteTaskIdentity>,std::span<const std::string_view>,
-    std::span<const IntakeReviewBinding>,OrdinalRiskCache* = nullptr);
+    std::span<const IntakeReviewBinding>,OrdinalRiskCache* = nullptr,
+    FileIntakeNameMode = FileIntakeNameMode::existingSpellings);
 
 struct ProjectNamePreview {
     // False means one or more visible names could not be compared. Not a uniqueness check.
@@ -310,7 +312,8 @@ public:
         const SiteBoardScope& current, std::uint64_t observationGeneration,
         std::span<const CopiedSiteTaskIdentity> observed,
         std::span<const std::string_view> storedSpellings,
-        std::span<const IntakeReviewBinding> completePacket={},OrdinalRiskCache* = nullptr) const;
+        std::span<const IntakeReviewBinding> completePacket={},OrdinalRiskCache* = nullptr,
+        FileIntakeNameMode = FileIntakeNameMode::existingSpellings) const;
     // Read-only first stage: exact stored spelling and verified scope only.
     // No match does not imply uniqueness, and a candidate never authorizes a change.
     std::optional<std::vector<ExactProjectNameCandidate>> listExactProjectNameCandidates(

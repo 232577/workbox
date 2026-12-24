@@ -1,5 +1,6 @@
 #include "project_store.hpp"
 #include "project_name_comparison.hpp"
+#include "word_material_name.hpp"
 #include "zip_source_integrity.hpp"
 #ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
 #include "startup_perf_fixture.hpp"
@@ -1355,7 +1356,7 @@ std::optional<std::vector<ExactProjectNameCandidate>> ProjectStore::listExactPro
 namespace {
 std::optional<IntakeReviewProjection> exactIntakeReviewOn(
         sqlite3*,bool,const SiteBoardScope&,std::uint64_t,
-        std::span<const CopiedSiteTaskIdentity>,std::span<const std::string_view>);
+        std::span<const CopiedSiteTaskIdentity>,std::span<const std::string_view>,std::size_t* = nullptr);
 }
 std::optional<IntakeReviewProjection> ProjectStore::projectIntakeReview(
         const SiteBoardScope& current, std::uint64_t observationGeneration,
@@ -1367,7 +1368,7 @@ namespace {
 std::optional<IntakeReviewProjection> exactIntakeReviewOn(
         sqlite3* db,bool editable,const SiteBoardScope& current,std::uint64_t observationGeneration,
         std::span<const CopiedSiteTaskIdentity> observed,
-        std::span<const std::string_view> storedSpellings) {
+        std::span<const std::string_view> storedSpellings,std::size_t* rawMatches) {
     const auto field = [](std::string_view s) {
         return !s.empty() && s.size() <= 4096 && s.find('\0') == s.npos;
     };
@@ -1454,6 +1455,7 @@ std::optional<IntakeReviewProjection> exactIntakeReviewOn(
             recorded=query.integer(1)==1;
         }
         out.needsDisambiguation = total!=1 || out.visible.size()!=1 || !recorded;
+        if(rawMatches)*rawMatches=total; // internal only; never exposed in picker evidence
         return out;
     } catch (const std::runtime_error&) {
         return std::nullopt; // missing #195 evidence must never turn into a local/auto route
@@ -1554,10 +1556,11 @@ bool filePacketMatches(sqlite3* db,const SiteBoardScope& current,
 std::optional<IntakeReviewProjection> fileIntakeReviewOn(
         sqlite3* db,bool editable,const SiteBoardScope& current,std::uint64_t observationGeneration,
         std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> storedSpellings,
-        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) try {
+        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo,
+        std::size_t* rawMatches=nullptr) try {
     OrdinalRiskCache localMemo;
     if(!memo)memo=&localMemo;
-    auto answer=exactIntakeReviewOn(db,editable,current,observationGeneration,observed,storedSpellings);
+    auto answer=exactIntakeReviewOn(db,editable,current,observationGeneration,observed,storedSpellings,rawMatches);
     if(answer&&!completePacket.empty()&&!filePacketMatches(db,current,observed,completePacket))return std::nullopt;
     if(!answer)return std::nullopt;
     const auto block=[&] {
@@ -1750,18 +1753,117 @@ std::optional<IntakeReviewProjection> fileIntakeReviewOn(
     answer->needsDisambiguation=true;
     return answer;
 } catch(const std::runtime_error&) { return std::nullopt; }
+
+struct MaterialTierRisk {bool exactSeen{},historical{},normalizedConflict{};};
+std::optional<std::vector<MaterialTierRisk>> materialTierRisksOn(
+    sqlite3* db,std::span<const std::string_view> tiers,OrdinalRiskCache& memo) {
+    std::vector<MaterialTierRisk> risks(tiers.size());
+#ifdef _WIN32
+    std::vector<std::string> keys;
+    for(auto tier:tiers){
+        const auto key=memo.compare(tier);
+        if(!key)return std::nullopt;
+        keys.push_back(*key);
+    }
+#else
+    (void)memo; // Linux has only raw-spelling review; the durable Word writer is Windows-only.
+#endif
+    // The hidden name universe never leaves this function. An old title that
+    // no longer exists as a visible project is not absence proof. A raw
+    // format/case conflict is a blocker, not a normalized match or alias.
+    // Bounded distinct-name scan only for the new explicit material path.
+    Statement names(db,R"sql(
+      WITH known(value,old) AS (
+        SELECT p.name,EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id=p.id) FROM projects p
+        UNION ALL SELECT name,1 FROM project_name_aliases
+        UNION ALL SELECT title,1 FROM original_site_reworks
+        UNION ALL SELECT title,available!=1 FROM original_site_bindings
+        UNION ALL SELECT source_intake_alias,available!=1 FROM original_site_bindings
+        UNION ALL SELECT source_copy_alias,available!=1 FROM original_site_bindings
+      )
+      SELECT value,MAX(old),typeof(value) FROM known
+      WHERE value IS NOT NULL AND value!='' GROUP BY value COLLATE BINARY LIMIT 50001
+    )sql");
+    std::size_t count=0;
+    while(names.next()){
+        if(++count>50000||names.text(2)!="text")return std::nullopt;
+        const auto value=names.text(0);
+#ifdef _WIN32
+        const auto normalized=memo.compare(value);
+        if(!normalized)return std::nullopt;
+#endif
+        for(std::size_t i=0;i<tiers.size();++i){
+            if(value==tiers[i]){
+                risks[i].exactSeen=true;
+                risks[i].historical|=names.integer(1)!=0;
+            }
+#ifdef _WIN32
+            else if(*normalized==keys[i])risks[i].normalizedConflict=true;
+#endif
+        }
+    }
+    return risks;
+}
+std::optional<IntakeReviewProjection> orderedWordMaterialReviewOn(
+        sqlite3* db,bool editable,const SiteBoardScope& current,std::uint64_t generation,
+        std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> spellings,
+        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) try {
+    if(spellings.empty()||completePacket.empty())return std::nullopt;
+    const auto expected=orderedManualWordTiers(spellings.front());
+    if(!expected||expected->size()!=spellings.size()||
+       !std::equal(expected->begin(),expected->end(),spellings.begin()))return std::nullopt;
+    OrdinalRiskCache localMemo;
+    if(!memo)memo=&localMemo;
+    std::size_t rawCount=0;
+    auto found=fileIntakeReviewOn(db,editable,current,generation,observed,spellings.first(1),
+                                  completePacket,memo,&rawCount);
+    if(!found)return std::nullopt; // complete current binding packet first
+    const auto risks=materialTierRisksOn(db,spellings,*memo);
+    if(!risks)return std::nullopt;
+    for(std::size_t i=0;i<spellings.size();++i){
+        if(i){
+            rawCount=0;found=fileIntakeReviewOn(db,editable,current,generation,observed,spellings.subspan(i,1),
+                                               completePacket,memo,&rawCount);
+            if(!found)return std::nullopt;
+        }
+        const auto& risk=(*risks)[i];
+        // Absence and denied/history/normalized conflicts have the same empty
+        // outward result. In particular, NEVER prefer a shorter title when
+        // an unavailable/foreign historical full spelling exists.
+        if(risk.historical||risk.normalizedConflict||found->ordinalNeedsProof)return IntakeReviewProjection{};
+        if(!rawCount){
+            if(risk.exactSeen)return IntakeReviewProjection{};
+            continue;
+        }
+        if(rawCount!=found->visible.size()||found->bindings.size()!=found->visible.size())
+            return IntakeReviewProjection{};
+        for(const auto& binding:found->bindings){
+            if(binding.id.localReworkRound!=1||binding.remoteRound!=1)return IntakeReviewProjection{};
+            // Exact registered title or existing proven ordinal alias only.
+            // Never create a new alias from an old title or source copy hint.
+            if(binding.title!=spellings[i]&&std::none_of(found->ordinalAliases.begin(),found->ordinalAliases.end(),
+                [&](const auto& a){return a.first==binding.id&&a.second==spellings[i];}))
+                return IntakeReviewProjection{};
+        }
+        found->needsDisambiguation=true; // always require explicit stable project ID
+        return found; // literal tier wins; no lower-name candidates are added
+    }
+    return IntakeReviewProjection{};
+}catch(const std::runtime_error&){return std::nullopt;}
 } // namespace
 
 std::optional<IntakeReviewProjection> ProjectStore::projectFileIntakeReview(
         const SiteBoardScope& current,std::uint64_t generation,
         std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> spellings,
-        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) const {
+        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo,FileIntakeNameMode mode) const {
+    if(mode==FileIntakeNameMode::orderedKnownWordMaterialTail)
+        return orderedWordMaterialReviewOn(connection_.get(),canEdit(),current,generation,observed,spellings,completePacket,memo);
     return fileIntakeReviewOn(connection_.get(),canEdit(),current,generation,observed,spellings,completePacket,memo);
 }
 std::optional<IntakeReviewProjection> projectFileIntakeReviewInTransaction(
     sqlite3* db,const SiteBoardScope& current,std::uint64_t generation,std::int64_t serial,
     std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> spellings,
-    std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) try {
+    std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo,FileIntakeNameMode mode) try {
     if(!db||sqlite3_get_autocommit(db)||generation==0||serial<1||completePacket.empty())return std::nullopt;
     Statement marker(db,R"sql(
         SELECT root FROM wb_cpp_intake_fixture_scope WHERE singleton=1 AND kind='anonymous-copy-redrop-v2'
@@ -1774,6 +1876,8 @@ std::optional<IntakeReviewProjection> projectFileIntakeReviewInTransaction(
        !root.filename().string().starts_with("cpp-intake-fixture-"))return std::nullopt;
     auto actual=std::filesystem::u8path(name);actual.make_preferred();
     if(actual!=root/"fixture.sqlite")return std::nullopt;
+    if(mode==FileIntakeNameMode::orderedKnownWordMaterialTail)
+        return orderedWordMaterialReviewOn(db,true,current,generation,observed,spellings,completePacket,memo);
     return fileIntakeReviewOn(db,true,current,generation,observed,spellings,completePacket,memo);
 } catch(...) {return std::nullopt;}
 
