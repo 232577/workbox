@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from uuid import uuid4
 import feature_qa as gate
 
 HERE=Path(__file__).resolve().parent
@@ -154,7 +155,7 @@ def runtime_env(root,qt,python):
     env.pop("QT_SCALE_FACTOR",None)
     return env
 def main():
-    p=argparse.ArgumentParser();p.add_argument("--module",choices=("xlsx","material"),required=True);args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("--module",choices=("xlsx","material","owner"),required=True);args=p.parse_args()
     state=gate.admitted("optin",args.module);root=Path(state["root"]);evidence=Path(state["evidence"]);repo=Path(state["repo"])
     lock=gate.json_read(HERE/"xlsx-dependencies.json");cmake=tool("cmake.exe");curl=tool("curl.exe")
     qt,archive=fetch_qt(state,lock,curl)
@@ -167,8 +168,19 @@ def main():
                f"-DWORKBOX_CPP_XLSXWRITER_INCLUDE={xinclude}",f"-DWORKBOX_CPP_XLSXWRITER_LIBRARY={xlib}",
                f"-DZLIB_INCLUDE_DIR={zinclude}",f"-DZLIB_LIBRARY={zlib}",f"-DZLIB_LIBRARY_RELEASE={zlib}",
                f"-DZLIB_ROOT={zinclude.parent}","-DZLIB_USE_STATIC_LIBS=ON"]
-    else:
+    elif args.module=="material":
         extra=["-DWORKBOX_CPP_XLSX_EXPORT_TRIAL=OFF","-DWORKBOX_CPP_MATERIAL_CHECK_TRIAL=ON"]
+    else:
+        gate.need(args.module=="owner" and state["mode"]=="registered_owner","unadmitted dedicated owner option")
+        qa_root=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/("wb-native-owner-qa-"+uuid4().hex)
+        gate.need(not qa_root.exists(),"stale owner fixture root")
+        extra=["-DWORKBOX_CPP_XLSX_EXPORT_TRIAL=OFF","-DWORKBOX_CPP_MATERIAL_CHECK_TRIAL=OFF",
+               "-DWORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA=ON",f"-DWORKBOX_CPP_REGISTERED_WIN_QA_ROOT={qa_root.as_posix()}"]
+        gate.json_new(evidence/"owner-root-plan.json",{"fresh_expected_root":str(qa_root),"before_provision_absent":True,
+                      "same_ordinary_executable":True,"test_provisions_explicit_DACL_only_in_new_root":True,
+                      "no_production_identity_or_writer":True})
+    if args.module!="owner" and state["mode"]=="registered_owner":
+        extra.extend(["-DWORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA=OFF","-DWORKBOX_CPP_REGISTERED_WIN_QA_ROOT="])
     # This ON matrix isolates file/export features, not Fluent integration.
     # These names are from the actual independently prepared product P/DG and
     # upstream test-only CMake patches. Bind a new actual source/inventory if
@@ -194,6 +206,9 @@ def main():
     gate.need(vals["CMAKE_GENERATOR"]=="Visual Studio 18 2026","actual CMake generator fallback")
     for flag in known_fluent:
         gate.need(vals.get(flag,"OFF")=="OFF","unexpected active Fluent combination "+flag)
+    if args.module=="owner":
+        gate.need(Path(vals["WORKBOX_CPP_REGISTERED_WIN_QA_ROOT"]).resolve(strict=False)==qa_root and not qa_root.exists(),
+                  "configured owner root differs before actual provisioning")
     cc=compiler(build,"CXX")
     if args.module=="xlsx":
         path_pin(vals,"ZLIB_INCLUDE_DIR",zinclude);path_pin(vals,"ZLIB_LIBRARY_RELEASE",zlib)
