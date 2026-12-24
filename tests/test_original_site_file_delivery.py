@@ -411,8 +411,9 @@ def test_versionless_word_in_personal_mode_requires_selection_for_binding_from_o
     result = service.receive_path(folder if drop_folder else source, personal_account='current')
 
     if drop_folder:
-        assert result['needs_choice'] == 1
-        assert result['items'][0]['retry_path'] == str(source)
+        assert result['needs_choice'] == 1 and result['personal_folder']
+        assert not result['items'][0].get('retry_path') and not result['items'][0]['candidate_ids']
+        assert not result['project_ids']
     else:
         assert result['intake_choice'] == str(source)
     assert service.get_project(project_id)['status'] == '待开发'

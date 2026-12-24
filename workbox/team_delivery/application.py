@@ -17,7 +17,8 @@ from workbox.team_delivery.contracts import (
 )
 from workbox.team_delivery.desktop import DesktopWindow
 from workbox.team_delivery.pair_guard import PairGuard
-from workbox.team_delivery.personal_matching import matching_personal_word_tasks
+from workbox.team_delivery.personal_matching import personal_word_route
+from workbox.storage.ordinal_intake import REVIEW_HINT
 from workbox.team_delivery.site_attempt import (
     PersonalWriteNotSent, pending_copy_start, site_account, start_copied_site, submit_personal_site,
 )
@@ -520,6 +521,7 @@ class IntakeController(QObject):
         self._visible_pair = None
         self._personal_workspace = False
         self._personal_snapshot = None
+        self._personal_folder_pending = False
         self._personal_request_actor = None
         self._saved_login_expected = None
         self._saved_login_ready = False
@@ -673,15 +675,28 @@ class IntakeController(QObject):
             return self._snapshot
         return None
 
+    def personal_folder_authority_pending(self) -> bool:
+        return self._personal_folder_pending
+
     def _publish_personal_snapshot(self, *, refreshed=False) -> None:
         snapshot = self.current_personal_snapshot()
         previous = self._personal_snapshot
+        old_pending = self._personal_folder_pending
+        # An unreadable/deferred session after a real personal account is
+        # not signed-out local authority. A verified readable state may
+        # leave personal mode; temporary read failures may not.
+        office_uncertain = (self._office_connection is not None and
+                            self._office_connection.login_state() not in ('signed-out', 'signed-in'))
+        self._personal_folder_pending = snapshot is None and bool(
+            self._saved_login_expected or ((not self._current_readable or office_uncertain)
+                                          and (previous is not None or old_pending)))
         self._personal_snapshot = snapshot
         if self._site_session is not None:
             self._site_session.set_personal_writes_enabled(snapshot is not None)
         if (snapshot is None) != (previous is None):
             self._window.set_personal_mode(snapshot is not None)
-        if snapshot != previous or refreshed and snapshot is not None:
+        if (snapshot != previous or refreshed and snapshot is not None
+                or old_pending != self._personal_folder_pending):
             self.personal_snapshot_changed.emit(snapshot)
 
     @Slot()
@@ -973,8 +988,12 @@ class IntakeController(QObject):
             self._commands.put((self._worker.submit_file, (filename, task_id, account)))
 
     def _request_personal_file(self, filename: str, task_id, snapshot: Snapshot) -> None:
-        matches = tuple(task for task in matching_personal_word_tasks(filename, snapshot)
-                        if task_id is None or task.id == task_id)
+        candidates, weak = personal_word_route(filename, snapshot)
+        if weak:
+            self._show_result(DropResult(Outcome.BLOCKED, REVIEW_HINT + ' 当前候选原站编号：' +
+                                        '、'.join('#' + t.id for t in candidates[:10])))
+            return
+        matches = tuple(task for task in candidates if task_id is None or task.id == task_id)
         if not matches:
             self._show_result(DropResult(Outcome.BLOCKED, '未找到此文件对应的本人原站任务，请核对全名和任务编号。'))
             return

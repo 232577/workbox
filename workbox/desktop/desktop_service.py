@@ -19,6 +19,8 @@ from workbox.projects.database import (
     WEBSITE_READY_REVIEW_SQL, project_display_status,
 )
 from workbox.projects.project_urgency import board_urgency
+from workbox.storage.ordinal_intake import REVIEW_HINT, review_material_matches, needs_numeric_check, decimal_review_matches
+from workbox.storage.ordinal_confirmation import ReviewChoice, ReceiptGuard, STALE, prepare_choices, publication_pending
 from workbox.storage.managed_archive import ManagedArchive
 from workbox.projects.parser import (
     MAX_MESSAGE_LENGTH,
@@ -375,6 +377,11 @@ class DesktopService(WorkBox):
 
     def recover_project_changes(self):
         with self.archive._lock:
+            if publication_pending(self.db):
+                reason = '核实收件存在待恢复发布记录；请保留现场核对。'
+                self.project_change_errors = [dict(global_block=True, error=reason, message=reason)]
+                self._project_changes_ready = True
+                return self.project_change_errors
             self.project_change_errors = self.directory_changes.recover()
             self.project_change_errors.extend(self.workspaces.document_versions.recover())
             self._project_changes_ready = True
@@ -384,10 +391,13 @@ class DesktopService(WorkBox):
     def storage_blocked(self):
         """当前恢复保护状态；界面查询不取得文件锁或触发磁盘恢复。"""
         return (any(error.get('global_block') for error in self.project_change_errors)
-                or bool(self.workspaces.document_versions.blocked))
+                or bool(self.workspaces.document_versions.blocked)
+                or (not getattr(self, "_number_review_running", False) and publication_pending(self.db)))
 
     def assert_storage_ready(self):
         with self.archive._lock:
+            if publication_pending(self.db):
+                raise RuntimeError('核实收件存在待恢复发布记录。请保留现场核对，暂不写入。')
             if not self._project_changes_ready:
                 self.recover_project_changes()
             if self.storage_blocked:
@@ -773,7 +783,10 @@ class DesktopService(WorkBox):
 
     def file_routing(self, path, *, personal_account=None):
         account = site_account(personal_account) if personal_account else None
-        routing = self._file_routing(path, account)
+        return self._scope_file_routing(self._file_routing(path, account), account)
+
+    @staticmethod
+    def _scope_file_routing(routing, account):
         if any(row.get('reworked_as_id') for row in routing['candidates']):
             return dict(candidates=[row for row in routing['candidates']
                                     if not row.get('reworked_as_id') and (not account or
@@ -791,9 +804,97 @@ class DesktopService(WorkBox):
                         basis='文件匹配的原站任务不在当前核实待办中，请明确选择')
         return routing
 
-    def _file_routing(self, path, personal_account):
+    def direct_file_routing(self, path, *, personal_account=None):
+        """File-drop preview only; no alternate title is an assignment or a new project."""
+        if not needs_numeric_check(Path(path).name):
+            context = self.personal_folder_context()
+            # Preserve the legacy local callback signature, not a new authorization path.
+            if personal_account is None and (context is None or
+                    (context[0] is None and not context[1].is_set())):
+                return self.file_routing(path)
+            return self.file_routing(path, personal_account=personal_account)
+        account = site_account(personal_account) if personal_account else None
+        routing = self._file_routing(path, account, number_review=True)
+        return routing if routing.get('number_review') else self._scope_file_routing(routing, account)
+
+    @staticmethod
+    def _numeric_review(path, account, normal, active):
+        # Reuse this routing pass's already-loaded active projects. No new scan or persisted proof.
+        weak, seen = [], False
+        for row in active:
+            # The existing active/canonical projection owns account, task ID and availability.
+            title = row.get('original_task_title')
+            if (not title or not row.get('original_task_available') or row.get('reworked_as_id')
+                    or not decimal_review_matches(Path(path).name, title)):
+                continue
+            seen = True
+            if account and row['original_account_username'] == account:
+                weak.append(row)
+        if not seen:
+            return normal
+        # Expand only review candidates, not strong/automatic routing. Where a
+        # weak number exists the other current, related version-labelled IDs
+        # must not be silently lost behind the highest ranked exact title.
+        related = [row for row in active if account and row.get('original_account_username') == account
+                   and row.get('original_task_available') and row.get('original_task_title')
+                   and review_material_matches(Path(path).name, row['original_task_title'])]
+        current = {r['id']: r for r in [*normal['candidates'], *weak, *related]
+                   if account and not (r.get('archived_at') or r.get('deleted_at') or r.get('reworked_as_id'))
+                   and (not r.get('original_account_username') or
+                       (r['original_account_username'] == account and r['original_task_available']))}
+        return dict(requires_choice=True, number_review=True, review_account=account,
+                    candidates=list(current.values()), basis=REVIEW_HINT)
+
+    @_serialized_storage
+    def prepare_number_review(self, path, routing, scope, *, cancel_event=None):
+        if not scope or scope[1].is_set():
+            return ()
+        fresh = self.direct_file_routing(path, personal_account=routing.get('review_account'))
+        if (not fresh.get('number_review') or
+                {r['id'] for r in fresh['candidates']} != {r['id'] for r in routing['candidates']}):
+            return ()
+        return prepare_choices(self, path, fresh, scope, cancel_event)
+
+    @_serialized_storage
+    def receive_confirmed_number(self, choice, *, cancel_event=None, progress=None):
+        if not isinstance(choice, ReviewChoice) or choice.used.is_set():
+            raise ValueError(STALE)
+        choice.used.set()     # Only this exact preview may be used; retries must re-confirm.
+        guard = ReceiptGuard(self.db, choice, cancel_event)
+        if guard.is_set():
+            raise ValueError(STALE)
+        routing = self.direct_file_routing(choice.source, personal_account=choice.account.username)
+        ids = tuple(sorted(r['id'] for r in routing['candidates']))
+        if not routing.get('number_review') or ids != choice.route_ids or choice.project_id not in ids:
+            raise ValueError(STALE)
+        with self.db.connect() as conn:
+            guard.validate(conn)
+        self._number_review_running = True
+        try:
+            return self.workspaces.import_file(choice.source, choice.project_id,
+                cancel_event=guard, progress=progress, review_guard=guard,
+                routing=dict(basis='数字标题经人工核对当前原站任务与本机编号',
+                             candidate_ids=ids, manual=True))
+        finally:
+            self._number_review_running = False
+
+    def _file_routing(self, path, personal_account, *, number_review=False):
         source = plain_path(path, allow_network=True)
         all_projects = {row['id']: row for row in self.list_projects(archived=None, deleted=None)}
+        def protected_source(route):
+            if not number_review:
+                return route
+            active = [row for row in all_projects.values()
+                      if not row.get('archived_at') and not row.get('deleted_at')]
+            reviewed = self._numeric_review(source, personal_account, route, active)
+            if not reviewed.get('number_review'):
+                return route
+            # A previously protected source must not bypass numeric review by
+            # falling into the old unrestricted manual chooser. No write target.
+            reviewed['candidates'] = []
+            reviewed['basis'] = '数字标题来源位于受保护的项目目录，本次未收录；请保留原件并核对来源归属。'
+            return reviewed
+
         registered = [row for row in self.workspaces.list_workspaces(include_archived=True)
                       if path_is_within(source, row['path'])]
         registered_paths = [Path(row['path']) for row in registered]
@@ -809,18 +910,22 @@ class DesktopService(WorkBox):
                     directory != root and directory.is_relative_to(root) for directory in registered_paths):
                 retained_ids.add(row['canonical_id'])
         if retained_ids:
-            return dict(candidates=[row for pid, row in all_projects.items() if pid in retained_ids
+            return protected_source(dict(candidates=[row for pid, row in all_projects.items() if pid in retained_ids
                                     and not row.get('archived_at') and not row.get('deleted_at')],
-                        basis='来源位于已合并项目的保留备份目录，请明确选择保留项目后再收录。', requires_choice=True)
+                        basis='来源位于已合并项目的保留备份目录，请明确选择保留项目后再收录。', requires_choice=True))
         protected = [all_projects.get(row['project_id'], {}) for row in registered]
         if any(row.get('deleted_at') for row in protected):
-            return dict(candidates=[], basis='来源位于已删除项目工作目录，请恢复项目或人工选择', requires_choice=True)
+            return protected_source(dict(candidates=[], basis='来源位于已删除项目工作目录，请恢复项目或人工选择', requires_choice=True))
         if any(row.get('archived_at') for row in protected):
-            return dict(candidates=[], basis='来源位于已归档项目工作目录，请恢复项目或人工选择', requires_choice=True)
+            return protected_source(dict(candidates=[], basis='来源位于已归档项目工作目录，请恢复项目或人工选择', requires_choice=True))
         retained = [row for row in all_projects.values() if not row.get('deleted_at')]
         active = self.list_projects()
         by_id = {row['id']: row for row in active}
         inside = [by_id[row['project_id']] for row in registered if row['project_id'] in by_id]
+        normal = self._normal_file_name_route(source, all_projects, retained, inside, personal_account)
+        return self._numeric_review(source, personal_account, normal, active) if number_review else normal
+
+    def _normal_file_name_route(self, source, all_projects, retained, inside, personal_account):
         annotated = _annotated_original_route(self.db, source, all_projects.values(), inside, personal_account)
         if annotated is not None:
             return annotated
@@ -1103,30 +1208,49 @@ class DesktopService(WorkBox):
             return dict(kind='delivered_word_duplicate', file=dict(work_file), duplicate=True,
                         source_preserved=True, created_project_ids=[])
 
+    def observe_personal_folder_context(self, snapshot, generation):
+        # Written by the GUI's actual personal snapshot observation, not by
+        # routing arguments; workers read one immutable tuple and its event.
+        self._personal_folder_context = (snapshot, generation)
+
+    def personal_folder_context(self):
+        return getattr(self, '_personal_folder_context', None)
+
     @_serialized_storage
     def receive_path(self, path, project_id=None, *, cancel_event=None, progress=None, manual=None,
-                     folder_items=None, personal_account=None):
+                     folder_items=None, personal_account=None, folder_scope=None, folder_generation=None, folder_expected=False):
         """在后台判断文件/目录与归属；需要人工选择时返回事实，界面线程再提问。"""
         routing = {}
         account_options = {'personal_account': personal_account} if personal_account else {}
         try:
+            context = self.personal_folder_context()
+            personal_folder = (personal_account is not None or folder_scope is not None
+                               or (context is not None and (context[0] is not None or context[1].is_set())))
             if folder_items is not None:
-                if manual is not True or project_id is None:
+                if not personal_folder and (manual is not True or project_id is None):
                     raise ValueError('请明确选择文件夹材料对应的项目。')
                 from workbox.storage.folder_intake import FolderIntake
-                return FolderIntake(self).receive_items(folder_items, project_id,
-                    cancel_event=cancel_event, progress=progress)
+                result = FolderIntake(self).receive_items(folder_items, project_id,
+                    cancel_event=cancel_event, progress=progress, personal_account=personal_account,
+                    folder_scope=folder_scope, folder_generation=folder_generation)
+                result['folder_generation'] = folder_generation or (context[1] if context else None)
+                return result
             source = _path(path, allow_network=True)
-            cancelled(cancel_event)
-            self.workspaces.assert_current_source(source)
-            if source.is_dir():
+            if not (personal_folder and (folder_expected or source.is_dir())):
+                cancelled(cancel_event)
+                self.workspaces.assert_current_source(source)
+            if folder_expected or source.is_dir():
                 from workbox.storage.folder_intake import FolderIntake
                 result = FolderIntake(self).receive(source, project_id, cancel_event=cancel_event,
-                    progress=progress, manual=manual, **account_options)
+                    progress=progress, manual=manual, personal_account=personal_account,
+                    folder_scope=folder_scope, folder_generation=folder_generation)
                 result['manual_choice_attempted'] = manual is True
                 return result
             if project_id is None and not self.is_bundle_candidate(source.name):
-                routing = self.file_routing(source, **account_options)
+                routing = self.direct_file_routing(source, **account_options)
+                if routing.get('number_review'):
+                    # No file copy, provisional project, intake log or queued manual write.
+                    return {'intake_choice': str(source), 'routing': routing}
                 candidates = routing['candidates']
                 if routing.get('requires_choice') or len(candidates) > 1:
                     duplicate = self._already_delivered_word(source, routing, personal_account, cancel_event=cancel_event)
@@ -1141,6 +1265,9 @@ class DesktopService(WorkBox):
                 project_id = candidates[0]['id'] if len(candidates) == 1 else None
                 manual = False
         except Exception as error:
+            if personal_folder and folder_expected:
+                from workbox.storage.folder_intake import FolderIntake
+                return FolderIntake(self)._personal_result(path,held=True)
             self.record_file_decision(path, 'cancelled' if isinstance(error, CancelledError) else 'failed',
                 routing, project_id=project_id, manual=manual, message=str(error))
             raise

@@ -37,7 +37,12 @@ def test_folder_plan_manual_cached_retry_and_storage_refuse_historical(prior, tm
     items = retries(folder)
     before = historical_rows(s, old), tree(work), tree(archive), tree(folder)
     # The folder title matches both rounds. Do not auto-route or advertise history.
-    plan = s.receive_path(folder, personal_account=ACCOUNT.username)
+    unauthenticated_claim = s.receive_path(folder, personal_account=ACCOUNT.username)
+    assert unauthenticated_claim['personal_folder'] and unauthenticated_claim['needs_choice']
+    assert not unauthenticated_claim['project_ids'] and not any(
+        item.get('retry_path') or item.get('candidate_ids') for item in unauthenticated_claim['items'])
+    # Preserve the original signed-out local folder regression.
+    plan = s.receive_path(folder)
     assert plan['needs_choice']==2 and not plan['project_ids']
     assert all(row['candidate_ids']==[new] for row in plan['items'])
     for attempt in (s.receive_path(folder, old, manual=True),
@@ -92,7 +97,11 @@ def test_new_round_native_retry_receives_files_and_zip_only_in_new_folder(prior,
     (folder/'子目录'/'notes.txt').write_bytes(b'new record')
     with ZipFile(folder/'子目录'/'notes.zip','w') as z: z.writestr('new.txt', 'new record')
     before=historical_rows(s,old),tree(work),tree(archive),tree(folder)
-    prompt=s.receive_path(folder,personal_account=ACCOUNT.username)
+    unverified=s.receive_path(folder,personal_account=ACCOUNT.username)
+    assert unverified['personal_folder'] and unverified['needs_choice']
+    assert not any(i.get('retry_path') or i.get('candidate_ids') for i in unverified['items'])
+    # Native positive remains a verified local, signed-out retry.
+    prompt=s.receive_path(folder)
     assert prompt['needs_choice']==2
     received=s.receive_path(folder,new,folder_items=prompt['items'],manual=True)
     assert received['project_ids']==[new]

@@ -2817,6 +2817,54 @@ class CompactPanel(DropSurface, QWidget):
         if project_id is not None and self._zip_confirmation_current(token):
             self.link_requested.emit(zid, project_id)
 
+    def choose_reviewed_file_project(self, filename, choices, generation):
+        """One explicit project ID, immutable authorized choices; no default or fallback."""
+        if not choices or generation.is_set():
+            return None
+        dialog = QDialog(self)
+        dialog.setWindowTitle('核对数字标题收件')
+        dialog.resize(670, 420)
+        layout = QVBoxLayout(dialog)
+        heading = label(filename, 'title', True)
+        heading.setTextFormat(Qt.PlainText)
+        heading.setFocusPolicy(Qt.StrongFocus)
+        layout.addWidget(heading)
+        excluded = len(choices[0].route_ids) - len(choices)
+        note = '文件名有两种读法。请确认原站任务和本机编号；不会自动创建项目或覆盖材料。'
+        if excluded>0:
+            note += f' 另有 {excluded} 个候选当前未核实或此入口不支持，未列出。'
+        layout.addWidget(label(note, 'subtle', True))
+        rows = QListWidget()
+        rows.setAccessibleName('已核实的候选项目')
+        layout.addWidget(rows, 1)
+        for choice in choices:
+            row = QListWidgetItem(choice.label, rows)
+            row.setData(Qt.UserRole, choice.project_id)
+        rows.clearSelection()
+        rows.setCurrentRow(-1)
+        confirm = button('确认收进选择的项目', True)
+        confirm.setAutoDefault(False)
+        confirm.setDefault(False)
+        confirm.setEnabled(False)
+        layout.addWidget(confirm)
+        rows.itemSelectionChanged.connect(lambda: confirm.setEnabled(
+            len(rows.selectedItems())==1 and not generation.is_set()))
+        confirm.clicked.connect(lambda: dialog.accept() if
+                                len(rows.selectedItems())==1 and not generation.is_set() else dialog.reject())
+        watch = QTimer(dialog)
+        watch.timeout.connect(lambda: dialog.reject() if generation.is_set() else None)
+        watch.start(50)
+        heading.setFocus(Qt.OtherFocusReason)
+        def no_default():
+            heading.setFocus(Qt.OtherFocusReason)
+            rows.clearSelection()
+            rows.setCurrentItem(None)
+        QTimer.singleShot(0, dialog, no_default)
+        with transient_dialog(dialog):
+            if dialog.exec() == QDialog.Accepted and not generation.is_set() and len(rows.selectedItems())==1:
+                return rows.selectedItems()[0].data(Qt.UserRole)
+        return None
+
     def choose_file_project(self, filename):
         dialog = QDialog(self)
         dialog.setWindowTitle('选择文件对应的项目')

@@ -208,7 +208,8 @@ def _zip_structure(stream, cancel_event=None):
 
 
 def copy_verified(source, target, *, cancel_event=None, progress=None, require_zip=False,
-                  expected_named_streams=None, destination_leases=None, allow_network_destination=False):
+                  expected_named_streams=None, destination_leases=None, allow_network_destination=False,
+                  require_existing_parent=False, review_publication=None):
     """稳定读取原件，校验副本，再以无覆盖的原子改名发布。原件始终保留。"""
     preserve_named_streams = expected_named_streams is not None
     source = _path(source, allow_network=True)
@@ -218,7 +219,11 @@ def copy_verified(source, target, *, cancel_event=None, progress=None, require_z
         raise ValueError('请选择本机普通文件，不能收录目录。')
     if source == target or target.exists():
         raise FileExistsError('目标已存在，不覆盖已有文件。')
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if require_existing_parent:
+        if not target.parent.is_dir():
+            raise ValueError("目标目录已变化，未收录。")
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
     _path(target.parent, allow_network=allow_network_destination)
     temporary = target.parent / ('~$workbox-' + uuid.uuid4().hex + '.partial')
     created_identity = None
@@ -276,18 +281,27 @@ def copy_verified(source, target, *, cancel_event=None, progress=None, require_z
                     raise RuntimeError('文件来源标记未能保留，副本未发布。')
                 cancelled(cancel_event)
                 # 用校验默认数据流的同一句柄发布，且不覆盖已有目标。
-                copied.rename_to(_path(target, allow_network=allow_network_destination))
-                created_identity = None
-                published = os.fstat(copied.stream.fileno())
-                metadata = dict(path=str(target), source_path=str(source), filename=source.name,
-                                size=size, sha256=copied_digest, mtime_ns=published.st_mtime_ns,
-                                identity=identity(published))
-                if destination_leases is not None:
-                    # 调用方将刚核验的文件和数据流租约保留至登记事务结束。
-                    destination_leases.enter_context(verified_leases.pop_all())
-                    metadata['_verified_copy_lease'] = copied
-                    metadata['_verified_named_streams'] = expected_named_streams
-                return metadata
+                try:
+                    if review_publication:
+                        review_publication(copied, copied_digest, copied_size)
+                    copied.rename_to(_path(target, allow_network=allow_network_destination))
+                    created_identity = None
+                    published = os.fstat(copied.stream.fileno())
+                    metadata = dict(path=str(target), source_path=str(source), filename=source.name,
+                                    size=size, sha256=copied_digest, mtime_ns=published.st_mtime_ns,
+                                    identity=identity(published))
+                    if destination_leases is not None:
+                        # Keep the very same verified destination handle into the registration transaction.
+                        destination_leases.enter_context(verified_leases.pop_all())
+                        metadata['_verified_copy_lease'] = copied
+                        metadata['_verified_named_streams'] = expected_named_streams
+                    return metadata
+                except BaseException:
+                    if review_publication:
+                        # The same verified handle is still live even if rename/metadata transfer raised.
+                        created_identity = None
+                        review_publication.abort(copied)
+                    raise
     finally:
         if created_identity is not None:
             try:
@@ -532,16 +546,25 @@ class WorkspaceManager:
                 return versions.archive_existing(connection, work_file_id, cancel_event=cancel_event)
 
     @_workspace_operation
-    def import_file(self, source, project_id, *, cancel_event=None, progress=None, routing=None, relative_path=None):
+    def import_file(self, source, project_id, *, cancel_event=None, progress=None, routing=None, relative_path=None,
+                    review_guard=None):
         if type(project_id) is not int or project_id < 1:
             raise ValueError('请先明确选择文件所属项目。')
         with self.db.connect() as connection:
             self.db._assert_intake_targets(connection, project_id)
+            if review_guard:
+                requested = Path(relative_path) if relative_path is not None else None
+                if (requested != getattr(review_guard.choice, 'relative_path', None)
+                        or review_guard.choice.project_id != project_id
+                        or review_guard.choice.source != _path(source)):
+                    raise ValueError('核对的来源或项目不一致，未收录。')
+                review_guard.validate(connection)
         with self.document_versions.operation(project_id) as versions:
             return self._import_file(source, project_id, cancel_event=cancel_event, progress=progress,
-                                     routing=routing, relative_path=relative_path, versions=versions)
+                                     routing=routing, relative_path=relative_path, versions=versions,
+                                     review_guard=review_guard)
 
-    def _import_file(self, source, project_id, *, cancel_event=None, progress=None, routing=None, relative_path=None, versions):
+    def _import_file(self, source, project_id, *, cancel_event=None, progress=None, routing=None, relative_path=None, versions, review_guard=None):
         from workbox.storage.managed_copy_release import assert_no_unrestored_release
         with self.db.connect() as c:
             assert_no_unrestored_release(c,project_id)
@@ -553,7 +576,11 @@ class WorkspaceManager:
             raise ValueError('请选择本机普通文件，不能收录目录。')
         with self.db.connect() as connection:
             self.db._assert_intake_targets(connection, project_id)
-        workspace = self.get_workspace(project_id) or self.ensure_projects([project_id])[0]
+        workspace = self.get_workspace(project_id)
+        if not workspace:
+            if review_guard:
+                raise ValueError('目标工作目录不存在，未收录。')
+            workspace = self.ensure_projects([project_id])[0]
         self._assert_workspace_history(workspace)
         directory = _path(workspace['path'])
         relative = Path(relative_path) if relative_path is not None else None
@@ -570,19 +597,35 @@ class WorkspaceManager:
         in_workspace = source.is_relative_to(directory)
         own_copy = None
         try:
-            with ZipLease(source, movable=False) as lease, ExitStack() as stream_leases:
+            with ExitStack() as review_lifetime, ZipLease(source, movable=False) as lease, ExitStack() as stream_leases:
+                if review_guard:
+                    from workbox.storage.document_versions import _parents_locked
+                    review_lifetime.enter_context(_parents_locked((source, review_guard.choice.target)))
                 digest, size = _hash_stream(lease.stream, cancel_event=cancel_event)
+                if review_guard:
+                    review_guard.verify_source_content(digest, size)
                 named_streams = (_hash_named_streams(lease, stream_leases, cancel_event=cancel_event)
                                  if ordinary and not _is_remote_path(source) else None)
                 copy_material = (copy_verified if named_streams is None
                                  else partial(copy_verified, expected_named_streams=named_streams,
                                               destination_leases=stream_leases))
-                if not in_workspace and ordinary and (parent / source.name).exists():
+                if review_guard:
+                    copy_material = partial(copy_material, require_existing_parent=True)
+                elif not in_workspace and ordinary and (parent / source.name).exists():
                     versions.prepare_history(parent / source.name, digest, size)
                 with self.db.connect() as connection:
                     connection.execute('BEGIN IMMEDIATE')
                     self.db._assert_intake_targets(connection, project_id)
-                    parent.mkdir(parents=True, exist_ok=True)
+                    if review_guard:
+                        review_guard.validate(connection)
+                        def publish(lease, digest, size):
+                            review_guard.begin_publication(connection, review_lifetime, lease, digest, size)
+                        publish.abort = review_guard.abort_preparation
+                        copy_material = partial(copy_material, review_publication=publish)
+                        if in_workspace or parent != review_guard.choice.target.parent:
+                            raise ValueError('来源或目标工作目录已变化，未收录。')
+                    else:
+                        parent.mkdir(parents=True, exist_ok=True)
                     _path(parent)
                     project_name = connection.execute('SELECT name FROM projects WHERE id=?', (project_id,)).fetchone()[0]
                     def record(file_row, status):
@@ -617,6 +660,8 @@ class WorkspaceManager:
                                     if in_workspace:
                                         continue
                                     raise ValueError('同名文档正文相同但命名数据流不同，原件和现有文档均已保留。')
+                            if review_guard:
+                                raise ValueError('已存在材料，核对入口不重复收录或覆盖。')
                             record(row, 'duplicate')
                             self.db._mark_work_file_pending(connection, project_id, row['id'], duplicate=True)
                             _assert_intake_stream_set(lease, named_streams)
@@ -628,7 +673,12 @@ class WorkspaceManager:
                                         sha256=digest, mtime_ns=source.stat().st_mtime_ns)
                     else:
                         target = parent / source.name
-                        if target.exists() and ordinary:
+                        if review_guard:
+                            if target.exists():
+                                raise ValueError('目标已有同名材料，不覆盖。')
+                            metadata = copy_material(source, target, cancel_event=cancel_event, progress=progress)
+                            stream_leases.callback(review_guard.close_published)
+                        elif target.exists() and ordinary:
                             metadata = versions.publish(connection, source, target, digest, size, copy_material,
                                                         cancel_event=cancel_event, progress=progress)
                         else:
@@ -641,6 +691,11 @@ class WorkspaceManager:
                             metadata = copy_material(source, target, cancel_event=cancel_event, progress=progress)
                             own_copy = metadata
                     cancelled(cancel_event)
+                    if review_guard:
+                        review_guard.validate(connection, before_copy=False, check_sources=False)
+                        if (metadata['path'] != str(review_guard.choice.target) or
+                                metadata['sha256'] != review_guard.choice.source_digest):
+                            raise ValueError('目标已变化，未收录。')
                     file_id = connection.execute('INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns) VALUES (?,?,?,?,?,?,?)',
                                                  (project_id, metadata['source_path'], metadata['path'], metadata['filename'], metadata['size'], metadata['sha256'], metadata['mtime_ns'])).lastrowid
                     versions.register(connection, file_id)
@@ -657,6 +712,8 @@ class WorkspaceManager:
                     _assert_intake_stream_set(lease, named_streams)
                     if not in_workspace and named_streams is not None:
                         _assert_intake_stream_set(metadata['_verified_copy_lease'], named_streams)
+                    if review_guard:
+                        review_guard.commit(connection)
                 return dict(file=file_row, duplicate=False, source_preserved=True)
         except BaseException:
             if own_copy is not None:
@@ -670,3 +727,6 @@ class WorkspaceManager:
                     # 文件已经被外部替换或占用时保留现场，不删除不属于本次操作的文件。
                     pass
             raise
+        finally:
+            if review_guard:
+                review_guard.finish_marker()
