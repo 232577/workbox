@@ -1,0 +1,303 @@
+--- a/desktop-cpp/src/prototype_window.cpp
++++ b/desktop-cpp/src/prototype_window.cpp
+@@ -35,6 +35,11 @@
+ #include <QKeyEvent>
+ #include <QKeySequence>
+ #include <QLabel>
++#ifdef WORKBOX_CPP_FLUENT_QA
++#include "components/basicinput/Button.h"
++#include "components/basicinput/ComboBox.h"
++#include "components/textfields/LineEdit.h"
++#endif
+ #include <QLineEdit>
+ #include <QList>
+ #include <QListView>
+@@ -86,6 +91,13 @@
+ #include <utility>
+ 
+ namespace {
++#ifdef WORKBOX_CPP_FLUENT_QA
++using WorkspaceComboBox = fluent::basicinput::ComboBox;
++using WorkspaceActionButton = fluent::basicinput::Button;
++#else
++using WorkspaceComboBox = QComboBox;
++using WorkspaceActionButton = QPushButton;
++#endif
+ 
+ class ProjectDetailsDialog final : public QDialog {
+ public:
+@@ -779,11 +791,25 @@
+             layout->addWidget(header);
+         }
+         auto* filters = new QHBoxLayout;
++#ifdef WORKBOX_CPP_FLUENT_QA
++        auto* upstreamSearch = new fluent::textfields::LineEdit;
++        search_ = upstreamSearch;
++        if (boardFirst_) search_->setMinimumHeight(32);
++        // Translate the existing upstream icon button; do not add a second Qt clear action.
++        if (auto* clear = upstreamSearch->findChild<fluent::basicinput::Button*>(
++                QStringLiteral("fluentLineEditClearButton"))) {
++            clear->setAccessibleName(QStringLiteral("清除搜索"));
++            clear->setToolTip(clear->accessibleName());
++        }
++#else
+         search_ = new QLineEdit;
++#endif
+         search_->setPlaceholderText(QStringLiteral("搜索项目名称、批次、备注或 ZIP 文件名"));
+         search_->setAccessibleName(QStringLiteral("搜索项目"));
+         search_->setMaxLength(1000);
++#ifndef WORKBOX_CPP_FLUENT_QA
+         search_->setClearButtonEnabled(true);
++#endif
+         const auto findShortcut = QKeySequence(QKeySequence::Find);
+         search_->setToolTip(QStringLiteral("搜索项目（%1）").arg(findShortcut.toString(QKeySequence::NativeText)));
+         auto* findProjects = new QShortcut(findShortcut, this);
+@@ -792,6 +818,7 @@
+             search_->setFocus(Qt::ShortcutFocusReason);
+             search_->selectAll();
+         });
++#ifndef WORKBOX_CPP_FLUENT_QA
+         if (boardFirst_) {
+             const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+             search_->setMinimumHeight(32);
+@@ -801,7 +828,8 @@
+                 .arg(dark ? QStringLiteral("#434550") : QStringLiteral("#d8d6e3"),
+                      dark ? QStringLiteral("#1d1e24") : QStringLiteral("#ffffff")));
+         }
+-        filter_ = new QComboBox;
++#endif
++        filter_ = new WorkspaceComboBox;
+         filter_->setAccessibleName(QStringLiteral("按状态筛选"));
+         filter_->addItem(QStringLiteral("全部状态"));
+         for (Status status : statuses) {
+@@ -809,12 +837,12 @@
+         }
+         filters->addWidget(search_, 1);
+         filters->addWidget(filter_);
+-        archiveFilter_ = new QComboBox;
++        archiveFilter_ = new WorkspaceComboBox;
+         archiveFilter_->setAccessibleName(QStringLiteral("归档范围"));
+         archiveFilter_->addItem(QStringLiteral("未归档"));
+         archiveFilter_->addItem(QStringLiteral("已归档"));
+         filters->addWidget(archiveFilter_);
+-        receiptFilter_ = new QComboBox;
++        receiptFilter_ = new WorkspaceComboBox;
+         receiptFilter_->setAccessibleName(QStringLiteral("收件回执筛选"));
+         receiptFilter_->setToolTip(QStringLiteral("按已核实的收件回执筛选项目"));
+         receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
+@@ -849,7 +877,7 @@
+             }
+             reload();
+         });
+-        view_ = new QComboBox;
++        view_ = new WorkspaceComboBox;
+         view_->setAccessibleName(QStringLiteral("项目视图"));
+         view_->addItem(QStringLiteral("项目清单"));
+         view_->addItem(QStringLiteral("三栏看板"));
+@@ -982,12 +1010,12 @@
+         detailMetadata_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+         detailMetadata_->hide();
+         sideLayout->addWidget(detailMetadata_);
+-        detailEdit_ = new QPushButton(QStringLiteral("备注与截止日期…"), side);
++        detailEdit_ = new WorkspaceActionButton(QStringLiteral("备注与截止日期…"), side);
+         detailEdit_->setObjectName(QStringLiteral("projectDetailsAction"));
+         detailEdit_->hide();
+         sideLayout->addWidget(detailEdit_);
+         connect(detailEdit_, &QPushButton::clicked, this, [this] { editProjectDetails(); });
+-        namePreviewAction_ = new QPushButton(QStringLiteral("预览同名项目…"), side);
++        namePreviewAction_ = new WorkspaceActionButton(QStringLiteral("预览同名项目…"), side);
+         namePreviewAction_->setObjectName(QStringLiteral("projectNamePreviewAction"));
+         namePreviewAction_->hide();
+         sideLayout->addWidget(namePreviewAction_);
+@@ -1019,7 +1047,7 @@
+             connect(supplementalAction_, &QPushButton::clicked, this, [this] { confirmSupplemental(); });
+         }
+         auto* targetLabel = new QLabel(QStringLiteral("设置选中项目的状态"));
+-        target_ = new QComboBox;
++        target_ = new WorkspaceComboBox;
+         target_->setAccessibleName(targetLabel->text());
+         for (int i = 0; i < editableStatusCount; ++i) {
+             target_->addItem(statusName(statuses[i]));
+@@ -1027,9 +1055,9 @@
+         targetLabel->setBuddy(target_);
+         sideLayout->addWidget(targetLabel);
+         sideLayout->addWidget(target_);
+-        apply_ = new QPushButton(QStringLiteral("更新所选项目"));
++        apply_ = new WorkspaceActionButton(QStringLiteral("更新所选项目"));
+         apply_->setObjectName(QStringLiteral("applyProjectStatus"));
+-        archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
++        archiveAction_ = new WorkspaceActionButton(QStringLiteral("归档所选项目"));
+         archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
+         if (boardFirst_) {
+             auto* statusActions = new QHBoxLayout;
+--- a/desktop-cpp/CMakeLists.txt
++++ b/desktop-cpp/CMakeLists.txt
+@@ -558,3 +558,33 @@
+         set_tests_properties(cpp_first_project_list_paint PROPERTIES TIMEOUT 100)
+     endif()
+ endif()
++
++# Candidate-only adapter. The normal prototype and all pre-existing tests link exactly as before.
++option(WORKBOX_CPP_FLUENT_QA "Build isolated upstream FluentQt window regression only" OFF)
++if(WORKBOX_CPP_FLUENT_QA)
++    if(NOT WORKBOX_CPP_BUILD_GUI OR NOT BUILD_TESTING OR NOT (WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8))
++        message(FATAL_ERROR "Fluent fixture requires an isolated Windows MSVC x64 test build")
++    endif()
++    find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Widgets Test)
++    find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
++    foreach(flag BUILD_TESTS BUILD_GALLERY BUILD_SPATIAL BUILD_EXAMPLES BUILD_PYSIDE6_BINDINGS BUILD_WEBASSEMBLY_SUPPORT INSTALL ENABLE_GALLERY_PACKAGING ENABLE_SANITIZERS)
++        set(FLUENT_QT_${flag} OFF)
++    endforeach()
++    add_subdirectory(third_party/FluentQt EXCLUDE_FROM_ALL)
++    set(driver "${CMAKE_CURRENT_BINARY_DIR}/fluent_window_driver.cpp")
++    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_window_test.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fluent_driver.py")
++    execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_fluent_driver.py"
++        "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_window_test.cpp" "${driver}" COMMAND_ERROR_IS_FATAL ANY)
++    add_executable(workbox_fluent_window_qa "${driver}" src/prototype_window.cpp
++        src/delivery_queue.cpp src/tray_session.cpp src/startup_preference.cpp src/startup_settings_row.cpp)
++    target_compile_definitions(workbox_fluent_window_qa PRIVATE WORKBOX_CPP_FLUENT_QA=1)
++    target_compile_options(workbox_fluent_window_qa PRIVATE /utf-8)
++    target_compile_features(workbox_fluent_window_qa PRIVATE cxx_std_20)
++    target_link_libraries(workbox_fluent_window_qa PRIVATE workbox_project_store workbox_original_site_snapshot
++        FluentQt::FluentQt Qt6::Widgets Qt6::Test Threads::Threads)
++    add_test(NAME cpp_fluent_window_qa COMMAND "${Python3_EXECUTABLE}" -B
++        "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py" --test "$<TARGET_FILE:workbox_fluent_window_qa>"
++        --extra-projects 695 --verify-original-groups)
++    set_tests_properties(cpp_fluent_window_qa PROPERTIES TIMEOUT 300)
++endif()
+--- /dev/null
++++ b/desktop-cpp/tests/make_fluent_driver.py
+@@ -0,0 +1,132 @@
++from pathlib import Path
++import hashlib, sys
++source,out=(Path(s) for s in sys.argv[1:])
++text=source.read_text(encoding='utf-8').replace('\r\n','\n')
++if hashlib.sha256(text.encode()).hexdigest() not in ['02ee67eac828f4373f912fc397ac2562c6cd97f5d84d959b994b4aafc26d7d0f', 'ab6777f96167ae6206259254b31ceb704dc119516b0a9f4d4a2ce7ec32718e00']: raise SystemExit('Unexpected window regression source')
++edits=[('#include <QApplication>',
++  '#ifdef WORKBOX_CPP_FLUENT_QA\n'
++  '#include <FluentQt/FluentQt.h>\n'
++  '#include "components/basicinput/Button.h"\n'
++  '#include "components/basicinput/ComboBox.h"\n'
++  '#include "components/textfields/LineEdit.h"\n'
++  '#include <QFile>\n'
++  '#include <QFileDialog>\n'
++  '#include <QDialogButtonBox>\n'
++  '#include <QPointer>\n'
++  '#include <QStyleHints>\n'
++  '#endif\n'
++  '#include <QApplication>'),
++ ('    auto& left = control<QListView>(*window, QStringLiteral("待开发列"));\n'
++  '    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));\n'
++  '    auto& done = control<QListView>(*window, QStringLiteral("已完成列"));\n'
++  '    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));\n'
++  '    auto& appearance',
++  '#ifdef WORKBOX_CPP_FLUENT_QA\n'
++  '    auto& searchWidget = control<fluent::textfields::LineEdit>(*window, QStringLiteral("搜索项目"));\n'
++  '    auto* clear = '
++  'searchWidget.findChild<fluent::basicinput::Button*>(QStringLiteral("fluentLineEditClearButton"));\n'
++  '    check(clear && clear->accessibleName() == QStringLiteral("清除搜索"), "Upstream clear glyph/button is '
++  'absent.");\n'
++  '    check(!searchWidget.QLineEdit::isClearButtonEnabled(), "Duplicate Qt native clear action.");\n'
++  '    check(qobject_cast<fluent::basicinput::ComboBox*>(&view) &&\n'
++  '          window->findChildren<fluent::basicinput::ComboBox*>().size() >= 5,\n'
++  '          "Expected real upstream filter controls, not copies of their styling.");\n'
++  '    check(window->findChild<fluent::basicinput::Button*>(QStringLiteral("applyProjectStatus")),\n'
++  '          "Real upstream update action missing.");\n'
++  '    for (const auto& path : {QStringLiteral(":/res/icons/FluentQtIcons.ttf"),\n'
++  '                             QStringLiteral(":/res/icons/FluentQtIcons.json"),\n'
++  '                             QStringLiteral(":/res/fonts/FluentQtUIText-Regular.ttf")})\n'
++  '        check(QFile::exists(path), "Pinned upstream font/icon assets missing from runtime.");\n'
++  '#endif\n'
++  '    auto& left = control<QListView>(*window, QStringLiteral("待开发列"));\n'
++  '    auto& ready = control<QListView>(*window, QStringLiteral("待交付列"));\n'
++  '    auto& done = control<QListView>(*window, QStringLiteral("已完成列"));\n'
++  '    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));\n'
++  '    auto& appearance'),
++ ('    QApplication app(argc, argv);\n    try {',
++  '#ifdef WORKBOX_CPP_FLUENT_QA\n'
++  '    fluent::prepareHighDpiApplication();\n'
++  "    // The additional candidate-only cancellation check drives Qt's actual\n"
++  '    // non-native dialog, exactly as the pre-existing IN03 picker cycle does.\n'
++  '    // Ordinary A/B render cases still use their requested QPA unchanged.\n'
++  '    if (argc == 3 && QByteArray(argv[1]) == "--fluent-upstream-contract")\n'
++  '        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);\n'
++  '#endif\n'
++  '    QApplication app(argc, argv);\n'
++  '    try {\n'
++  '#ifdef WORKBOX_CPP_FLUENT_QA\n'
++  '        check(qEnvironmentVariableIsEmpty("WORKBOX_CPP_UI_BASELINE_OUT"), "Candidate must not write R0 '
++  'evidence.");\n'
++  '        check(fluent::initializeResources(), "FluentQt resources or licensed fonts failed to load.");\n'
++  '        const auto applyTheme = [](Qt::ColorScheme s) {\n'
++  '            fluent::FluentElement::setTheme(s == Qt::ColorScheme::Dark\n'
++  '                ? fluent::FluentElement::Dark : fluent::FluentElement::Light);\n'
++  '        };\n'
++  '        applyTheme(app.styleHints()->colorScheme());\n'
++  '        QObject::connect(app.styleHints(), &QStyleHints::colorSchemeChanged, &app, applyTheme);\n'
++  '#endif'),
++ ('qEnvironmentVariable("WORKBOX_CPP_UI_BASELINE_OUT")', 'qEnvironmentVariable("WORKBOX_CPP_FLUENT_AB_OUT")'),
++ ('QStringLiteral("anonymous-test-QWidget-grab")', 'QStringLiteral("anonymous-test-FluentQt-QWidget-grab")'),
++ ('        if (app.arguments().size() == 3 && app.arguments().at(1) == '
++  'QStringLiteral("--board-layout-contract")) {',
++  '        if (app.arguments().size() == 3 && app.arguments().at(1) == '
++  'QStringLiteral("--fluent-upstream-contract")) {\n'
++  '            const auto window = workbox::prototype::createPrototypeWindow(\n'
++  '                nativePath(app.arguments().at(2)), workbox::prototype::PrototypeLayout::boardFirst);\n'
++  '            window->show();\n'
++  '            QTest::qWait(100);\n'
++  '            auto& field = control<fluent::textfields::LineEdit>(*window, QStringLiteral("搜索项目"));\n'
++  '            auto* clear = '
++  'field.findChild<fluent::basicinput::Button*>(QStringLiteral("fluentLineEditClearButton"));\n'
++  '            check(clear && !field.QLineEdit::isClearButtonEnabled(), "Actual upstream clear control '
++  'missing or duplicated.");\n'
++  '            QTest::mouseClick(&field, Qt::LeftButton);\n'
++  '            field.setText(QStringLiteral("临时搜索"));\n'
++  '            QTest::qWait(80);\n'
++  '            check(clear->isVisible(), "Focused upstream clear action missing.");\n'
++  '            QTest::mouseClick(clear, Qt::LeftButton);\n'
++  '            check(field.text().isEmpty(), "Clicking actual upstream icon did not clear project '
++  'search.");\n'
++  '            // IN03 compatibility: picker must remain absent without a provider,\n'
++  '            // appear with trusted caller injection, reject duplicate attachment,\n'
++  '            // restrict to local existing Word files and cancel without offering.\n'
++  '            using namespace workbox::prototype;\n'
++  '            check(!window->findChild<QToolButton*>("boardWordFilePicker"), "Picker leaked without '
++  'provider.");\n'
++  '            int providerCalls = 0;\n'
++  '            int offered = 0;\n'
++  '            const auto initial = nativePath(app.arguments().at(2)).parent_path();\n'
++  '            const BoardWordFileProvider provider = [&]() -> std::optional<BoardWordFileReview> {\n'
++  '                ++providerCalls;\n'
++  '                return BoardWordFileReview{initial, [&](const QUrl&) { ++offered; }};\n'
++  '            };\n'
++  '            check(attachBoardWordFilePicker(*window, provider), "Picker cannot attach to Fluent '
++  'window.");\n'
++  '            check(!attachBoardWordFilePicker(*window, provider), "Duplicate picker was accepted.");\n'
++  '            auto* pick = window->findChild<QToolButton*>("boardWordFilePicker");\n'
++  '            check(pick && pick->isVisible(), "Original IN03 picker button is missing or clipped.");\n'
++  '            QTest::mouseClick(pick, Qt::LeftButton);\n'
++  '            QTest::qWait(80);\n'
++  '            QPointer<QFileDialog> picker(window->findChild<QFileDialog*>("boardWordFileDialog"));\n'
++  '            check(picker && picker->isVisible() && providerCalls == 1 && offered == 0,\n'
++  '                  "IN03 chooser not opened exactly once from trusted provider.");\n'
++  '            check(picker->fileMode() == QFileDialog::ExistingFile &&\n'
++  '                  picker->acceptMode() == QFileDialog::AcceptOpen &&\n'
++  '                  picker->supportedSchemes() == QStringList{QStringLiteral("file")} &&\n'
++  '                  picker->nameFilters() == QStringList{QStringLiteral("Word 文档 (*.docx)")},\n'
++  '                  "IN03 chooser file/scheme restrictions changed.");\n'
++  '            auto* buttons = picker->findChild<QDialogButtonBox*>("buttonBox");\n'
++  '            check(buttons && buttons->button(QDialogButtonBox::Cancel), "Original picker cancel '
++  'missing.");\n'
++  '            QTest::mouseClick(buttons->button(QDialogButtonBox::Cancel), Qt::LeftButton);\n'
++  '            for (int i = 0; picker && i < 20; ++i) QTest::qWait(20);\n'
++  '            check(!picker && offered == 0, "Cancel must close chooser without offering a Word file.");\n'
++  '            return 0;\n'
++  '        }\n'
++  '        if (app.arguments().size() == 3 && app.arguments().at(1) == '
++  'QStringLiteral("--board-layout-contract")) {')]
++for before,after in edits:
++    if text.count(before)!=1: raise SystemExit('Expected one pinned anchor')
++    text=text.replace(before,after)
++if out.resolve()==source.resolve(): raise SystemExit('Refusing to overwrite original test')
++out.write_text(text, encoding='utf-8')

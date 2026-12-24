@@ -1400,3 +1400,92 @@ jobs:
           if($LASTEXITCODE -ne 0){throw 'Historical optional probe failed'}
           Check-Payload
           Write-Host 'Only historical ZIP metadata/lease QA; no production install, no public release, no source CRC/extraction claim.'
+
+  fluent-source-qa:
+    name: Isolated upstream FluentQt source candidate
+    needs: windows
+    if: >-
+      ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+          github.event.pull_request.draft == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository }}
+    runs-on: windows-latest
+    timeout-minutes: 28
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: '1'
+      FLUENT_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+      FLUENT_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      GIT_NO_LAZY_FETCH: '1'
+      GIT_OPTIONAL_LOCKS: '0'
+      GIT_NO_REPLACE_OBJECTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Gate the exact FluentQt one-use commit marker
+        id: fluent_marker
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          $head=$env:FLUENT_EVENT_HEAD
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Unexpected head metadata'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect pinned PR event commit'}
+          if($title -cnotin @('test: verify #146 FluentQt source QWidget QA (windows)','test: verify #146 FluentQt source QWidget QA (offscreen)')){return}
+          'selected=true' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ steps.fluent_marker.outputs.selected == 'true' }}
+        with:
+          python-version: '3.11'
+      - name: Verify immutable parent, merge tree, scope and exact source before any SDK or vendor retrieval
+        id: fluent_admission
+        if: ${{ steps.fluent_marker.outputs.selected == 'true' }}
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B desktop-cpp/tests/fluent_hosted_qa.py --admit-only
+          if($LASTEXITCODE -ne 0){throw 'Fluent source QA not admitted'}
+      - name: Get the same verified Qt SDK on this isolated runner
+        if: ${{ steps.fluent_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference='Stop'
+          $qtRoot = Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3'
+          $archive = Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          if((Test-Path -LiteralPath $qtRoot) -or (Test-Path -LiteralPath $archive)){throw 'Stale Qt SDK path'}
+          $repository = 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683'
+          $asset = '6.8.3-0-202503201308qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z'
+          curl.exe --fail --show-error --silent --location --retry 3 --output $archive "$repository/qt.qt6.683.win64_msvc2022_64/$asset"
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK download failed.' }
+          $expected = '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine $expected) {
+            throw 'Qt SDK checksum does not match the verified archive.'
+          }
+          7z x $archive "-o$qtRoot" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK extraction failed.' }
+          "WORKBOX_QT_ROOT=$qtRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Join-Path $qtRoot 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build only the original window and FluentQt candidate targets in two separate source copies
+        id: fluent_source_qa
+        if: ${{ steps.fluent_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 22
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B desktop-cpp/tests/fluent_hosted_qa.py
+          if($LASTEXITCODE -ne 0){throw 'Fluent source candidate failed; never use a different platform silently'}
+      - name: Save independent same-run original and FluentQt evidence
+        if: ${{ always() && steps.fluent_source_qa.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-fluent-source-qa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-fluent-source-qa/evidence/
+          if-no-files-found: error
+          retention-days: 7
