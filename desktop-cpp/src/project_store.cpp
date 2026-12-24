@@ -1319,14 +1319,26 @@ std::optional<std::vector<ExactProjectNameCandidate>> ProjectStore::listExactPro
     return candidates;
 }
 
+namespace {
+std::optional<IntakeReviewProjection> exactIntakeReviewOn(
+        sqlite3*,bool,const SiteBoardScope&,std::uint64_t,
+        std::span<const CopiedSiteTaskIdentity>,std::span<const std::string_view>);
+}
 std::optional<IntakeReviewProjection> ProjectStore::projectIntakeReview(
         const SiteBoardScope& current, std::uint64_t observationGeneration,
         std::span<const CopiedSiteTaskIdentity> observed,
         std::span<const std::string_view> storedSpellings) const {
+    return exactIntakeReviewOn(connection_.get(),canEdit(),current,observationGeneration,observed,storedSpellings);
+}
+namespace {
+std::optional<IntakeReviewProjection> exactIntakeReviewOn(
+        sqlite3* db,bool editable,const SiteBoardScope& current,std::uint64_t observationGeneration,
+        std::span<const CopiedSiteTaskIdentity> observed,
+        std::span<const std::string_view> storedSpellings) {
     const auto field = [](std::string_view s) {
         return !s.empty() && s.size() <= 4096 && s.find('\0') == s.npos;
     };
-    if (!canEdit() || !current.complete || !field(current.account) || observationGeneration == 0 ||
+    if (!db || !editable || !current.complete || !field(current.account) || observationGeneration == 0 ||
         current.sessionGeneration != observationGeneration || storedSpellings.empty() ||
         storedSpellings.size() > 16) return std::nullopt;
     std::unordered_set<std::string_view> tasks;
@@ -1384,7 +1396,7 @@ std::optional<IntakeReviewProjection> ProjectStore::projectIntakeReview(
         LEFT JOIN original_site_reworks h ON h.new_id=p.id
         ORDER BY p.id)sql";
     try {
-        Statement query(connection_.get(),sql);
+        Statement query(db,sql);
         int ordinal=0;
         for (auto name : storedSpellings) query.bind(++ordinal,name);
         IntakeReviewProjection out;
@@ -1414,6 +1426,323 @@ std::optional<IntakeReviewProjection> ProjectStore::projectIntakeReview(
         return std::nullopt; // missing #195 evidence must never turn into a local/auto route
     }
 }
+
+
+} // namespace
+std::optional<std::string> OrdinalRiskCache::compare(std::string_view suffix) {
+    const std::string key(suffix);
+    if(const auto it=entries_.find(key);it!=entries_.end())return it->second;
+    const auto result=comparisonProjectName(suffix);
+    const auto size=key.size()+(result?result->size():0);
+    constexpr std::size_t cap=8*1024*1024;
+    if(entries_.size()<50000&&size<=cap-bytes_) {
+        entries_.emplace(key,result);bytes_+=size;
+    }
+    return result;
+}
+namespace {
+// A narrow *possible* explicit ordinal, never a title normalizer. Keep the
+// original title; do not remove a bare numeric prefix. ASCII/fullwidth
+// digits (1..3, positive), explicit punctuation and at most one space.
+// No fuzzy equivalence or NFKC here: compare the remaining bytes exactly.
+std::optional<std::string_view> possibleOrdinalRemainder(std::string_view title,bool looseSpaces=false) {
+    auto rest=title;
+    unsigned count=0,number=0;
+    while(count<3 && !rest.empty()) {
+        int digit=-1;std::size_t width=0;
+        const auto c=static_cast<unsigned char>(rest[0]);
+        if(c>='0'&&c<='9'){digit=c-'0';width=1;}
+        else if(rest.size()>=3 && rest.starts_with("\xef\xbc")) {
+            const auto tail=static_cast<unsigned char>(rest[2]);
+            if(tail>=0x90&&tail<=0x99){digit=tail-0x90;width=3;}
+        }
+        if(digit<0)break;
+        number=number*10+static_cast<unsigned>(digit);
+        ++count;rest.remove_prefix(width);
+    }
+    if(!count||!number)return std::nullopt;
+    constexpr std::array<std::string_view,5> markers{
+        ".", "\xef\xbc\x8e", "\xe3\x80\x81", ")", "\xef\xbc\x89"};
+    const auto marker=std::find_if(markers.begin(),markers.end(),
+        [&rest](auto m){return rest.starts_with(m);});
+    if(marker==markers.end())return std::nullopt;
+    rest.remove_prefix(marker->size());
+    do {
+        if(rest.starts_with(" "))rest.remove_prefix(1);
+        else if(rest.starts_with("\xe3\x80\x80"))rest.remove_prefix(3);
+        else break;
+    } while(looseSpaces);
+    if(rest.empty()||rest.starts_with(" ")||rest.starts_with("\xe3\x80\x80"))return std::nullopt;
+    return rest;
+}
+bool sameObservedBinding(const CopiedSiteTaskIdentity& o,const IntakeReviewBinding& b) {
+    return o.account==b.account&&o.task==b.task&&o.title==b.title&&o.revision==b.revision;
+}
+bool sameIntakeBinding(const IntakeReviewBinding& a,const IntakeReviewBinding& b) {
+    return a.id==b.id&&a.account==b.account&&a.task==b.task&&a.title==b.title&&
+        a.revision==b.revision&&a.remoteRound==b.remoteRound;
+}
+// Complete current packet: actual registered active identities, not just
+// a packet's self-reported cardinality. Indexed single-account read; no names
+// from another account and no project status (our own ready update is allowed).
+bool filePacketMatches(sqlite3* db,const SiteBoardScope& current,
+                       std::span<const CopiedSiteTaskIdentity> observed,
+                       std::span<const IntakeReviewBinding> expected) {
+    if(expected.empty()||expected.size()!=current.taskIds.size())return false;
+    std::unordered_map<std::string_view,const IntakeReviewBinding*> packet;
+    std::unordered_map<std::string_view,const CopiedSiteTaskIdentity*> identity;
+    for(const auto& o:observed)identity.emplace(o.task,&o);
+    for(const auto& b:expected) {
+        const auto o=identity.find(b.task);
+        if(b.account!=current.account||o==identity.end()||!sameObservedBinding(*o->second,b)||
+           !packet.emplace(b.task,&b).second)return false;
+    }
+    Statement rows(db,R"sql(
+        SELECT o.active_project_id,o.account_username,o.task_id,o.title,o.revision,
+               COALESCE(h.round_number,1),o.round
+        FROM original_site_active_projects o
+        LEFT JOIN original_site_reworks h ON h.new_id=o.active_project_id
+        WHERE o.account_username COLLATE BINARY=? AND o.available=1
+          AND o.project_id=o.active_project_id ORDER BY o.active_project_id)sql");
+    rows.bind(1,current.account);
+    std::size_t count=0;
+    while(rows.next()) {
+        const auto task=rows.text(2);const auto found=packet.find(task);
+        if(found==packet.end())return false;
+        const auto& b=*found->second;
+        if(b.id.projectId!=rows.integer(0)||b.account!=rows.text(1)||
+           b.title!=rows.text(3)||b.revision!=rows.text(4)||
+           b.id.localReworkRound!=rows.integer(5)||b.remoteRound!=rows.integer(6))return false;
+        ++count;packet.erase(found);
+    }
+    return count==expected.size()&&packet.empty();
+}
+
+std::optional<IntakeReviewProjection> fileIntakeReviewOn(
+        sqlite3* db,bool editable,const SiteBoardScope& current,std::uint64_t observationGeneration,
+        std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> storedSpellings,
+        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) try {
+    OrdinalRiskCache localMemo;
+    if(!memo)memo=&localMemo;
+    auto answer=exactIntakeReviewOn(db,editable,current,observationGeneration,observed,storedSpellings);
+    if(answer&&!completePacket.empty()&&!filePacketMatches(db,current,observed,completePacket))return std::nullopt;
+    if(!answer)return std::nullopt;
+    const auto block=[&] {
+        answer->visible.clear();answer->bindings.clear();answer->ordinalAliases.clear();
+        answer->needsDisambiguation=true;answer->ordinalNeedsProof=true;
+    };
+    std::vector<const CopiedSiteTaskIdentity*> possible;
+    std::vector<std::string_view> fullTitles;
+    std::unordered_map<std::string,std::string> provenAliases;
+#ifdef _WIN32
+    std::vector<std::string> normalizedSpellings;
+    bool normalizedReady=false;
+#endif
+    for(const auto& task:observed) {
+        const auto suffix=possibleOrdinalRemainder(task.title);
+        if(!suffix||std::find(storedSpellings.begin(),storedSpellings.end(),*suffix)==storedSpellings.end()) {
+#ifdef _WIN32
+            // Existing ICU comparison only as a blocker, never as an alias.
+            // Current packet check first; hidden shaped titles are checked
+            // separately by the indexed bounded source query below.
+            const auto loose=possibleOrdinalRemainder(task.title,true);
+            if(loose) {
+                if(!normalizedReady) {
+                    for(auto spelling:storedSpellings) {
+                        const auto key=memo->compare(spelling);
+                        if(!key){block();return answer;}
+                        normalizedSpellings.push_back(*key);
+                    }
+                    normalizedReady=true;
+                }
+                const auto key=memo->compare(*loose);
+                if(!key||std::find(normalizedSpellings.begin(),normalizedSpellings.end(),*key)!=normalizedSpellings.end()) {
+                    block();return answer;
+                }
+            }
+#endif
+            continue;
+        }
+        // Exact account/generation/cardinality were already checked.
+        // Limit the secondary evidence query and fail closed.
+        if(possible.size()==16){block();return answer;}
+        possible.push_back(&task);
+        if(std::find(fullTitles.begin(),fullTitles.end(),task.title)==fullTitles.end())
+            fullTitles.push_back(task.title);
+    }
+
+    // Inactive/superseded titles may not appear in the trusted current packet.
+    // Query only the current account's registered bindings and immutable rework
+    // title history, with a suffix/length/leading-digit prefilter. The limit is
+    // applied AFTER this conservative superset filter; 17 means fail closed
+    // even if some are later ruled out by the exact UTF-8 grammar. Never reveal
+    // hidden title/ID, and never turn a historical spelling into a candidate.
+    try {
+        std::string ownSql="WITH requested(value) AS (VALUES ";
+        for(auto spelling:storedSpellings) {
+            (void)spelling;ownSql+="(?),";
+        }
+        ownSql.back()=')';
+        ownSql+=R"sql(
+            , owned(title,task,revision,historical,available,intake_alias) AS (
+                SELECT title,task_id,revision,0,available,source_intake_alias
+                FROM original_site_bindings WHERE account_username COLLATE BINARY=?
+                UNION ALL
+                SELECT title,task_id,revision,1,0,''
+                FROM original_site_reworks WHERE account COLLATE BINARY=?
+            )
+            SELECT title,task,revision,historical,available,intake_alias FROM owned
+            WHERE (unicode(substr(title,1,1)) BETWEEN 48 AND 57
+                   OR unicode(substr(title,1,1)) BETWEEN 65296 AND 65305)
+              AND EXISTS (SELECT 1 FROM requested
+                          WHERE length(title)-length(value) BETWEEN 2 AND 5
+                            AND substr(title,-length(value)) COLLATE BINARY=value)
+            LIMIT 17)sql";
+        Statement own(db,ownSql);
+        int parameter=0;
+        for(auto spelling:storedSpellings)own.bind(++parameter,spelling);
+        own.bind(++parameter,current.account);
+        own.bind(++parameter,current.account);
+        std::size_t encountered=0;
+        while(own.next()) {
+            if(++encountered>16){block();return answer;}
+            const auto title=own.text(0);
+            const auto suffix=possibleOrdinalRemainder(title);
+            if(!suffix||std::find(storedSpellings.begin(),storedSpellings.end(),*suffix)==storedSpellings.end())
+                continue;
+            if(own.integer(3)!=0||own.integer(4)!=1) {
+                block();return answer; // immutable history or unavailable binding
+            }
+            const auto taskId=own.text(1),revision=own.text(2),alias=own.text(5);
+            if(std::none_of(possible.begin(),possible.end(),[&](const auto* o) {
+                return o->task==taskId&&o->title==title&&o->revision==revision;
+            }) || alias!=*suffix || !provenAliases.emplace(taskId,alias).second) {
+                block();return answer; // current exact intake alias required; copy/local alias not proof
+            }
+        }
+    } catch(const std::runtime_error&) {
+        return std::nullopt; // missing history/schema/proof never widens selection
+    }
+
+#ifdef _WIN32
+    // History-only normalized risk. The exact fast path above remains; SQL
+    // cannot implement the verified ICU NFKC/casefold/space rules, so only use
+    // SQL for a conservative, account-indexed *shape* prefilter. In particular,
+    // no ASCII-only lower/LIKE or guessed canonical alias. A title whose
+    // explicit ASCII/fullwidth ordinal marker is followed by repeated spaces
+    // is still a possible risk. A purely normalized match blocks, never adds.
+    // Skip entirely when no file-write candidate is left. No data from other
+    // accounts; no results exposed except the generic blocked indication.
+    if(std::any_of(answer->bindings.begin(),answer->bindings.end(),[](const auto& b){
+           return b.id.localReworkRound==1&&b.remoteRound==1;
+       })) {
+        try {
+            // Avoid repeated linear scan of current packet; its normalized
+            // titles were already examined. Available raw titles not proven
+            // by that packet, unavailable rows and immutable history remain.
+            std::unordered_map<std::string_view,const CopiedSiteTaskIdentity*> currentTasks;
+            for(const auto& task:observed)currentTasks.emplace(task.task,&task);
+            Statement hidden(db,R"sql(
+                WITH owned(title,task,revision,historical,available) AS (
+                    SELECT title,task_id,revision,0,available FROM original_site_bindings
+                        WHERE account_username COLLATE BINARY=?
+                    UNION ALL
+                    SELECT title,task_id,revision,1,0 FROM original_site_reworks
+                        WHERE account COLLATE BINARY=?
+                )
+                SELECT title,task,revision,historical,available FROM owned
+                WHERE (unicode(substr(title,1,1)) BETWEEN 48 AND 57
+                       OR unicode(substr(title,1,1)) BETWEEN 65296 AND 65305)
+                  AND (instr(title,'.') BETWEEN 2 AND 4 OR instr(title,'．') BETWEEN 2 AND 4
+                       OR instr(title,'、') BETWEEN 2 AND 4 OR instr(title,')') BETWEEN 2 AND 4
+                       OR instr(title,'）') BETWEEN 2 AND 4)
+                LIMIT 100001)sql");
+            hidden.bind(1,current.account);hidden.bind(2,current.account);
+            std::size_t examined=0;
+            while(hidden.next()) {
+                // Scope only, after shape prefilter. This is a conservative
+                // resource ceiling beyond ordinary account sizes, not the
+                // exact 17 possible-candidate cap or a 1k normal-account cutoff.
+                // If reached, do not choose from an incomplete history. The
+                // production indexed normalization path is still a later gate.
+                if(++examined>100000){block();return answer;}
+                const auto title=hidden.text(0),task=hidden.text(1),revision=hidden.text(2);
+                const auto it=currentTasks.find(task);
+                if(hidden.integer(3)==0&&hidden.integer(4)==1&&it!=currentTasks.end()&&
+                   it->second->title==title&&it->second->revision==revision)continue;
+                const auto loose=possibleOrdinalRemainder(title,true);
+                if(!loose)continue;
+                if(!normalizedReady) {
+                    for(auto spelling:storedSpellings) {
+                        const auto key=memo->compare(spelling);
+                        if(!key){block();return answer;}
+                        normalizedSpellings.push_back(*key);
+                    }
+                    normalizedReady=true;
+                }
+                const auto key=memo->compare(*loose);
+                if(!key||std::find(normalizedSpellings.begin(),normalizedSpellings.end(),*key)!=normalizedSpellings.end()) {
+                    block();return answer;
+                }
+            }
+        } catch(const std::runtime_error&) {return std::nullopt;}
+    }
+#endif
+    if(possible.empty())return answer;
+    // Both projections query the same worker-owned private SQLite snapshot.
+    // Reuse the actual existing raw-universe/canonical/availability/round checks;
+    // do not trust a guessed ID, the packet title, batch label, or foreign row.
+    const auto full=exactIntakeReviewOn(db,editable,current,observationGeneration,observed,fullTitles);
+    if(!full)return std::nullopt;
+    for(const auto* task:possible) {
+        const auto found=std::find_if(full->bindings.begin(),full->bindings.end(),
+            [task](const auto& b){return sameObservedBinding(*task,b);});
+        if(found==full->bindings.end()||
+           std::count_if(full->bindings.begin(),full->bindings.end(),
+                         [task](const auto& b){return sameObservedBinding(*task,b);})!=1) {
+            // Stale or unverified potential title cannot favor an exact namesake.
+            block();return answer;
+        }
+        const auto alias=provenAliases.find(found->task);
+        if(found->id.localReworkRound!=1||found->remoteRound!=1||alias==provenAliases.end()||
+           std::none_of(answer->bindings.begin(),answer->bindings.end(),
+                        [&found](const auto& b){return sameIntakeBinding(*found,b);})) {
+            // Evidence only blocks. Never mint an alias, candidate, or write target.
+            block();return answer;
+        }
+        answer->ordinalAliases.emplace_back(found->id,alias->second);
+    }
+    // All potential titles already have real matching stored-spelling evidence.
+    // Preserve the original candidate set and require a deliberate manual choice.
+    answer->needsDisambiguation=true;
+    return answer;
+} catch(const std::runtime_error&) { return std::nullopt; }
+} // namespace
+
+std::optional<IntakeReviewProjection> ProjectStore::projectFileIntakeReview(
+        const SiteBoardScope& current,std::uint64_t generation,
+        std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> spellings,
+        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) const {
+    return fileIntakeReviewOn(connection_.get(),canEdit(),current,generation,observed,spellings,completePacket,memo);
+}
+std::optional<IntakeReviewProjection> projectFileIntakeReviewInTransaction(
+    sqlite3* db,const SiteBoardScope& current,std::uint64_t generation,std::int64_t serial,
+    std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> spellings,
+    std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) try {
+    if(!db||sqlite3_get_autocommit(db)||generation==0||serial<1||completePacket.empty())return std::nullopt;
+    Statement marker(db,R"sql(
+        SELECT root FROM wb_cpp_intake_fixture_scope WHERE singleton=1 AND kind='anonymous-copy-redrop-v2'
+        AND account COLLATE BINARY=? AND generation=? AND serial=? AND complete=1)sql");
+    marker.bind(1,current.account);marker.bind(2,static_cast<std::int64_t>(generation));marker.bind(3,serial);
+    if(!marker.next())return std::nullopt;
+    auto root=std::filesystem::u8path(marker.text(0));root.make_preferred();
+    const auto* name=sqlite3_db_filename(db,"main");
+    if(marker.next()||!name||!*name||!root.is_absolute()||root!=root.lexically_normal()||
+       !root.filename().string().starts_with("cpp-intake-fixture-"))return std::nullopt;
+    auto actual=std::filesystem::u8path(name);actual.make_preferred();
+    if(actual!=root/"fixture.sqlite")return std::nullopt;
+    return fileIntakeReviewOn(db,true,current,generation,observed,spellings,completePacket,memo);
+} catch(...) {return std::nullopt;}
 
 std::optional<ProjectNamePreview> ProjectStore::previewNormalizedProjectName(
     std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope) const {

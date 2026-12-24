@@ -42,6 +42,8 @@ struct OrdinaryStageRequest {
     // Fresh, durable operation ID supplied by the coordinator, exactly 32 lower-hex.
     std::string operationId;
     std::optional<OrdinarySourceFingerprint> approvedSource;
+    // Anonymous reviewed-file coordinator only, opaque SHA-256 of scope + match evidence.
+    std::string reviewFenceKey;
 };
 using OrdinaryScopeCheck = std::function<bool(const OrdinaryStageRequest&)>;
 enum class OrdinaryStageResult {

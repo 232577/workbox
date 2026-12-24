@@ -1,6 +1,8 @@
 #include "anonymous_word_drop_widget.hpp"
 #include "project_store.hpp"
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QByteArrayView>
 #include <QEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -32,6 +34,7 @@ bool anonymousQtDropTestLoseReadback() noexcept;
 // readback. Test creates real conflicting SQLite registration facts.
 void anonymousWordBoardTestBeforeSnapshot(std::int64_t project) noexcept;
 void anonymousWordBoardTestSnapshotRead(std::stop_token) noexcept;
+bool anonymousWordBoardTestHoldGuiReceipt(std::int64_t project,QWidget* context,std::function<void()> deliver);
 #endif
 namespace {
 namespace fs=std::filesystem;
@@ -66,9 +69,11 @@ bool validPacket(const AnonymousDropScope& s) {
 struct PacketViews {
     std::vector<std::string_view> ids;
     std::vector<CopiedSiteTaskIdentity> observed;
+    std::vector<IntakeReviewBinding> fullBindings;
     SiteBoardScope scope{};
     explicit PacketViews(const AnonymousDropScope& s) {
-        for (const auto& t:s.tasks) { ids.push_back(t.task); observed.push_back({t.account,t.task,t.title,t.revision}); }
+        for (const auto& t:s.tasks) { ids.push_back(t.task); observed.push_back({t.account,t.task,t.title,t.revision});
+            fullBindings.push_back({{t.projectId,t.localRound},t.account,t.task,t.title,t.revision,t.remoteRound}); }
         scope={s.tasks.front().account,s.complete,ids,static_cast<std::uint64_t>(s.tasks.front().sessionGeneration)};
     }
 };
@@ -98,12 +103,13 @@ bool fixtureTree(const fs::path& root) {
 
 struct Db {
     sqlite3* db{};
-    Db(const fs::path& root,bool write) {
-        if (!fixtureTree(root)) return;
+    Db(const fs::path& root,bool write,bool ackConnection=false) {
+        if (!fixtureTree(root)||(ackConnection&&!sqlite3_threadsafe())) return;
         const auto path=utf8(root/"fixture.sqlite");
         const auto rc=sqlite3_open_v2(path.c_str(),&db,
-            (write?SQLITE_OPEN_READWRITE:SQLITE_OPEN_READONLY)|SQLITE_OPEN_PRIVATECACHE,nullptr);
-        if (rc!=SQLITE_OK) { if(db)sqlite3_close(db);db=nullptr;return; }
+            (write?SQLITE_OPEN_READWRITE:SQLITE_OPEN_READONLY)|SQLITE_OPEN_PRIVATECACHE|
+            (ackConnection?SQLITE_OPEN_FULLMUTEX:0),nullptr);
+        if (rc!=SQLITE_OK || (ackConnection&&sqlite3_busy_timeout(db,0)!=SQLITE_OK)) { if(db)sqlite3_close(db);db=nullptr;return; }
         if (write && sqlite3_exec(db,"PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL",nullptr,nullptr,nullptr)!=SQLITE_OK) {
             sqlite3_close(db);db=nullptr;
         }
@@ -126,6 +132,19 @@ struct Db {
         return sqlite3_step(q.get())==SQLITE_ROW && sqlite3_step(q.get())==SQLITE_DONE;
     }
 };
+// The value is meaningful only on this very same connection; do not
+// compare tokens between connections or carry them across process restart.
+std::optional<std::int64_t> dataVersion(sqlite3* db) {
+    if(!db)return std::nullopt;
+    sqlite3_stmt* raw=nullptr;
+    const auto rc=sqlite3_prepare_v2(db,"PRAGMA data_version",-1,&raw,nullptr);
+    std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> q(raw,sqlite3_finalize);
+    if(rc!=SQLITE_OK||sqlite3_step(q.get())!=SQLITE_ROW||
+       sqlite3_column_type(q.get(),0)!=SQLITE_INTEGER)return std::nullopt;
+    const auto version=sqlite3_column_int64(q.get(),0);
+    if(version<1||sqlite3_step(q.get())!=SQLITE_DONE)return std::nullopt;
+    return version;
+}
 std::vector<std::string> spellings(const fs::path& source) {
     const auto stem=QString::fromStdWString(source.stem().wstring());
     std::vector<std::string> names{utf8(stem)};
@@ -139,19 +158,65 @@ std::vector<std::string> spellings(const fs::path& source) {
     }
     return names;
 }
+// Private digest of the entire immutable anonymous scope and the exact
+// current picker evidence. No raw hidden foreign title or ID is exported.
+std::string fileReviewKey(const AnonymousDropScope& scope,std::span<const std::string_view> names,
+                          const IntakeReviewProjection& projection) {
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    auto add=[&](std::string_view v){
+        const auto len=std::to_string(v.size())+":";
+        hash.addData(QByteArrayView(len.data(),static_cast<qsizetype>(len.size())));
+        hash.addData(QByteArrayView(v.data(),static_cast<qsizetype>(v.size())));
+    };
+    auto number=[&](auto v){add(std::to_string(v));};
+    add("anonymous-file-picker-v1");number(scope.complete);number(scope.tasks.size());
+    for(const auto& b:scope.tasks) {
+        number(b.projectId);add(b.account);add(b.task);add(b.title);add(b.revision);
+        number(b.sessionGeneration);number(b.observationSerial);number(b.remoteRound);number(b.localRound);
+    }
+    number(names.size());for(auto name:names)add(name);
+    number(projection.needsDisambiguation);number(projection.ordinalNeedsProof);
+    number(projection.bindings.size());for(const auto& b:projection.bindings){
+        number(b.id.projectId);number(b.id.localReworkRound);
+        add(b.account);add(b.task);add(b.title);add(b.revision);number(b.remoteRound);
+    }
+    number(projection.ordinalAliases.size());for(const auto& [id,alias]:projection.ordinalAliases){
+        number(id.projectId);number(id.localReworkRound);add(alias);
+    }
+    return hash.result().toHex().toStdString();
+}
+AnonymousFileReviewCheck reviewCheck(AnonymousDropScope s,fs::path source,std::shared_ptr<OrdinalRiskCache> memo) {
+    return [s=std::move(s),source=std::move(source),memo=std::move(memo)](sqlite3* db,const AnonymousIntakeChoice& selected,const OrdinaryStageRequest& req){
+        if(req.source!=source||req.reviewFenceKey.empty()||!validPacket(s))return false;
+        const PacketViews packet(s);const auto names=spellings(source);
+        std::vector<std::string_view> views;for(const auto& n:names)views.push_back(n);
+        const auto found=projectFileIntakeReviewInTransaction(db,packet.scope,
+            s.tasks.front().sessionGeneration,s.tasks.front().observationSerial,packet.observed,views,packet.fullBindings,memo.get());
+        if(!found||found->ordinalNeedsProof||fileReviewKey(s,views,*found)!=req.reviewFenceKey)return false;
+        return std::any_of(found->bindings.begin(),found->bindings.end(),[&](const auto& b){
+            return b.id.projectId==selected.projectId&&b.id.localReworkRound==selected.localRound&&
+                b.account==selected.account&&b.task==selected.task&&b.title==selected.title&&
+                b.revision==selected.revision&&b.remoteRound==selected.remoteRound&&
+                b.remoteRound==1&&b.id.localReworkRound==1;
+        });
+    };
+}
 struct Review {
     bool valid{},ambiguous{};
     std::vector<AnonymousIntakeChoice> candidates;
     std::optional<OrdinarySourceFingerprint> source;
+    bool ordinalNeedsProof{};
+    std::string fenceKey;
 };
 bool sameReview(const Review& a,const Review& b) {
-    return a.valid && b.valid && a.ambiguous==b.ambiguous && a.source && a.source==b.source &&
+    return a.valid && b.valid && !a.ordinalNeedsProof && !b.ordinalNeedsProof &&
+        a.ambiguous==b.ambiguous && !a.fenceKey.empty() && a.fenceKey==b.fenceKey && a.source && a.source==b.source &&
         a.candidates.size()==b.candidates.size() &&
         std::equal(a.candidates.begin(),a.candidates.end(),b.candidates.begin(),sameChoice);
 }
 bool completeBoardSnapshot(const ProjectStore&,const AnonymousDropScope&);
 Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& source,
-              std::stop_token stop,bool requireCompleteBoard=false) try {
+              std::stop_token stop,bool requireCompleteBoard=false,OrdinalRiskCache* memo=nullptr) try {
     if(stop.stop_requested()) return {};
     { Db marker(root,false); if(!marker.marker(root,s)) return {}; }
     // Read only basic attributes here. The actual fingerprint and receipt
@@ -167,10 +232,13 @@ Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& s
     for(const auto& n:names)views.push_back(n);
     ProjectStore store(root/"fixture.sqlite");
     if(requireCompleteBoard && !completeBoardSnapshot(store,s))return {};
-    auto projected=store.projectIntakeReview(packet.scope,
-        static_cast<std::uint64_t>(s.tasks.front().sessionGeneration),packet.observed,views);
+    auto projected=store.projectFileIntakeReview(packet.scope,
+        static_cast<std::uint64_t>(s.tasks.front().sessionGeneration),packet.observed,views,packet.fullBindings,memo);
     if (!projected || stop.stop_requested()) return {};
     Review result{true,projected->needsDisambiguation,{},{}};
+    result.ordinalNeedsProof=projected->ordinalNeedsProof;
+    if(result.ordinalNeedsProof)return result; // no candidate, hash, or write target
+    result.fenceKey=fileReviewKey(s,views,*projected);
     if(projected->bindings.size()!=projected->visible.size())return {};
     for(std::size_t index=0;index<projected->visible.size();++index) {
         const auto& id=projected->visible[index];
@@ -245,9 +313,13 @@ struct Work {
     // delivery; do not retain a default-stream lease in the UI indefinitely.
     std::shared_ptr<VerifiedOrdinaryWord> heldPayload;
     std::unique_ptr<ProjectStore> verifiedBoard;
+    // Worker owns this FULLMUTEX/no-wait connection until finished, then
+    // hands it exclusively to GUI. No active txn/statement across handoff.
+    std::unique_ptr<Db> ackDb;
+    std::optional<std::int64_t> ackVersion;
 };
 void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,const AnonymousIntakeChoice& selected,
-               std::stop_token stop,bool requireCompleteBoard)
+               std::stop_token stop,bool requireCompleteBoard,const std::shared_ptr<OrdinalRiskCache>& memo)
 {
     if(!result.request || (result.receipt.state!=DurableIntakeState::committed &&
         result.receipt.state!=DurableIntakeState::replayed_receipt))return;
@@ -265,7 +337,13 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
     if(!proof)return;
     result.payloadVerified=result.heldPayload->matches(*proof);
     if(!result.payloadVerified || stop.stop_requested())return;
-    { Db marker(root,false); if(!marker.marker(root,s))return; }
+    // Start the SAME dedicated observer before constructing the whole board
+    // snapshot. A disjoint receipt may commit/ACK while this read is paused.
+    // Capturing the token after the private copy would bless that stale board.
+    auto ack=std::make_unique<Db>(root,true,true);
+    if(!ack->db||!ack->marker(root,s))return;
+    const auto before=dataVersion(ack->db);
+    if(!before)return;
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
     if(requireCompleteBoard)anonymousWordBoardTestBeforeSnapshot(selected.projectId);
 #endif
@@ -273,6 +351,11 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
     auto board=requireCompleteBoard?readAnonymousWordBoardSnapshot(root,s,stop):
         std::make_unique<ProjectStore>(root/"fixture.sqlite");
     if(!board)return;
+    const auto names=spellings(result.request->source);std::vector<std::string_view> views;
+    for(const auto& name:names)views.push_back(name);
+    const auto fenced=board->projectFileIntakeReview(packet.scope,s.tasks.front().sessionGeneration,
+                                                     packet.observed,views,packet.fullBindings,memo.get());
+    if(!fenced||fenced->ordinalNeedsProof||fileReviewKey(s,views,*fenced)!=result.request->reviewFenceKey)return;
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
     if(requireCompleteBoard && !board->verifiesAnonymousWordReceipt(
         selected,*result.request,result.receipt,*proof))return;
@@ -292,26 +375,47 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
         materials.files.front().bytes==result.request->bytes;
     result.payloadVerified=result.heldPayload->matches(*proof);
     result.boardReadBack=result.boardReadBack && result.payloadVerified && !stop.stop_requested();
-    if(result.boardReadBack)result.verifiedBoard=std::move(board);
+    if(!result.boardReadBack)return;
+    // Reconfirm current live receipt and exact review proof on the observer
+    // opened BEFORE taking the private board snapshot. The same token brackets
+    // the whole board copy, readback lookup transaction and later GUI ACK.
+    // An intervening disjoint DB commit fails here before adopting a stale
+    // board (do NOT hide a newer already acknowledged board).
+    if(dataVersion(ack->db)!=before||!ack->marker(root,s)){
+        result.boardReadBack=false;return;
+    }
+    const auto actual=lookupAnonymousRegisteredWord(ack->db,selected,*result.request,
+                                                     reviewCheck(s,result.request->source,memo));
+    const auto after=dataVersion(ack->db);
+    if(!before||after!=before||!sqlite3_get_autocommit(ack->db)||actual.connectionMustClose||
+       actual.state!=DurableIntakeState::replayed_receipt||actual.kind!=result.receipt.kind||
+       actual.workFileId!=result.receipt.workFileId||actual.intakeEventId!=result.receipt.intakeEventId||
+       !result.heldPayload->matches(*proof)||stop.stop_requested()) {
+        result.boardReadBack=false;return;
+    }
+    result.ackVersion=after;
+    result.ackDb=std::move(ack);
+    result.verifiedBoard=std::move(board);
 }
 
 Work receive(const fs::path& root,const AnonymousDropScope& s,const fs::path& src,
              const AnonymousIntakeChoice& selected,const Review& approved,const std::string& op,std::stop_token stop,bool requireCompleteBoard) {
     Work result;
     try {
-        const auto fresh=review(root,s,src,stop,requireCompleteBoard);
+        const auto memo=std::make_shared<OrdinalRiskCache>();
+        const auto fresh=review(root,s,src,stop,requireCompleteBoard,memo.get());
         if(stop.stop_requested())return result;
         if(!sameReview(approved,fresh) || !std::any_of(fresh.candidates.begin(),fresh.candidates.end(),
             [&](const auto& c){return sameChoice(c,selected);})) {
             result.reviewChanged=true; return result;
         }
         OrdinaryStageRequest req{src,root/"work"/("WB-"+std::to_string(selected.projectId)),
-                                 approved.source->bytes,approved.source->sha256,op,approved.source};
+                                 approved.source->bytes,approved.source->sha256,op,approved.source,approved.fenceKey};
         {
             Db db(root,true);
             if(!db.marker(root,s)||stop.stop_requested())return result;
             result.request=req;
-            result.receipt=intakeAnonymousRegisteredWord(db.db,selected,req,stop);
+            result.receipt=intakeAnonymousRegisteredWord(db.db,selected,req,stop,reviewCheck(s,src,memo));
         }
 #ifdef WORKBOX_ANON_QT_DROP_TEST
         // Failure injection: actual durable commit succeeded, presentation
@@ -319,7 +423,7 @@ Work receive(const fs::path& root,const AnonymousDropScope& s,const fs::path& sr
         if(result.receipt.state==DurableIntakeState::committed && anonymousQtDropTestLoseReadback())
             return result;
 #endif
-        readBoard(result,root,s,selected,stop,requireCompleteBoard);
+        readBoard(result,root,s,selected,stop,requireCompleteBoard,memo);
     } catch(...) {}
     return result;
 }
@@ -329,17 +433,19 @@ Work queryExisting(const fs::path& root,const AnonymousDropWorkers::Pending& old
     Work result;result.request=old.request;
     try {
         if(stop.stop_requested())return result;
-        const auto fresh=review(root,old.scope,source,stop,requireCompleteBoard);
+        const auto memo=std::make_shared<OrdinalRiskCache>();
+        const auto fresh=review(root,old.scope,source,stop,requireCompleteBoard,memo.get());
         if(stop.stop_requested())return result;
-        if(source!=old.request.source || approved.source!=old.request.approvedSource || !sameReview(approved,fresh)) {
+        if(source!=old.request.source || approved.source!=old.request.approvedSource ||
+           approved.fenceKey!=old.request.reviewFenceKey || !sameReview(approved,fresh)) {
             result.reviewChanged=true;return result;
         }
         {
             Db db(root,true);
             if(stop.stop_requested()||!db.marker(root,old.scope))return result;
-            result.receipt=lookupAnonymousRegisteredWord(db.db,old.selected,old.request);
+            result.receipt=lookupAnonymousRegisteredWord(db.db,old.selected,old.request,reviewCheck(old.scope,source,memo));
         }
-        readBoard(result,root,old.scope,old.selected,stop,requireCompleteBoard);
+        readBoard(result,root,old.scope,old.selected,stop,requireCompleteBoard,memo);
     } catch(...) {}
     return result;
 }
@@ -350,6 +456,24 @@ bool validAnonymousDropScope(const AnonymousDropScope& s){return validPacket(s);
 bool validAnonymousWordFixture(const fs::path& root,const AnonymousDropScope& s) try {
     const Db db(root,false);return db.marker(root,s);
 } catch(...) {return false;}
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+std::function<bool()> beginAnonymousWordBoardObservation(
+    const fs::path& root,const AnonymousDropScope& scope) try {
+    auto observer=std::make_shared<Db>(root,false,true); // read-only; no busy wait
+    if(!observer->db||!observer->marker(root,scope))return {};
+    const auto before=dataVersion(observer->db);
+    if(!before)return {};
+    auto check=[observer,root,scope,before]() noexcept {
+        try {
+            return sqlite3_get_autocommit(observer->db)&&
+                dataVersion(observer->db)==before&&observer->marker(root,scope)&&
+                dataVersion(observer->db)==before;
+        }catch(...){return false;}
+    };
+    if(!check())return {};
+    return check;
+} catch(...) {return {};}
+#endif
 std::unique_ptr<ProjectStore> readAnonymousWordBoardSnapshot(
     const fs::path& root,const AnonymousDropScope& s,std::stop_token stop) try {
     if(stop.stop_requested()||!validAnonymousWordFixture(root,s))return {};
@@ -482,7 +606,7 @@ void AnonymousWordDropWidget::receiveDrop(QDropEvent& incoming) {
     auto* event=&incoming;
     if (busy()) { event->ignore(); return; }
     const auto src=sourceForMime(event->mimeData(),event->possibleActions()); const auto s=currentScope();
-    visibleReceipt_.reset(); approvedSource_.reset(); proposedScope_.reset(); candidates_.clear();
+    visibleReceipt_.reset(); approvedSource_.reset(); approvedReviewFence_.clear();proposedScope_.reset(); candidates_.clear();
     if (!src || !s) {
         event->ignore();setPhase(AnonymousDropPhase::refused,QStringLiteral("未收件：仅支持当前范围的单份本地 Word"));
         return;
@@ -500,11 +624,16 @@ void AnonymousWordDropWidget::receiveDrop(QDropEvent& incoming) {
         stop_.reset();
         if(stop->stop_requested()){setPhase(AnonymousDropPhase::cancelled,QStringLiteral("已取消，未收件"));return;}
         const auto now=currentScope();
+        if(now && samePacket(*now,scope) && result->ordinalNeedsProof) {
+            setPhase(AnonymousDropPhase::refused,
+                QStringLiteral("未收件：项目名前的编号待核对，请确认原站项目或别名后重试"));
+            return;
+        }
         if(!now || !samePacket(*now,scope) || !result->valid || result->candidates.empty()) {
             setPhase(AnonymousDropPhase::refused,QStringLiteral("没有可确认的当前项目，请刷新任务后再试"));return;
         }
         candidates_=result->candidates;
-        approvedSource_=result->source;approvedAmbiguous_=result->ambiguous;
+        approvedSource_=result->source;approvedAmbiguous_=result->ambiguous;approvedReviewFence_=result->fenceKey;
         candidateList_->clear();
         for(const auto& c:candidates_) candidateList_->addItem(
             QString::fromUtf8(c.title.c_str())+QStringLiteral("  [项目 %1]").arg(c.projectId));
@@ -525,7 +654,8 @@ void AnonymousWordDropWidget::selectCurrent() {
     }
     const auto choice=candidates_[row]; const auto source=source_;
     if(!approvedSource_) {setPhase(AnonymousDropPhase::refused,QStringLiteral("源文件未核验，请重新拖放"));return;}
-    const Review approval{true,approvedAmbiguous_,candidates_,approvedSource_};
+    if(approvedReviewFence_.empty()){setPhase(AnonymousDropPhase::refused,QStringLiteral("未核验收件范围"));return;}
+    const Review approval{true,approvedAmbiguous_,candidates_,approvedSource_,false,approvedReviewFence_};
     if(workers_.hasActive(choice.projectId)) {
         setPhase(AnonymousDropPhase::pending,QStringLiteral("此项目仍有后台工作，未重复提交"));return;
     }
@@ -533,7 +663,8 @@ void AnonymousWordDropWidget::selectCurrent() {
     if(old && (!sameChoice(old->selected,choice) || !samePacket(old->scope,*now))) {
         setPhase(AnonymousDropPhase::pending,QStringLiteral("此项目有旧范围的待核对收件，请先恢复；未重复提交"));return;
     }
-    if(old && (old->request.source!=source || old->request.approvedSource!=approval.source)) {
+    if(old && (old->request.source!=source || old->request.approvedSource!=approval.source ||
+               old->request.reviewFenceKey!=approval.fenceKey)) {
         setPhase(AnonymousDropPhase::pending,QStringLiteral("本次拖入的文件与待核对原请求不同，未接收新文件"));return;
     }
     // Never mint a new opId for an unresolved project in this host lifetime.
@@ -553,7 +684,7 @@ void AnonymousWordDropWidget::selectCurrent() {
         }catch(...){}
     },stop,choice.projectId);
     if(!thread){stop_.reset();setPhase(AnonymousDropPhase::refused,QStringLiteral("后台任务不可用"));return;}
-    connect(thread,&QThread::finished,this,[this,result,scope=*now,choice,stop,op,checking]{
+    auto deliver=[this,result,scope=*now,choice,stop,op,checking]{
         stop_.reset(); visibleReceipt_.reset();
         const auto now=currentScope();
         if(!now || !samePacket(*now,scope)) {
@@ -562,6 +693,16 @@ void AnonymousWordDropWidget::selectCurrent() {
         const auto& r=result->receipt;
         if((r.state==DurableIntakeState::committed || r.state==DurableIntakeState::replayed_receipt) &&
             result->boardReadBack && r.kind!=IntakeReceiptKind::none) {
+            // A completed worker result may wait in the GUI event queue
+            // while another controller ACKs a disjoint project. Refuse the
+            // old result BEFORE adoption; its invalidator must not clear
+            // a newer already-authorized visible board.
+            const auto* observer=result->ackDb.get();
+            if(!observer||!observer->db||!result->ackVersion||
+               !sqlite3_get_autocommit(observer->db)||
+               dataVersion(observer->db)!=result->ackVersion) {
+                setPhase(AnonymousDropPhase::pending,QStringLiteral("收件已登记，当前视图有更新；请核对原回执，勿重复提交"));return;
+            }
             // A registered receipt is not enough for a real-board success.
             // The adopter receives the exact already-validated worker snapshot,
             // on the GUI thread, with the target lease still held. No new
@@ -574,21 +715,62 @@ void AnonymousWordDropWidget::selectCurrent() {
                        !boardAdopter_(scope,choice,*result->request,r,std::move(*result->verifiedBoard),
                                       *result->heldPayload,*proof) ||
                        !result->heldPayload->matches(*proof)) {
-                        if(boardInvalidator_)boardInvalidator_(scope);
+                        if(boardInvalidator_)boardInvalidator_(scope,false);
                         setPhase(AnonymousDropPhase::pending,QStringLiteral("收件已登记，原看板尚未核对；请勿重复提交"));return;
                     }
                 } catch(...) {
-                    if(boardInvalidator_) {try{boardInvalidator_(scope);}catch(...){}}
+                    if(boardInvalidator_) {try{boardInvalidator_(scope,false);}catch(...){}}
                     setPhase(AnonymousDropPhase::pending,QStringLiteral("收件已登记，原看板尚未核对；请勿重复提交"));return;
                 }
             }
             const auto after=currentScope();
             if(!after||!samePacket(*after,scope)){
-                if(boardInvalidator_) {try{boardInvalidator_(scope);}catch(...){}}
+                if(boardInvalidator_) {try{boardInvalidator_(scope,false);}catch(...){}}
                 setPhase(AnonymousDropPhase::pending,QStringLiteral("任务范围已变化，请刷新核对收件结果"));return;
             }
-            visibleReceipt_=r;
-            workers_.acknowledge(op);
+            // Rendered snapshot is not yet acknowledged. A second connection
+            // may have committed another task/alias mutation during modelReset.
+            // Try a short no-wait writer fence on the same worker-validated
+            // connection; data_version changes for commits on other connections.
+            // No full DB copy/hash, worker join, or UI/modal callback while held.
+            const auto prior=workers_.pendingFor(choice.projectId);
+            bool acknowledged=false,released=false;
+            auto* ack=result->ackDb?result->ackDb->db:nullptr;
+            if(ack&&result->ackVersion&&prior&&result->request&&samePacket(prior->scope,scope)&&
+               sameChoice(prior->selected,choice)&&prior->request.operationId==op&&
+               prior->request.source==result->request->source&&prior->request.directory==result->request->directory&&
+               prior->request.bytes==result->request->bytes&&prior->request.sha256==result->request->sha256&&
+               prior->request.approvedSource==result->request->approvedSource&&
+               prior->request.reviewFenceKey==result->request->reviewFenceKey&&
+               prior->receipt.kind==r.kind&&prior->receipt.state==r.state&&!prior->receipt.connectionMustClose&&
+               prior->receipt.workFileId==r.workFileId&&prior->receipt.intakeEventId==r.intakeEventId&&
+               sqlite3_get_autocommit(ack)&&sqlite3_exec(ack,"BEGIN IMMEDIATE",nullptr,nullptr,nullptr)==SQLITE_OK) {
+                try {
+                    const auto proof=result->heldPayload?result->heldPayload->fingerprint():std::nullopt;
+                    const auto live=currentScope();
+                    if(dataVersion(ack)==result->ackVersion&&result->ackDb->marker(root_,scope)&&
+                       live&&samePacket(*live,scope)&&proof&&result->heldPayload->matches(*proof)) {
+                        // Linearization point. Only private in-memory ACK, no Qt
+                        // status signals and no writes to the source/fixture DB.
+                        visibleReceipt_=r;
+                        workers_.acknowledge(op);
+                        acknowledged=true;
+                    }
+                }catch(...){}
+                released=sqlite3_exec(ack,"ROLLBACK",nullptr,nullptr,nullptr)==SQLITE_OK&&
+                         sqlite3_get_autocommit(ack);
+            }
+            // Discard the connection even if the read-only lock release failed.
+            // If the provisional ACK happened but release is uncertain, restore
+            // exact pending evidence before any user-visible success.
+            result->ackDb.reset();result->ackVersion.reset();
+            if(!acknowledged||!released) {
+                visibleReceipt_.reset();
+                if(acknowledged&&prior)workers_.remember(*prior);
+                if(boardInvalidator_){try{boardInvalidator_(scope,true);}catch(...){}}
+                setPhase(AnonymousDropPhase::pending,QStringLiteral("收件已登记，确认时范围或数据库已变化，请核对原回执，勿重复提交"));
+                return;
+            }
             const auto kind=checking?QStringLiteral("原收件回执已核对"):
                 (r.kind==IntakeReceiptKind::duplicate?QStringLiteral("重复材料已识别"):QStringLiteral("收件成功"));
             setPhase(AnonymousDropPhase::completed,kind+QStringLiteral(" · 待交付 · 材料 %1 · 文件 %2 · 收件记录 %3")
@@ -607,6 +789,14 @@ void AnonymousWordDropWidget::selectCurrent() {
             setPhase(stop->stop_requested()?AnonymousDropPhase::cancelled:AnonymousDropPhase::refused,
                      QStringLiteral("未确认收件"));
         }
+    };
+    connect(thread,&QThread::finished,this,[this,choice,deliver=std::move(deliver)]() mutable {
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+        // Native test holds an already delivered finished signal before the
+        // controller's GUI callback; another real controller can ACK first.
+        if(anonymousWordBoardTestHoldGuiReceipt(choice.projectId,this,deliver))return;
+#endif
+        deliver();
     },Qt::QueuedConnection);
     setPhase(AnonymousDropPhase::writing,checking?QStringLiteral("正在核对原收件，不重复提交"):
             QStringLiteral("后台收件中，可继续操作界面"));
@@ -616,7 +806,7 @@ void AnonymousWordDropWidget::refreshTrustedScope()
 {
     const auto now=currentScope();
     if(!proposedScope_ || (now && samePacket(*now,*proposedScope_)))return;
-    visibleReceipt_.reset();candidates_.clear();candidateList_->clear();approvedSource_.reset();
+    visibleReceipt_.reset();candidates_.clear();candidateList_->clear();approvedSource_.reset();approvedReviewFence_.clear();
     if(phase_==AnonymousDropPhase::reviewing || phase_==AnonymousDropPhase::writing) {
         if(stop_)stop_->request_stop();
         cancel_->setEnabled(false);

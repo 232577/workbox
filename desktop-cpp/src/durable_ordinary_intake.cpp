@@ -102,6 +102,7 @@ bool suitable(const AnonymousIntakeChoice& c, const OrdinaryStageRequest& r)
         !c.title.empty() && !c.revision.empty() && r.bytes>0 && ext==".docx" &&
         lowerHex(r.sha256,64) && lowerHex(r.operationId,32) &&
         (!r.approvedSource || (r.approvedSource->bytes==r.bytes && r.approvedSource->sha256==r.sha256)) &&
+        (r.reviewFenceKey.empty()||lowerHex(r.reviewFenceKey,64)) &&
         r.operationId != std::string(32,'0') &&
         r.source.is_absolute() && r.directory.is_absolute() &&
         r.source==r.source.lexically_normal() && r.directory==r.directory.lexically_normal();
@@ -140,6 +141,7 @@ Paths paths(const AnonymousIntakeChoice& c, const OrdinaryStageRequest& r)
                   p.source,p.workspace,p.final,p.stage,std::to_string(r.bytes),r.sha256});
     if(r.approvedSource) p.key+=encode({"approved-source-v2",identityKey(r.approvedSource->identity),
                                       std::to_string(r.approvedSource->mtimeNs),identityKey(r.approvedSource->directoryIdentity)});
+    if(!r.reviewFenceKey.empty())p.key+=encode({"file-picker-fence-v1",r.reviewFenceKey});
     return p;
 }
 std::string identityKey(const OrdinaryFileIdentity& id)
@@ -353,19 +355,24 @@ WHERE o.op_id=? AND o.phase='committed' AND o.request_key=? AND o.evidence IS NO
 
 namespace {
 DurableIntakeReceipt intakeImpl(
-    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input,std::stop_token stop)
+    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input,std::stop_token stop,
+    const AnonymousFileReviewCheck& checkedReview)
 {
     OrdinaryStageRequest r=input; r.source.make_preferred(); r.directory.make_preferred();
     bool possibleReservation=false;
     try {
         if (!suitable(choice,r) || !enabledDb(db) || stop.stop_requested()) return {};
+        if(static_cast<bool>(checkedReview)!=!r.reviewFenceKey.empty())return {};
         const auto p=paths(choice,r);
+        const auto freshForReview=[&]{
+            return fresh(db,choice,r,p)&&(!checkedReview||checkedReview(db,choice,r));
+        };
         OrdinaryFileStage stage;
         OrdinaryExistingPair pair;
         Slot selected;
         {
             Transaction tx(db);
-            if (!fresh(db,choice,r,p)) return {};
+            if (!freshForReview()) return {};
             const auto seen=existing(db,choice,r,p);
             if (seen==Existing::mismatch) return {};
             if (seen==Existing::samePending) return {State::pending,0,0};
@@ -397,10 +404,10 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved')
         auto requestMatches=[&](const OrdinaryStageRequest& staged) {
             return staged.source==r.source && staged.directory==r.directory &&
                 staged.operationId==r.operationId && staged.bytes==r.bytes && staged.sha256==r.sha256 &&
-                staged.approvedSource==r.approvedSource;
+                staged.approvedSource==r.approvedSource&&staged.reviewFenceKey==r.reviewFenceKey;
         };
         auto current=[&](const char* phase) {
-            if (!fresh(db,choice,r,p) || existing(db,choice,r,p)!=Existing::samePending ||
+            if (!freshForReview() || existing(db,choice,r,p)!=Existing::samePending ||
                 selectSlot(db,choice,r,p)!=selected) return false;
             Query q(db,"SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE op_id=? AND request_key=? AND phase=? AND kind=? AND anchor_op_id=?");
             return q.bind(r.operationId,p.key,phase,selected.duplicate?"duplicate":"copied",selected.anchorOp).row();
@@ -482,14 +489,14 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='prepared',evidence=?,mtime_ns=?
             } else {
                 if (stage.publish(stop)!=OrdinaryStageResult::published) return pending;
                 // Successful rename is the cancellation boundary for first-copy.
-                if (!fresh(db,choice,r,p)) return pending;
+                if (!freshForReview()) return pending;
                 Query file(db,R"sql(
 INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns) VALUES(?,?,?,?,?,?,?)
 )sql");
                 file.bind(choice.projectId,p.source,p.final,p.filename,r.bytes,r.sha256,mtimeNs).done();
                 fileId=sqlite3_last_insert_rowid(db);
             }
-            if (!fresh(db,choice,r,p)) return pending;
+            if (!freshForReview()) return pending;
             Query event(db,R"sql(
 INSERT INTO file_intake_events(status,source_path,filename,target_path,project_id,project_name,
     basis,candidate_ids,manual,message,sha256,work_file_id)
@@ -514,7 +521,7 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=?,event_id=?
                 if (selected.duplicate) return pairProof && pair.matches(*pairProof) && !stop.stop_requested();
                 return intent && stage.recheckPublishedIntent(*intent)==OrdinaryStageResult::published;
             };
-            if (!fresh(db,choice,r,p) || !heldVerified()) return pending;
+            if (!freshForReview() || !heldVerified()) return pending;
             // Triggers can silently suppress/alter an INSERT or status UPDATE.
             // Validate exact metadata plus pending status before committing all rows.
             const auto checked=readReceipt(db,choice,r,p,State::committed);
@@ -522,14 +529,14 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=?,event_id=?
                 checked.intakeEventId!=eventId || checked.kind!=(selected.duplicate?IntakeReceiptKind::duplicate:IntakeReceiptKind::copied))
                 return pending;
             // One last held-handle ADS/identity/mtime check immediately before commit.
-            if (!heldVerified()) return pending;
+            if (!freshForReview() || !heldVerified()) return pending;
             tx.commit();
         }
         // Fresh readback of exactly one matching committed file and log receipt.
         // Holds stage's published handle through this boundary.
         {
             Transaction readback(db,false);
-            if (!fresh(db,choice,r,p)) return pending;
+            if (!freshForReview()) return pending;
             const auto receipt=readReceipt(db,choice,r,p,State::committed);
             readback.commit();
             return receipt;
@@ -544,14 +551,15 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=?,event_id=?
 } // namespace
 
 DurableIntakeReceipt intakeAnonymousRegisteredWord(
-    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& r,std::stop_token stop)
+    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& r,std::stop_token stop,
+    const AnonymousFileReviewCheck& checkedReview)
 {
     if (!db || !sqlite3_get_autocommit(db)) return {};
     // Autocommit alone does not prove a caller has no implicit read lock.
     // Never step/reset/finalize another caller's live statement.
     for (auto* q=sqlite3_next_stmt(db,nullptr);q;q=sqlite3_next_stmt(db,q))
         if (sqlite3_stmt_busy(q)) return {};
-    auto receipt=intakeImpl(db,choice,r,stop);
+    auto receipt=intakeImpl(db,choice,r,stop,checkedReview);
     // The scoped transaction destructors attempted rollback on every refusal.
     // A failed rollback must never allow this connection to continue normal work.
     if (!sqlite3_get_autocommit(db)) return {State::pending,0,0,true};
@@ -559,19 +567,20 @@ DurableIntakeReceipt intakeAnonymousRegisteredWord(
 }
 
 DurableIntakeReceipt lookupAnonymousRegisteredWord(
-    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input)
+    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input,
+    const AnonymousFileReviewCheck& checkedReview)
 {
     if(!db || !sqlite3_get_autocommit(db)) return {};
     for(auto* q=sqlite3_next_stmt(db,nullptr);q;q=sqlite3_next_stmt(db,q))
         if(sqlite3_stmt_busy(q)) return {};
     try {
         OrdinaryStageRequest r=input; r.source.make_preferred(); r.directory.make_preferred();
-        if(!suitable(choice,r)||!enabledDb(db))return {};
+        if(!suitable(choice,r)||!enabledDb(db)||static_cast<bool>(checkedReview)!=!r.reviewFenceKey.empty())return {};
         const auto p=paths(choice,r);
         DurableIntakeReceipt receipt;
         {
             Transaction snapshot(db,false);
-            if(fresh(db,choice,r,p)) {
+            if(fresh(db,choice,r,p)&&(!checkedReview||checkedReview(db,choice,r))) {
                 const auto stored=existing(db,choice,r,p);
                 if(stored==Existing::samePending)receipt={State::pending,0,0};
                 else if(stored==Existing::sameCommitted)receipt=readReceipt(db,choice,r,p,State::replayed_receipt);

@@ -102,6 +102,8 @@ int main(int argc,char** argv) try {
     task(7,"回执恢复");task(8,"独立材料");task(9,"候选集合变动");task(10,"别名候选");
     task(11,"原样替换");task(12,"内容变更");task(13,"取消材料");task(14,"后台换号");task(15,"关闭界面");task(16,"退出排空");
     task(17,"并行外层");task(18,"并行内层");
+    task(19,"3.24脉匿名项目");task(20,"24脉匿名项目");task(21,"3.24千瓦匿名项目");task(22,"3.24独立编号");
+    task(23,"3.24轮次材料");scope.tasks.back().remoteRound=2;task(24,"24轮次材料");
     // Foreign tasks 4 and 6 are intentionally not in the trusted packet.
     AnonymousDropWorkers workers;
     auto provider=[&]()->std::optional<AnonymousDropScope>{return scope;};
@@ -133,6 +135,44 @@ int main(int argc,char** argv) try {
     CHECK(drop(panel,{url(incoming/L"无权项目.docx")}));
     until([&]{return panel.phase()==P::refused;});
     CHECK(list->count()==0);untouched();
+
+    // Missing ordinal proof cannot preselect the separate exact namesake.
+    const auto numbered=incoming/L"24脉匿名项目(1).docx";
+    for(const auto& ordinalFile:{numbered,incoming/L"24脉匿名项目.docx",incoming/L"24独立编号.docx"}) {
+        CHECK(drop(panel,{url(ordinalFile)}));until([&]{return panel.phase()!=P::reviewing;});
+        CHECK(panel.phase()==P::refused&&list->count()==0&&!confirm->isEnabled()&&!panel.visibleReceipt());
+        CHECK(status->text().contains(QStringLiteral("编号待核对")));untouched();
+    }
+    CHECK(drop(panel,{url(incoming/L"24轮次材料.docx")}));until([&]{return panel.phase()!=P::reviewing;});
+    CHECK(panel.phase()==P::refused&&list->count()==0&&!confirm->isEnabled());untouched();
+    checker.sql("UPDATE original_site_bindings SET source_copy_alias='24脉匿名项目' WHERE project_id=19");
+    CHECK(drop(panel,{url(numbered)}));until([&]{return panel.phase()!=P::reviewing;});
+    CHECK(panel.phase()==P::refused&&list->count()==0);untouched();
+    checker.sql("UPDATE original_site_bindings SET source_copy_alias=NULL WHERE project_id=19");
+    checker.sql("INSERT INTO project_name_aliases(project_id,name,normalized_name,operation_id) VALUES(19,'24脉匿名项目','24脉匿名项目','old-local')");
+    CHECK(drop(panel,{url(numbered)}));until([&]{return panel.phase()!=P::reviewing;});
+    CHECK(panel.phase()==P::refused&&list->count()==0);untouched();
+    checker.sql("DELETE FROM project_name_aliases WHERE project_id=19 AND operation_id='old-local'");
+    // Literal decimal and full tagged title remain unchanged.
+    CHECK(drop(panel,{url(incoming/L"3.24千瓦匿名项目.docx")}));
+    until([&]{return panel.phase()==P::choosing;});
+    CHECK(list->count()==1&&list->item(0)->text().contains(QStringLiteral("项目 21")));
+    QTest::mouseClick(cancel,Qt::LeftButton);untouched();
+    CHECK(drop(panel,{url(incoming/L"3.24脉匿名项目.docx")}));
+    until([&]{return panel.phase()==P::choosing;});
+    CHECK(list->count()==1&&list->item(0)->text().contains(QStringLiteral("项目 19")));
+    QTest::mouseClick(cancel,Qt::LeftButton);untouched();
+    // Explicit stored alias allows both IDs only as manual choices.
+    // Withdrawing the alias before confirmation invalidates the earlier picker.
+    checker.sql("UPDATE original_site_bindings SET source_intake_alias='24脉匿名项目' WHERE project_id=19");
+    CHECK(drop(panel,{url(numbered)}));until([&]{return panel.phase()==P::choosing;});
+    CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+    CHECK(list->item(0)->text().contains(QStringLiteral("项目 19"))&&list->item(1)->text().contains(QStringLiteral("项目 20")));
+    list->setCurrentRow(0);CHECK(confirm->isEnabled());
+    checker.sql("UPDATE original_site_bindings SET source_intake_alias='' WHERE project_id=19");
+    QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()!=P::writing;});
+    CHECK(panel.phase()==P::refused&&!panel.visibleReceipt());untouched();
+    checker.sql("UPDATE original_site_bindings SET source_intake_alias='24脉匿名项目' WHERE project_id=19");
 
     CHECK(drop(panel,{url(ambiguous)}));
     until([&]{return panel.phase()==P::choosing;});
@@ -383,6 +423,50 @@ int main(int argc,char** argv) try {
         CHECK(outer.phase()==P::completed&&outer.visibleReceipt()&&outer.visibleReceipt()->workFileId==6);
     }
 
+    // Known stored spelling is still deliberate confirmation. Held bytes and
+    // durable receipt identify project 19, not the literal namesake 20.
+    for(int attempt=0;attempt<2;++attempt) {
+        CHECK(drop(panel,{url(numbered)}));until([&]{return panel.phase()==P::choosing;});
+        CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+        list->setCurrentRow(0);QTest::mouseClick(confirm,Qt::LeftButton);
+        until([&]{return panel.phase()!=P::writing;});
+        CHECK(panel.phase()==P::completed&&panel.visibleReceipt()&&panel.visibleReceipt()->workFileId==7);
+        CHECK(panel.visibleReceipt()->kind==(attempt==0?IntakeReceiptKind::copied:IntakeReceiptKind::duplicate));
+        CHECK(checker.scalar("SELECT count(*) FROM work_files WHERE project_id=19")==1);
+        CHECK(checker.scalar("SELECT count(*) FROM work_files WHERE project_id IN(20,21,22)")==0);
+        CHECK(bytes(root/"work"/"WB-19"/numbered.filename())==bytes(numbered));
+    }
+
+    // Explicit exact candidate 20 was approved while the other alias was
+    // current. The same actual held copy now loses that other evidence.
+    // No business receipt or new material, original source and previous target
+    // survive; restore of alias still cannot silently replay the reserved op.
+    CHECK(drop(panel,{url(numbered)}));until([&]{return panel.phase()==P::choosing;});
+    CHECK(list->count()==2&&list->currentRow()==-1);list->setCurrentRow(1);
+    holdCopy=true;enteredCopy=false;QTest::mouseClick(confirm,Qt::LeftButton);
+    until([&]{return enteredCopy.load();});
+    CHECK(checker.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops WHERE project_id=20 AND phase='reserved'")==1);
+    const auto ordinalOriginal=bytes(numbered);
+    checker.sql("UPDATE original_site_bindings SET source_intake_alias='' WHERE project_id=19");
+    resumeCopy.release();until([&]{return panel.phase()!=P::writing;});
+    CHECK(panel.phase()==P::pending&&!panel.visibleReceipt()&&workers.pendingFor(20));
+    CHECK(checker.scalar("SELECT count(*) FROM work_files WHERE project_id=20")==0);
+    CHECK(checker.scalar("SELECT count(*) FROM file_intake_events WHERE project_id=20")==0);
+    CHECK(bytes(numbered)==ordinalOriginal&&bytes(root/"work"/"WB-19"/numbered.filename())==ordinalOriginal);
+    CHECK(fs::is_empty(root/"work"/"WB-20"));
+    // Pending operation cannot be replayed through a stale approval while
+    // the alias is withdrawn; no new op and no erroneous visible success.
+    CHECK(drop(panel,{url(numbered)}));until([&]{return panel.phase()!=P::reviewing;});
+    CHECK(panel.phase()==P::refused&&!panel.visibleReceipt()&&workers.pendingFor(20));
+    CHECK(checker.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops WHERE project_id=20")==1);
+    checker.sql("UPDATE original_site_bindings SET source_intake_alias='24脉匿名项目' WHERE project_id=19");
+    CHECK(drop(panel,{url(numbered)}));until([&]{return panel.phase()==P::choosing;});
+    list->setCurrentRow(1);QTest::mouseClick(confirm,Qt::LeftButton);
+    until([&]{return panel.phase()!=P::writing;});
+    CHECK(panel.phase()==P::pending&&!panel.visibleReceipt());
+    CHECK(checker.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops WHERE project_id=20")==1);
+    CHECK(checker.scalar("SELECT count(*) FROM file_intake_events WHERE project_id=20")==0);
+
     // Destroy a QWidget during real copying. Host owns the worker/results;
     // no main-thread join in the widget destructor.
     until([&]{return workers.activeCount()==0;});
@@ -416,8 +500,8 @@ int main(int argc,char** argv) try {
     }
     scope.complete=false;panel.refreshTrustedScope();
     CHECK(!drop(panel,{url(incoming/L"过期材料.docx")}));
-    CHECK(checker.scalar("SELECT count(*) FROM work_files")==6);
-    CHECK(checker.scalar("SELECT count(*) FROM file_intake_events")==7);
+    CHECK(checker.scalar("SELECT count(*) FROM work_files")==7);
+    CHECK(checker.scalar("SELECT count(*) FROM file_intake_events")==9);
     std::cout<<"anonymous Qt real drag/drop, choice, background copy, duplicate and board readback passed\n";
     return 0;
 } catch(const std::exception& e) {

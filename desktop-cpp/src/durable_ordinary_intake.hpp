@@ -2,6 +2,7 @@
 
 #include "ordinary_file_stage.hpp"
 #include <cstdint>
+#include <functional>
 #include <string>
 
 struct sqlite3;
@@ -37,13 +38,19 @@ struct DurableIntakeReceipt {
 // a prior committed DB receipt, not a new byte/ADS verification of its payload.
 // The application must still implement authenticated scope/sole writer and
 // recovery before enabling any equivalent production path.
+// Read-only callback on the exact caller-owned active SQLite transaction.
+// A nonempty request.reviewFenceKey requires this callback; legacy explicitly
+// selected fixture-only calls have neither. Never open another database here.
+using AnonymousFileReviewCheck=std::function<bool(sqlite3*,const AnonymousIntakeChoice&,const OrdinaryStageRequest&)>;
 DurableIntakeReceipt intakeAnonymousRegisteredWord(
-    sqlite3*, const AnonymousIntakeChoice&, const OrdinaryStageRequest&, std::stop_token = {});
+    sqlite3*, const AnonymousIntakeChoice&, const OrdinaryStageRequest&, std::stop_token = {},
+    const AnonymousFileReviewCheck& = {});
 
 // Existing operation receipt only; no new reservation, stage, or duplicate
 // event. Refused or pending means this caller cannot establish a receipt.
 DurableIntakeReceipt lookupAnonymousRegisteredWord(
-    sqlite3*,const AnonymousIntakeChoice&,const OrdinaryStageRequest&);
+    sqlite3*,const AnonymousIntakeChoice&,const OrdinaryStageRequest&,
+    const AnonymousFileReviewCheck& = {});
 
 // Historical receipt metadata does not prove the existing material still
 // has the registered identity/bytes. Query the original copied anchor,

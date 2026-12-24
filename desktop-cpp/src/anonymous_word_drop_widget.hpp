@@ -39,6 +39,12 @@ bool validAnonymousDropScope(const AnonymousDropScope&);
 bool validAnonymousWordFixture(const std::filesystem::path&,const AnonymousDropScope&);
 std::unique_ptr<ProjectStore> readAnonymousWordBoardSnapshot(
     const std::filesystem::path&,const AnonymousDropScope&,std::stop_token stop={});
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+// Read-only DB marker/version observer, same dedicated FULLMUTEX connection
+// across snapshot/GUI. No source write or production authority assertion.
+std::function<bool()> beginAnonymousWordBoardObservation(
+    const std::filesystem::path&,const AnonymousDropScope&);
+#endif
 
 // Host-level owner of running QThreads and unacknowledged operation outcomes.
 // Construct after QApplication and keep it alive beyond any drop widgets.
@@ -98,7 +104,9 @@ public:
     using BoardAdopter=std::function<bool(const AnonymousDropScope&,const AnonymousIntakeChoice&,
         const OrdinaryStageRequest&,const DurableIntakeReceipt&,ProjectStore&&,
         const VerifiedOrdinaryWord&,const OrdinarySourceFingerprint&)>;
-    using BoardInvalidator=std::function<void(const AnonymousDropScope&)>;
+    // On failed post-render ACK, rebuild only from a fresh trusted snapshot
+    // with all unresolved receipts masked, never display the rejected store.
+    using BoardInvalidator=std::function<void(const AnonymousDropScope&,bool recoverSafeOthers)>;
     AnonymousWordDropWidget(std::filesystem::path fixtureRoot,ScopeProvider,AnonymousDropWorkers&,
         QWidget* parent=nullptr,BoardAdopter boardAdopter={},BoardInvalidator boardInvalidator={});
     ~AnonymousWordDropWidget() override;
@@ -132,6 +140,7 @@ private:
     std::vector<AnonymousIntakeChoice> candidates_;
     std::optional<OrdinarySourceFingerprint> approvedSource_;
     bool approvedAmbiguous_{};
+    std::string approvedReviewFence_;
     std::shared_ptr<std::stop_source> stop_;
     std::optional<DurableIntakeReceipt> visibleReceipt_;
     AnonymousDropPhase phase_=AnonymousDropPhase::idle;

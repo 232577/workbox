@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
     (root/"settings").mkdir()
     (incoming/"folder.docx").mkdir()
     (incoming/"unsupported.zip").write_bytes(b"unsupported")
-    titles={1:"长材料",2:"同名材料",3:"同名材料",4:"外部项目",5:"换号材料",6:"待查回执",7:"未收件",8:"同名材料"}
+    titles={1:"长材料",2:"同名材料",3:"同名材料",4:"外部项目",5:"换号材料",6:"待查回执",7:"未收件",8:"同名材料",10:"并行甲材料",11:"并行乙材料"}
     sources={}
     for title in dict.fromkeys(titles.values()):
         src=incoming/(("长材料(1)" if title=="长材料" else title)+".docx")
@@ -42,6 +42,9 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
             doc.writestr("word/document.xml",f'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
 <w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>''')
         sources[src.name]=(hashlib.sha256(src.read_bytes()).hexdigest(),src.stat().st_size,src.stat().st_mtime_ns)
+    ack_source=incoming/"24回执序号.docx"
+    ack_source.write_bytes((incoming/"外部项目.docx").read_bytes())
+    sources[ack_source.name]=(hashlib.sha256(ack_source.read_bytes()).hexdigest(),ack_source.stat().st_size,ack_source.stat().st_mtime_ns)
     dbfile=root/"fixture.sqlite"
     schema=("native_intake_python_5c4e2897.sql","native_intake_fixture_journal.sql")
     with contextlib.closing(sqlite3.connect(dbfile)) as db:
@@ -55,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
             db.execute("INSERT INTO projects(id,message_id,batch_id,name) VALUES(?,1,1,?)",(n,title))
             db.execute("INSERT INTO project_workspaces VALUES(?,?,?,1)",(n,str(directory),str(work)))
             db.execute("""INSERT INTO original_site_bindings(account_username,task_id,project_id,title,revision,stage)
-                VALUES(?,?,?,?,'r1','待制作')""",("fixture-other" if n in (4,8) else "fixture-material",f"task-{n}",n,title))
+                VALUES(?,?,?,?,'r1','待制作')""",("fixture-other" if n in (4,8) else "fixture-concurrent" if n in (10,11) else "fixture-material",f"task-{n}",n,title))
         db.execute("INSERT INTO project_details(project_id,notes) VALUES(1,'anonymous old account notes')")
         db.execute("INSERT INTO wb_cpp_intake_fixture_scope VALUES(1,'anonymous-copy-redrop-v2',?,'fixture-material',1,7,1)",(str(root),))
         db.commit()
@@ -70,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
             assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             files=db.execute("SELECT id,project_id,filename,size,sha256,source_path,path,mtime_ns FROM work_files ORDER BY id").fetchall()
-            assert [f[:3] for f in files]==[(1,1,"长材料(1).docx"),(2,3,"同名材料.docx"),(3,6,"待查回执.docx"),(4,7,"未收件.docx")]
+            assert [f[:3] for f in files]==[(1,1,"长材料(1).docx"),(2,3,"同名材料.docx"),(3,6,"待查回执.docx"),(4,7,"未收件.docx"),(5,10,"并行甲材料.docx"),(6,11,"并行乙材料.docx"),(7,8,"24回执序号.docx")]
             for _,pid,name,size,sha,original,target,mtime in files:
                 src=incoming/name;dst=work/f"WB-{pid}"/name
                 assert str(src)==original and str(dst)==target
@@ -78,16 +81,16 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
                 assert sources[name]==(sha,size,mtime)
                 assert dst.stat().st_mtime_ns==mtime
             assert db.execute("SELECT status,project_id,work_file_id,manual FROM file_intake_events ORDER BY id").fetchall()==[
-                ("copied",1,1,1),("duplicate",1,1,1),("copied",3,2,1),("copied",6,3,1),("copied",7,4,1)]
+                ("copied",1,1,1),("duplicate",1,1,1),("copied",3,2,1),("copied",6,3,1),("copied",7,4,1),("copied",10,5,1),("copied",11,6,1),("duplicate",10,5,1),("duplicate",11,6,1),("copied",8,7,1)]
             assert db.execute("SELECT project_id,kind,phase,file_id,event_id FROM wb_cpp_ordinary_intake_ops WHERE phase='committed' ORDER BY event_id").fetchall()==[
-                (1,"copied","committed",1,1),(1,"duplicate","committed",1,2),(3,"copied","committed",2,3),(6,"copied","committed",3,4),(7,"copied","committed",4,5)]
+                (1,"copied","committed",1,1),(1,"duplicate","committed",1,2),(3,"copied","committed",2,3),(6,"copied","committed",3,4),(7,"copied","committed",4,5),(10,"copied","committed",5,6),(11,"copied","committed",6,7),(10,"duplicate","committed",5,8),(11,"duplicate","committed",6,9),(8,"copied","committed",7,10)]
             assert db.execute("SELECT project_id,phase FROM wb_cpp_ordinary_intake_ops WHERE phase!='committed'").fetchall()==[(5,"reserved")]
-            assert db.execute("SELECT id FROM projects WHERE status='待交付' ORDER BY id").fetchall()==[(1,),(3,),(6,),(7,)]
-            assert db.execute("SELECT count(*) FROM projects").fetchone()==(9,) # one explicit read-isolation fault
-            assert db.execute("SELECT account,generation,serial FROM wb_cpp_intake_fixture_scope").fetchall()==[("fixture-other",8,20)]
+            assert db.execute("SELECT id FROM projects WHERE status='待交付' ORDER BY id").fetchall()==[(1,),(3,),(6,),(7,),(8,),(10,),(11,)]
+            assert db.execute("SELECT count(*) FROM projects").fetchone()==(11,) # one explicit read-isolation fault
+            assert db.execute("SELECT account,generation,serial FROM wb_cpp_intake_fixture_scope").fetchall()==[("fixture-concurrent",10,22)]
             for table in ("delivery_events","original_site_deliveries","document_version_commits","zips"):
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone()==(0,)
-            for n in (2,4,5,8):assert not list((work/f"WB-{n}").iterdir())
+            for n in (2,4,5):assert not list((work/f"WB-{n}").iterdir())
             assert not list(work.rglob("~$workbox-intake-*.partial"))
         for filename,proof in sources.items():
             source=incoming/filename

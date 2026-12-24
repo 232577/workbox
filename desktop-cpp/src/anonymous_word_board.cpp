@@ -16,6 +16,7 @@
 #include <utility>
 
 namespace workbox::prototype {
+bool anonymousWordBoardTestHoldRecoveryGui(QObject* context,std::function<void()> deliver);
 namespace {
 SiteBoardScopeTrial boardScope(const AnonymousDropScope& packet,bool complete) {
     const auto& first=packet.tasks.front();
@@ -30,7 +31,7 @@ bool sameChoice(const AnonymousIntakeChoice& a,const AnonymousIntakeChoice& b) {
 }
 bool sameRequest(const OrdinaryStageRequest& a,const OrdinaryStageRequest& b) {
     return a.source==b.source&&a.directory==b.directory&&a.bytes==b.bytes&&a.sha256==b.sha256&&
-        a.operationId==b.operationId&&a.approvedSource==b.approvedSource;
+        a.operationId==b.operationId&&a.approvedSource==b.approvedSource&&a.reviewFenceKey==b.reviewFenceKey;
 }
 bool sameReceipt(const DurableIntakeReceipt& a,const DurableIntakeReceipt& b) {
     return a.state==b.state&&a.kind==b.kind&&a.workFileId==b.workFileId&&a.intakeEventId==b.intakeEventId&&
@@ -65,7 +66,7 @@ AnonymousWordBoard::AnonymousWordBoard(std::filesystem::path root,ScopeProvider 
         [this](const auto& packet,const auto& selected,const auto& request,const auto& receipt,
                ProjectStore&& snapshot,const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof){
             return adopt(packet,selected,request,receipt,std::move(snapshot),held,proof);
-        },[this](const auto& packet){invalidate(packet);});
+        },[this](const auto& packet,bool recover){invalidate(packet,recover);});
     panel_->setWindowFlag(Qt::Tool,true);
     panel_->setWindowTitle(QStringLiteral("匿名材料收件"));
     panel_->setAttribute(Qt::WA_DeleteOnClose,false);
@@ -80,6 +81,16 @@ AnonymousWordBoard::AnonymousWordBoard(std::filesystem::path root,ScopeProvider 
     navigation->addWidget(button_);
     connect(button_.data(),&QToolButton::clicked,panel_.data(),[this]{panel_->show();panel_->raise();});
     refreshTrustedScope();
+}
+std::unique_ptr<AnonymousWordDropWidget> AnonymousWordBoard::peerIntakeForTest() {
+    QPointer<AnonymousWordBoard> owner(this);
+    return std::make_unique<AnonymousWordDropWidget>(root_,[owner]{
+            return owner?owner->activeScope():std::optional<AnonymousDropScope>{};
+        },workers_,nullptr,
+        [owner](const auto& scope,const auto& selected,const auto& request,const auto& receipt,
+               ProjectStore&& snapshot,const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof){
+            return owner&&owner->adopt(scope,selected,request,receipt,std::move(snapshot),held,proof);
+        },[owner](const auto& scope,bool recover){if(owner)owner->invalidate(scope,recover);});
 }
 AnonymousWordBoard::~AnonymousWordBoard() {
     if(snapshotStop_)snapshotStop_->request_stop();
@@ -199,12 +210,43 @@ void AnonymousWordBoard::finishTransition() {
 void AnonymousWordBoard::refreshTrustedScope() {
     const auto scope=suppliedScope();
     const bool unchanged=scope&&active_&&sameAnonymousDropScope(*scope,*active_);
+    const bool sameRecovery=scope&&recovery_&&recovery_->epoch==epoch_&&
+        sameAnonymousDropScope(recovery_->scope,*scope)&&(!active_||unchanged);
+    if(sameRecovery) {
+        if(!validAnonymousWordFixture(root_,*scope)) {
+            // Keep the recovery identity, but never retain an older packet
+            // as active authority while the actual marker disagrees.
+            if(snapshotStop_)snapshotStop_->request_stop();
+            latest_.reset();
+            const bool hadAuthority=active_.has_value();
+            active_.reset();panel_->refreshTrustedScope();
+            if(hadAuthority)suspend(*scope);
+            announceBlocked(0,true);return;
+        }
+        // This includes an explicit retry after marker restoration, while
+        // the previous authority is still inactive and its board suspended.
+        if(!active_&&!admitScope(*scope))return;
+        const auto unresolved=blocked(*scope);
+        const bool queued=latest_&&latest_->recoverMasked&&latest_->epoch==epoch_&&
+            sameAnonymousDropScope(latest_->scope,*scope);
+        // A stopped old reader can still be finishing (or delivery
+        // queued). Preserve a newly requested retry for that exact epoch.
+        const bool running=runningRecoveryEpoch_==epoch_&&
+            (!snapshotStop_||!snapshotStop_->stop_requested());
+        if(!running&&(!queued||fatalSuspension_)) {
+            if(fatalSuspension_)suspend(*scope);
+            const auto now=suppliedScope();
+            if(!recovery_||recovery_->epoch!=epoch_||!now||!sameAnonymousDropScope(*now,*scope))return;
+            latest_=*recovery_;
+            finishTransition();
+        }
+        announceBlocked(unresolved.size(),true);return;
+    }
     const bool currentMarker=!unchanged||validAnonymousWordFixture(root_,*scope);
     if(unchanged&&currentMarker) {
         const auto unresolved=blocked(*scope);
-        // A committed-but-unpresented receipt can already be in SQLite. The
-        // ordinary same-scope refresh may NOT promote it, cancel its recovery
-        // or invalidate its current rendering epoch.
+        // Ordinary refresh cannot expose any unresolved intake. A dedicated
+        // recovery (handled above) is the only masked reconstruction route.
         if(!unresolved.empty()) {
             if(snapshotStop_)snapshotStop_->request_stop();
             latest_.reset();announceBlocked(unresolved.size());return;
@@ -212,7 +254,7 @@ void AnonymousWordBoard::refreshTrustedScope() {
     }
     const auto request=++epoch_;
     if(snapshotStop_)snapshotStop_->request_stop();
-    latest_.reset();
+    latest_.reset();recovery_.reset();
     if(!scope||!admitScope(*scope)) {
         revoked_=true;active_.reset();panel_->refreshTrustedScope();
         suspend(std::nullopt);announceBlocked(0,true);return;
@@ -225,44 +267,101 @@ void AnonymousWordBoard::refreshTrustedScope() {
     latest_=Refresh{*scope,request};
     pump();
 }
+void AnonymousWordBoard::rejectRecovery(const Refresh& request,bool staleObserver) {
+    const auto now=suppliedScope();
+    if(request.epoch!=epoch_||!now||!sameAnonymousDropScope(*now,request.scope))return;
+    // Marker can have changed even if the provider notification has not
+    // arrived. Do not preserve the older packet as usable authority.
+    if(!validAnonymousWordFixture(root_,request.scope)) {
+        active_.reset();latest_.reset();recovery_=request;recovery_->staleRetries=0;
+        panel_->refreshTrustedScope();
+        suspend(request.scope);
+        if(request.epoch==epoch_)announceBlocked(0,true);
+        return;
+    }
+    suspend(request.scope);
+    const auto after=suppliedScope();
+    if(request.epoch!=epoch_||!after||!sameAnonymousDropScope(*after,request.scope))return;
+    announceBlocked(blocked(request.scope).size(),true);
+    recovery_=request;
+    // One bounded fresh retry for an intervening commit. A failed listing,
+    // invalid marker, busy/error, or exhausted budget can await explicit
+    // same-scope refresh. Never repeatedly hide/reload while other writes run.
+    if(staleObserver&&request.staleRetries) {
+        --recovery_->staleRetries;
+        latest_=*recovery_;
+    }
+}
 void AnonymousWordBoard::pump() {
     if(snapshotRunning_||transitioning_||suspendDeferred_||fatalSuspension_||!latest_)return;
     const auto request=*latest_;latest_.reset();
     auto stop=std::make_shared<std::stop_source>();snapshotStop_=stop;
-    auto result=std::make_shared<std::unique_ptr<ProjectStore>>();
-    auto* thread=workers_.create([root=root_,scope=request.scope,stop,result]{
-        *result=readAnonymousWordBoardSnapshot(root,scope,stop->get_token());
+    struct ReadResult {
+        std::unique_ptr<ProjectStore> snapshot;
+        std::function<bool()> observer;
+        bool stale{};
+    };
+    auto result=std::make_shared<ReadResult>();
+    auto* thread=workers_.create([root=root_,request,stop,result]{
+        if(request.recoverMasked) {
+            result->observer=beginAnonymousWordBoardObservation(root,request.scope);
+            if(!result->observer){result->stale=true;return;}
+        }
+        result->snapshot=readAnonymousWordBoardSnapshot(root,request.scope,stop->get_token());
+        if(result->observer&&!result->observer()){
+            result->stale=true;result->snapshot.reset();
+        }
     },stop);
     if(!thread){snapshotStop_.reset();return;}
     snapshotRunning_=true;
-    connect(thread,&QThread::finished,this,[this,request,stop,result]{
+    if(request.recoverMasked)runningRecoveryEpoch_=request.epoch;
+    auto deliver=[this,request,stop,result]{
         snapshotRunning_=false;snapshotStop_.reset();
         const auto now=suppliedScope();
         if(request.epoch==epoch_&&!stop->stop_requested()&&now&&sameAnonymousDropScope(*now,request.scope)) {
-            if(*result) {
+            const bool staleRecovery=request.recoverMasked&&
+                (result->stale||!result->observer||!result->observer());
+            if(staleRecovery)rejectRecovery(request,true);
+            else if(result->snapshot) {
                 const auto unresolved=blocked(request.scope);
                 // An intake may have become pending while the read worker was
                 // running. For unchanged scope preserve the prior verified board.
                 // New scope must mask those IDs, never use stale old-account rows.
-                if(active_&&sameAnonymousDropScope(*active_,request.scope)&&!unresolved.empty())
+                if(active_&&sameAnonymousDropScope(*active_,request.scope)&&!unresolved.empty()&&!request.recoverMasked)
                     announceBlocked(unresolved.size());
-                else if(install(request.scope,std::move(**result),request.epoch,unresolved)) {
+                else if(install(request.scope,std::move(*result->snapshot),request.epoch,unresolved,
+                                nullptr,nullptr,request.recoverMasked?&result->observer:nullptr)) {
                     active_=request.scope;announceBlocked(unresolved.size());
+                    if(request.recoverMasked&&recovery_&&recovery_->epoch==request.epoch)recovery_.reset();
+                }else if(request.recoverMasked) {
+                    // install checks again after real model signals and before
+                    // releasing painting. Never present an old authorization.
+                    rejectRecovery(request,!result->observer||!result->observer());
                 }
-            } else {
+            } else if(request.recoverMasked)rejectRecovery(request,false);
+            else {
                 active_.reset();panel_->refreshTrustedScope();
                 suspend(request.scope);announceBlocked(0,true);
             }
         }
+        if(runningRecoveryEpoch_==request.epoch)runningRecoveryEpoch_.reset();
         pump();
+    };
+    connect(thread,&QThread::finished,this,[this,request,stop,result,deliver=std::move(deliver)]() mutable {
+        // Fixture-only: real worker has finished, actual private DB backup
+        // and observer are held in the GUI callback for a late-marker test.
+        if(request.recoverMasked&&!stop->stop_requested()&&result->snapshot&&result->observer&&
+           anonymousWordBoardTestHoldRecoveryGui(this,deliver))return;
+        deliver();
     },Qt::QueuedConnection);
     thread->start();
 }
 bool AnonymousWordBoard::install(const AnonymousDropScope& scope,ProjectStore&& snapshot,std::uint64_t expectedEpoch,
-    const std::vector<std::int64_t>& masked,const VerifiedOrdinaryWord* held,const OrdinarySourceFingerprint* proof) {
+    const std::vector<std::int64_t>& masked,const VerifiedOrdinaryWord* held,const OrdinarySourceFingerprint* proof,
+    const std::function<bool()>* observer) {
     const auto now=suppliedScope();
     if(transitioning_||suspendDeferred_||epoch_!=expectedEpoch||!now||!sameAnonymousDropScope(*now,scope)||
-       (held&&(!proof||!held->matches(*proof))))return false;
+        (held&&(!proof||!held->matches(*proof)))||(observer&&(!*observer||!(*observer)())))return false;
     transitioning_=true;
     // No unacknowledged snapshot may paint or accept UI operations while
     // synchronous model signals are running. Reentry hides the top-level
@@ -277,7 +376,8 @@ bool AnonymousWordBoard::install(const AnonymousDropScope& scope,ProjectStore&& 
     transitioning_=false;
     const auto after=suppliedScope();
     const bool current=expectedEpoch==epoch_&&after&&sameAnonymousDropScope(*after,scope);
-    const bool verified=installed&&current&&!suspendDeferred_&&(!held||held->matches(*proof));
+    const bool verified=installed&&current&&!suspendDeferred_&&(!held||held->matches(*proof))&&
+                        (!observer||(*observer)());
     if(!verified) {
         if(current) {
             // The adopted store can already contain the unacknowledged file.
@@ -310,19 +410,32 @@ bool AnonymousWordBoard::adopt(const AnonymousDropScope& scope,const AnonymousIn
     // Its late callback must never undo a newly acknowledged ready card.
     const auto requestEpoch=++epoch_;
     if(snapshotStop_)snapshotStop_->request_stop();
-    latest_.reset();
+    latest_.reset();recovery_.reset();
     if(!install(scope,std::move(snapshot),requestEpoch,masked,&held,&proof))return false;
     if(epoch_!=requestEpoch||!scopeReady()||!held.matches(proof)||!exactPending(scope,choice,request,receipt)) {
         invalidate(scope);return false;
     }
     announceBlocked(masked.size());return true;
 }
-void AnonymousWordBoard::invalidate(const AnonymousDropScope& scope) {
+void AnonymousWordBoard::invalidate(const AnonymousDropScope& scope,bool recoverSafeOthers) {
     // Only the matching authority may have just presented a failed receipt.
     // A stale result from a previous scope must not hide/alter the new board.
     const auto current=activeScope();
     if(!current||!sameAnonymousDropScope(*current,scope))return;
-    suspend(scope);announceBlocked(blocked(scope).size(),true);
+    if(!recoverSafeOthers){suspend(scope);announceBlocked(blocked(scope).size(),true);return;}
+    // The rejected store may already be painted. Clear it synchronously;
+    // use an actual fresh private snapshot, never exempt the rejected op.
+    // No disk/hash or SQLite writer lock is held in this GUI code.
+    const auto recoveryEpoch=++epoch_;
+    if(snapshotStop_)snapshotStop_->request_stop();
+    latest_.reset();recovery_.reset();
+    suspend(scope);
+    const auto after=activeScope();
+    if(epoch_!=recoveryEpoch||!after||!sameAnonymousDropScope(*after,scope))return;
+    announceBlocked(blocked(scope).size(),true);
+    recovery_=Refresh{scope,recoveryEpoch,true,1};
+    latest_=*recovery_;
+    finishTransition();
 }
 bool AnonymousWordBoard::eventFilter(QObject* watched,QEvent* event) {
     const auto known=std::any_of(viewports_.begin(),viewports_.end(),[watched](const auto& p){return p.data()==watched;});

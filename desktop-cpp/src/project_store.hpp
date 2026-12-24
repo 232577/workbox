@@ -17,6 +17,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <utility>
 
 struct sqlite3;
 
@@ -194,7 +195,29 @@ struct IntakeReviewProjection {
     std::vector<IntakeReviewId> visible;
     bool needsDisambiguation{true};
     std::vector<IntakeReviewBinding> bindings;
+    // Filename review only: unresolved ordinal-looking evidence never adds a candidate.
+    bool ordinalNeedsProof{};
+    // Only actual current, visible source_intake_alias proofs; no hidden records.
+    std::vector<std::pair<IntakeReviewId,std::string>> ordinalAliases;
 };
+
+// Pure ICU comparison memo, owned by one serialized review worker. Exact
+// raw suffix bytes are the key, never an access decision. Bound retained text
+// and entries; on cache saturation compute rather than widening permission.
+class OrdinalRiskCache {
+public:
+    std::optional<std::string> compare(std::string_view suffix);
+private:
+    std::unordered_map<std::string,std::optional<std::string>> entries_;
+    std::size_t bytes_{};
+};
+
+// Anonymous fixture only. Same read-only kernel, exact active connection;
+// refuses autocommit and requires holder's current marker and complete packet.
+std::optional<IntakeReviewProjection> projectFileIntakeReviewInTransaction(
+    sqlite3*,const SiteBoardScope&,std::uint64_t,std::int64_t,
+    std::span<const CopiedSiteTaskIdentity>,std::span<const std::string_view>,
+    std::span<const IntakeReviewBinding>,OrdinalRiskCache* = nullptr);
 
 struct ProjectNamePreview {
     // False means one or more visible names could not be compared. Not a uniqueness check.
@@ -280,6 +303,13 @@ public:
         const SiteBoardScope& current, std::uint64_t observationGeneration,
         std::span<const CopiedSiteTaskIdentity> observed,
         std::span<const std::string_view> storedSpellings) const;
+    // Filename review only; do not infer a new alias or rewrite a title.
+    // The exact full-board identity projection above is unchanged.
+    std::optional<IntakeReviewProjection> projectFileIntakeReview(
+        const SiteBoardScope& current, std::uint64_t observationGeneration,
+        std::span<const CopiedSiteTaskIdentity> observed,
+        std::span<const std::string_view> storedSpellings,
+        std::span<const IntakeReviewBinding> completePacket={},OrdinalRiskCache* = nullptr) const;
     // Read-only first stage: exact stored spelling and verified scope only.
     // No match does not imply uniqueness, and a candidate never authorizes a change.
     std::optional<std::vector<ExactProjectNameCandidate>> listExactProjectNameCandidates(
