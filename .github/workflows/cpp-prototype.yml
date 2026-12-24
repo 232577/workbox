@@ -616,6 +616,192 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: R1 sparse batch totals paired original/candidate baseline (one-use marker)
+        id: r1_paired_baseline
+        if: >-
+          ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+              github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository }}
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          AB_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          AB_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          OLD_SCALE_ENABLED: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_ENABLED }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          $env:GIT_NO_REPLACE_OBJECTS='1'
+          $head=$env:AB_EVENT_HEAD
+          $eventBase=$env:AB_EVENT_BASE
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid AB event head'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect event head'}
+          if($title -cne 'test: measure #146 R1 sparse batch totals paired Windows baseline'){return}
+          if($env:OLD_SCALE_ENABLED -ceq 'true'){throw 'Do not combine the prior scale diagnostic'}
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Expected hosted Windows x64'}
+          $parent='1a5c0e7fe7a3194d14b264763cb608839432f78c'
+          $actualBase='5c4e2897bcbcc919e767a0b2a877a17052826f89'
+          if($eventBase -cnotin @('c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8',$actualBase)){throw 'Unrecognized event metadata'}
+          $headParents=git rev-list --parents -n 1 $head
+          if($LASTEXITCODE -ne 0 -or $headParents -cne "$head $parent"){throw 'Not direct reviewed R1 successor'}
+          $raw=@(git cat-file commit HEAD)
+          if($LASTEXITCODE -ne 0){throw 'Missing raw merge object'}
+          $rawParents=@(foreach($line in $raw){if(!$line){break};if($line.StartsWith('parent ')){$line.Substring(7)}})
+          $merge=git rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $rawParents.Count -ne 2 -or
+             $rawParents[0] -cne $actualBase -or $rawParents[1] -cne $head -or
+             $merge -cne $env:GITHUB_SHA -or $merge -cne $env:WORKBOX_P0_SMOKE_HEAD){throw 'Actual merge parents or candidate smoke context differ'}
+          $allowed=@('.github/workflows/cpp-prototype.yml','desktop-cpp/CMakeLists.txt',
+            'desktop-cpp/src/project_store.cpp','desktop-cpp/tests/project_listing_sparse_totals_test.py',
+            'desktop-cpp/tests/startup_r1_paired_baseline.py')
+          $changes=@(git diff --name-only $parent $head --)
+          if($LASTEXITCODE -ne 0 -or $changes.Count -ne 5 -or @($changes|Where-Object {$_ -cnotin $allowed}).Count -ne 0){throw 'Not exactly the reviewed R1 product/test-only paths'}
+          $originalExpected=[ordered]@{
+            'desktop-cpp'='cea5e79591e8c5d9180c5f577116ceb89a38616a'
+            'desktop-cpp/src'='a889e87d89dfbea33cd23c10a8030abf83404c17'
+            'desktop-cpp/src/project_store.cpp'='3e02405076983feae4d10d628986487fd2926eac'
+            'desktop-cpp/CMakeLists.txt'='29152eec7461bd238e75dfa73319cd5d058d8a01'
+          }
+          $candidateExpected=[ordered]@{
+            'desktop-cpp/src'='4e80e98c043894f14344d4be16ec36278861b143'
+            'desktop-cpp/src/project_store.cpp'='fd10f64b9611448fa96e859f8375fcc6adb37d5e'
+            'desktop-cpp/CMakeLists.txt'='eeec79129e698b28bcc670b5e630b1fe3100d637'
+            'desktop-cpp/tests/project_listing_sparse_totals_test.py'='21fc53302328210331d5bc09dd1a6f102fad08d2'
+            'desktop-cpp/tests/startup_perf_fixture_driver.py'='be488984e1612171e533200d7c4bfd2b9cb7c3b8'
+            'desktop-cpp/tests/startup_repeat_baseline.py'='a847bf0696611b6409c80e649bb5ff9ed5420e19'
+            'desktop-cpp/tests/startup_r1_paired_baseline.py'='6ff277ed140058d41cee10b250a3a3b0354b58fa'
+            'workbox'='c2e118fd37184bd00069e9ab416f694a453e2515'
+            'requirements-lock.txt'='d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
+          }
+          foreach($identity in @(@{ref=$parent;expected=$originalExpected},@{ref=$merge;expected=$candidateExpected})){
+            foreach($entry in $identity.expected.GetEnumerator()){
+              $actual=git rev-parse "$($identity.ref):$($entry.Key)"
+              if($LASTEXITCODE -ne 0 -or $actual -cne $entry.Value){throw "Exact source mismatch: $($entry.Key)"}
+            }
+          }
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Candidate working source changed since smoke'}
+          $repo=(Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=git -C $schemaRepo rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Unexpected historical fixture schema'}
+          $root=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).Path
+          $candidateExe=(Resolve-Path -LiteralPath (Join-Path $root 'build\Release\workbox_startup_perf_fixture.exe')).Path
+          $lock=(Resolve-Path -LiteralPath (Join-Path $root 'runtime-lock.json')).Path
+          $python=(Resolve-Path -LiteralPath $env:WORKBOX_P0_SMOKE_PYTHON).Path
+          $candidateSha=$env:WORKBOX_P0_SMOKE_EXE_SHA
+          $lockSha=$env:WORKBOX_P0_SMOKE_LOCK_SHA
+          $pythonSha=$env:WORKBOX_P0_SMOKE_PYTHON_SHA
+          function Same-SmokeBytes($path,$expectedSha){
+            if($expectedSha -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -cne $expectedSha){throw 'Successful same-run smoke input changed'}
+          }
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          Same-SmokeBytes (Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z') '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          $qt=(Resolve-Path -LiteralPath $env:WORKBOX_QT_ROOT).Path
+          if($qt -ine (Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3')){throw 'Wrong verified Qt SDK root'}
+          $out=Join-Path $env:RUNNER_TEMP 'workbox-cpp-r1-paired'
+          $legacy=Join-Path $root 'r1-original'
+          if((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath $legacy)){throw 'Stale paired output/build'}
+          $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
+          $os=Get-CimInstance Win32_OperatingSystem
+          if($disk.DriveType -ne [IO.DriveType]::Fixed -or $disk.DriveFormat -ine 'NTFS' -or
+             $disk.AvailableFreeSpace -lt 2GB -or $null -eq $os -or [uint64]$os.FreePhysicalMemory -lt 2097152){throw 'Paired build resource threshold not met'}
+          [void](New-Item -Path $out -ItemType Directory)
+          [void](New-Item -Path $legacy -ItemType Directory)
+          $originalSource=Join-Path $legacy 'source'
+          [void](New-Item -Path $originalSource -ItemType Directory)
+          $originalBuild=Join-Path $legacy 'build'
+          $archive=Join-Path $legacy 'desktop-cpp.tar'
+          $script='desktop-cpp/tests/startup_r1_paired_baseline.py'
+          [ordered]@{
+            schema=1; original_head=$parent; original_source_tree=$originalExpected['desktop-cpp/src'];
+            hosted_candidate_merge=$merge; candidate_head=$head; candidate_source_tree=$candidateExpected['desktop-cpp/src'];
+            actual_base=$actualBase; event_base_metadata=$eventBase; runner_image=$env:ImageVersion;
+            runner_os=$env:ImageOS; windows_version=[System.Environment]::OSVersion.VersionString;
+            run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT;
+            candidate_exe_sha256=$candidateSha; shared_runtime_lock_sha256=$lockSha; python_sha256=$pythonSha
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'context.json') -Encoding utf8
+          "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # Archive only the exact historical native tree already in the checkout.
+          # No second checkout, network download, existing workspace or worktree edits.
+          & git archive --format=tar "--output=$archive" $parent desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Exact original archive failed'}
+          & tar.exe -xf $archive -C $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original archive extraction failed'}
+          & $python -I -S -B $script verify-original --repo $repo --original-source $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original extracted file inventory differs'}
+          # Match the candidate successful P0 smoke configure exactly except its build/source directories.
+          $configureArgs=@('-S',(Join-Path $originalSource 'desktop-cpp'),'-B',$originalBuild,'-A','x64','-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
+            "-DCMAKE_PREFIX_PATH=$qt","-DQt6_DIR:PATH=$qt\lib\cmake\Qt6",
+            '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE',
+            '-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DBUILD_TESTING=OFF','-DWORKBOX_CPP_BUILD_GUI=ON',
+            '-DWORKBOX_CPP_STARTUP_PERF_FIXTURE=ON','-DWORKBOX_CPP_WEBENGINE_PROBE=OFF',
+            '-DWORKBOX_CPP_LIBARCHIVE_PROBE=OFF','-DWORKBOX_CPP_ZIP_METADATA_CHECKER=OFF',
+            '-DWORKBOX_CPP_PROFILE_INCLUDE=','-DWORKBOX_CPP_SPDLOG_INCLUDE=')
+          & cmake @configureArgs
+          if($LASTEXITCODE -ne 0){throw 'Original fixture configure failed'}
+          $candidateCache=Get-Content -LiteralPath (Join-Path $root 'build\CMakeCache.txt') -Raw
+          $originalCache=Get-Content -LiteralPath (Join-Path $originalBuild 'CMakeCache.txt') -Raw
+          foreach($pkg in @('Qt6','Qt6Core','Qt6Gui','Qt6Widgets','Qt6Test')){
+            $pattern="(?m)^$($pkg)_DIR:PATH=(.+?)\r?$"
+            $a=[regex]::Match($candidateCache,$pattern);$b=[regex]::Match($originalCache,$pattern)
+            $expected=(Resolve-Path -LiteralPath (Join-Path $qt "lib\cmake\$pkg")).Path
+            if(!$a.Success -or !$b.Success -or (Resolve-Path -LiteralPath $a.Groups[1].Value).Path -ine $expected -or
+               (Resolve-Path -LiteralPath $b.Groups[1].Value).Path -ine $expected){throw "Different Qt SDK resolution: $pkg"}
+          }
+          foreach($key in @('CMAKE_GENERATOR','CMAKE_GENERATOR_PLATFORM','CMAKE_GENERATOR_TOOLSET','CMAKE_CXX_FLAGS','CMAKE_CXX_FLAGS_RELEASE')){
+            $pattern="(?m)^$($key):[^=]+=([^\r\n]*)"
+            $a=[regex]::Match($candidateCache,$pattern);$b=[regex]::Match($originalCache,$pattern)
+            if(!$a.Success -or !$b.Success -or $a.Groups[1].Value -cne $b.Groups[1].Value){throw "Different build configuration: $key"}
+          }
+          & cmake --build $originalBuild --config Release --target workbox_startup_perf_fixture --parallel 1
+          if($LASTEXITCODE -ne 0){throw 'Original native P0 compile failed'}
+          & $python -I -S -B $script verify-original --repo $repo --original-source $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original extracted source changed during build'}
+          $originalExe=(Resolve-Path -LiteralPath (Join-Path $originalBuild 'Release\workbox_startup_perf_fixture.exe')).Path
+          $originalSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $originalExe).Hash.ToLowerInvariant()
+          foreach($file in @($originalExe,$candidateExe)){
+            if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $file) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          }
+          if($originalSha -ceq $candidateSha){throw 'Original and candidate output bytes identical'}
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $samples=Join-Path $out 'samples'
+          [void](New-Item -Path $samples -ItemType Directory)
+          [ordered]@{original_exe_sha256=$originalSha;candidate_exe_sha256=$candidateSha;
+            original_cache_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $originalBuild 'CMakeCache.txt')).Hash.ToLowerInvariant();
+            candidate_cache_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $root 'build\CMakeCache.txt')).Hash.ToLowerInvariant()
+          }|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'build.json') -Encoding utf8
+          & $python -I -S -B $script run --repo $repo --original-source $originalSource --out $samples --schema-repo $schemaRepo --original-exe $originalExe --candidate-exe $candidateExe --original-sha256 $originalSha --candidate-sha256 $candidateSha --runtime-lock $lock --runtime-lock-sha256 $lockSha
+          if($LASTEXITCODE -ne 0){throw 'Paired fixture incomplete; preserve receipts and no retry'}
+          Same-SmokeBytes $originalExe $originalSha
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $report=Get-Content -LiteralPath (Join-Path $samples 'summary.json') -Raw|ConvertFrom-Json
+          if(!$report.complete -or $report.attempts -ne 160){throw 'Incomplete same-runner paired receipt'}
+          Write-Host '160 validated original/R1 offscreen component samples; no ordinary startup, cold cache or full product ratio.'
+      - name: Save R1 paired original and candidate evidence
+        if: ${{ always() && steps.r1_paired_baseline.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-cpp-r1-paired-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workbox-cpp-r1-paired/*.json
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*.json
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*/*.json
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*/workbox-startup-perf-*/fixture.sqlite
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*/workbox-startup-perf-*/fixture.json
+          if-no-files-found: error
+          retention-days: 14
+
   # Internal draft PR only; repository owner must authorize exact reviewed head before a synchronize event.
   # Default: skipped. Not a release/deployment job or production dependency approval.
   zip-metadata-direct-source-qa:

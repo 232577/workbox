@@ -121,23 +121,35 @@ FileCheck checkCandidate(const std::filesystem::path& root, const std::filesyste
 }
 
 // Keep local creation-batch totals separate from result filters and any original-site batch.
-// UNION deduplicates paths to the same canonical project and also terminates corrupt cycles.
+// Own-batch membership needs no recursion. Only merge edges can add foreign-batch
+// membership; UNION deduplicates those paths and also terminates corrupt cycles.
 constexpr const char* listingSql = R"sql(
     WITH RECURSIVE
     search(term) AS (SELECT lower(?)),
-    intake_members(batch_id, project_id) AS (
-        SELECT batch_id, id FROM projects
+    merged_members(batch_id, project_id) AS (
+        SELECT p.batch_id, pm.target_id
+        FROM project_merges pm JOIN projects p ON p.id=pm.source_id
         UNION
-        SELECT im.batch_id, pm.target_id
-        FROM intake_members im JOIN project_merges pm ON pm.source_id=im.project_id
+        SELECT mm.batch_id, pm.target_id
+        FROM merged_members mm JOIN project_merges pm ON pm.source_id=mm.project_id
     ),
     intake_totals(batch_id, total) AS (
-        SELECT im.batch_id, COUNT(*)
-        FROM intake_members im JOIN projects valid ON valid.id=im.project_id
-        WHERE NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=valid.id)
-          AND NOT EXISTS (SELECT 1 FROM project_deletions gone
-                          WHERE gone.project_id=valid.id AND gone.deleted_at IS NOT NULL)
-        GROUP BY im.batch_id
+        SELECT batch_id, SUM(total) FROM (
+            SELECT p.batch_id, COUNT(*) AS total
+            FROM projects p
+            WHERE NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM project_deletions gone
+                              WHERE gone.project_id=p.id AND gone.deleted_at IS NOT NULL)
+            GROUP BY p.batch_id
+            UNION ALL
+            SELECT mm.batch_id, COUNT(*)
+            FROM merged_members mm JOIN projects valid ON valid.id=mm.project_id
+            WHERE mm.batch_id IS NOT valid.batch_id
+              AND NOT EXISTS (SELECT 1 FROM project_merges pm WHERE pm.source_id=valid.id)
+              AND NOT EXISTS (SELECT 1 FROM project_deletions gone
+                              WHERE gone.project_id=valid.id AND gone.deleted_at IS NOT NULL)
+            GROUP BY mm.batch_id
+        ) GROUP BY batch_id
     )
     SELECT p.id, p.name, p.status, p.urgent, d.due_date, b.name, pb.project_id IS NOT NULL,
            COALESCE(bt.total, 0), b.id, p.created_at, substr(d.notes,1,121)

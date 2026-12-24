@@ -156,6 +156,10 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME cpp_project_listing_sparse_totals_contract
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_listing_sparse_totals_test.py")
+    set_tests_properties(cpp_project_listing_sparse_totals_contract PROPERTIES TIMEOUT 30)
     if(TARGET workbox_startup_perf_fixture)
         # Pure parser/schema-fixture tests only. Native run is a separate,
         # explicit reviewed command, never part of the ordinary CTest gate.
