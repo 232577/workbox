@@ -640,14 +640,21 @@ jobs:
           if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid AB event head'}
           $title=git show -s --format=%s $head
           if($LASTEXITCODE -ne 0){throw 'Cannot inspect event head'}
-          if($title -cne 'test: measure #146 R1 sparse batch totals paired Windows baseline'){return}
+          if($title -cne 'test: retry #146 R1 paired baseline R1.1 raw original archive'){return}
           if($env:OLD_SCALE_ENABLED -ceq 'true'){throw 'Do not combine the prior scale diagnostic'}
           if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Expected hosted Windows x64'}
           $parent='1a5c0e7fe7a3194d14b264763cb608839432f78c'
+          $failed='2f2264f923c6448d681f7921fa6fbcbbebfc66b0'
           $actualBase='5c4e2897bcbcc919e767a0b2a877a17052826f89'
           if($eventBase -cnotin @('c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8',$actualBase)){throw 'Unrecognized event metadata'}
           $headParents=git rev-list --parents -n 1 $head
-          if($LASTEXITCODE -ne 0 -or $headParents -cne "$head $parent"){throw 'Not direct reviewed R1 successor'}
+          if($LASTEXITCODE -ne 0 -or $headParents -cne "$head $failed"){throw 'Not direct reviewed R1.1 successor'}
+          $failedParents=git rev-list --parents -n 1 $failed
+          if($LASTEXITCODE -ne 0 -or $failedParents -cne "$failed $parent"){throw 'Wrong failed R1 predecessor'}
+          $retryChanges=@(git diff --name-only $failed $head --)
+          if($LASTEXITCODE -ne 0 -or $retryChanges.Count -ne 2 -or
+             '.github/workflows/cpp-prototype.yml' -cnotin $retryChanges -or
+             'desktop-cpp/tests/startup_r1_paired_baseline.py' -cnotin $retryChanges){throw 'R1.1 may change only its two test paths'}
           $raw=@(git cat-file commit HEAD)
           if($LASTEXITCODE -ne 0){throw 'Missing raw merge object'}
           $rawParents=@(foreach($line in $raw){if(!$line){break};if($line.StartsWith('parent ')){$line.Substring(7)}})
@@ -673,7 +680,7 @@ jobs:
             'desktop-cpp/tests/project_listing_sparse_totals_test.py'='21fc53302328210331d5bc09dd1a6f102fad08d2'
             'desktop-cpp/tests/startup_perf_fixture_driver.py'='be488984e1612171e533200d7c4bfd2b9cb7c3b8'
             'desktop-cpp/tests/startup_repeat_baseline.py'='a847bf0696611b6409c80e649bb5ff9ed5420e19'
-            'desktop-cpp/tests/startup_r1_paired_baseline.py'='6ff277ed140058d41cee10b250a3a3b0354b58fa'
+            'desktop-cpp/tests/startup_r1_paired_baseline.py'='8ebb105c6f72cb0d8bed4eb474f55556bb306c5b'
             'workbox'='c2e118fd37184bd00069e9ab416f694a453e2515'
             'requirements-lock.txt'='d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
           }
@@ -720,7 +727,7 @@ jobs:
           $archive=Join-Path $legacy 'desktop-cpp.tar'
           $script='desktop-cpp/tests/startup_r1_paired_baseline.py'
           [ordered]@{
-            schema=1; original_head=$parent; original_source_tree=$originalExpected['desktop-cpp/src'];
+            schema=1; failed_predecessor=$failed; archive_autocrlf='false'; archive_eol='lf'; original_head=$parent; original_source_tree=$originalExpected['desktop-cpp/src'];
             hosted_candidate_merge=$merge; candidate_head=$head; candidate_source_tree=$candidateExpected['desktop-cpp/src'];
             actual_base=$actualBase; event_base_metadata=$eventBase; runner_image=$env:ImageVersion;
             runner_os=$env:ImageOS; windows_version=[System.Environment]::OSVersion.VersionString;
@@ -730,7 +737,11 @@ jobs:
           "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
           # Archive only the exact historical native tree already in the checkout.
           # No second checkout, network download, existing workspace or worktree edits.
-          & git archive --format=tar "--output=$archive" $parent desktop-cpp
+          # Hosted Git's core.autocrlf=true transformed 76/123 original blobs.
+          # Set archive-only config explicitly (never persist Git config or
+          # normalize the extracted files). The exact full raw blob check below
+          # remains mandatory, including after the original fixture build.
+          & git -c core.autocrlf=false -c core.eol=lf archive --format=tar "--output=$archive" $parent desktop-cpp
           if($LASTEXITCODE -ne 0){throw 'Exact original archive failed'}
           & tar.exe -xf $archive -C $originalSource
           if($LASTEXITCODE -ne 0){throw 'Original archive extraction failed'}

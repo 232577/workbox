@@ -48,6 +48,8 @@ def driver():
 def verify_original(d,repo,original_dir):
     """Verify every extracted original desktop-cpp file to the exact Git tree."""
     root=d.plain_path(original_dir,True)
+    tree=subprocess.check_output(["git","-C",str(repo),"rev-parse",ORIGINAL+":desktop-cpp"],timeout=15).decode("ascii").strip()
+    require(tree=="cea5e79591e8c5d9180c5f577116ceb89a38616a","original archive Git tree mismatch")
     values=subprocess.check_output(["git","-C",str(repo),"ls-tree","-rz",ORIGINAL,"--","desktop-cpp"],timeout=15)
     expect={}
     for item in values.split(b"\x00"):
@@ -65,7 +67,14 @@ def verify_original(d,repo,original_dir):
         else:
             d.plain_path(p,False);blob=p.read_bytes()
             found[p.relative_to(root).as_posix()]=hashlib.sha1(b"blob "+str(len(blob)).encode()+b"\x00"+blob).hexdigest()
-    require(found==expect and len(found)>100,"original extracted source differs from exact Git tree")
+    require(len(expect)==123,"unexpected exact original file count")
+    # Preserve strict raw Git blob equality. Never normalize extracted bytes.
+    if found!=expect:
+        missing=sorted(expect.keys()-found.keys())
+        extra=sorted(found.keys()-expect.keys())
+        different=sorted(k for k in expect.keys()&found.keys() if expect[k]!=found[k])
+        raise ValueError(f"original extracted source differs: missing={len(missing)} {missing[:4]}, "
+                         f"extra={len(extra)} {extra[:4]}, raw blob mismatch={len(different)} {different[:4]}")
     return len(found)
 
 
