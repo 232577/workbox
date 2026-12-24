@@ -160,6 +160,14 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_listing_sparse_totals_test.py")
     set_tests_properties(cpp_project_listing_sparse_totals_contract PROPERTIES TIMEOUT 30)
+    add_executable(project_board_projection_test tests/project_board_projection_test.cpp)
+    target_include_directories(project_board_projection_test PRIVATE src)
+    target_compile_features(project_board_projection_test PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(project_board_projection_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME cpp_project_board_projection_contract COMMAND project_board_projection_test)
+    set_tests_properties(cpp_project_board_projection_contract PROPERTIES TIMEOUT 30)
     if(TARGET workbox_startup_perf_fixture)
         # Pure parser/schema-fixture tests only. Native run is a separate,
         # explicit reviewed command, never part of the ordinary CTest gate.

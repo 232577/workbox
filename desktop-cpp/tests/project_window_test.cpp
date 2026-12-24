@@ -1,6 +1,7 @@
 #include "prototype_window.hpp"
 #include "original_site_snapshot.hpp"
 #include "project_store.hpp"
+#include "board_projection_reference.hpp"
 #include "startup_preference.hpp"
 
 #include <QAbstractItemView>
@@ -707,6 +708,103 @@ void testFontScale(const std::filesystem::path& source)
     window = workbox::prototype::createPrototypeWindow(source);
     check(control<QSlider>(*window, QStringLiteral("界面字号")).value() == 108,
           "Reopening the prototype did not restore the saved percentage.");
+}
+
+// Read the actual Qt lane models through the ordinary board. The independent
+// frozen grouping oracle consumes a real anonymous ProjectStore projection,
+// not a second copy of the replacement algorithm.
+void testBoardProjectionOracle(const std::filesystem::path& source)
+{
+    using namespace workbox::prototype;
+    const ProjectStore store(source);
+    const auto window = createPrototypeWindow(source, PrototypeLayout::boardFirst);
+    window->show();
+    QTest::qWait(180);
+    auto& table = control<QTableView>(*window, QStringLiteral("项目清单"));
+    const std::array<QListView*,3> lanes{
+        &control<QListView>(*window, QStringLiteral("待开发列")),
+        &control<QListView>(*window, QStringLiteral("待交付列")),
+        &control<QListView>(*window, QStringLiteral("已完成列"))};
+    const auto decoded=[](const std::string& s) {
+        return QString::fromUtf8(s.data(),static_cast<qsizetype>(s.size()));
+    };
+    const auto compare=[&](std::string_view search, bool archived, bool selectEach) {
+        const auto listing=store.listProjects(search,std::nullopt,archived);
+        const auto& projects=listing.projects;
+        const auto expected=board_reference::threePassProjection(static_cast<int>(projects.size()),
+            std::nullopt,[&](int row)->const Project& { return projects.at(row); });
+        check(table.model()->rowCount()==static_cast<int>(projects.size()),"table projection count differs");
+        for (std::size_t lane=0;lane<lanes.size();++lane) {
+            auto& view=*lanes[lane];
+            check(view.model()->rowCount()==static_cast<int>(expected[lane].size()),
+                "actual Qt lane row count differs from original grouping");
+            bool selected=false;
+            for (std::size_t row=0;row<expected[lane].size();++row) {
+                const auto ref=expected[lane][row];
+                const auto& p=projects.at(ref.sourceRow);
+                const auto index=view.model()->index(static_cast<int>(row),0);
+                check(index.isValid() && index.flags().testFlag(Qt::ItemIsSelectable)!=ref.header,
+                    "Qt card/header selection identity changed");
+                QString title, caption, tooltip;
+                if(ref.header) {
+                    const auto choice=board_reference::group(p,std::nullopt);
+                    const auto name=choice.kind==2
+                        ? QStringLiteral("%1（%2）").arg(decoded(p.originalSiteBatch->label),decoded(p.originalSiteBatch->id))
+                        : choice.receipt ? decoded(choice.receipt->label) : decoded(p.batchName);
+                    const auto count=choice.kind==2 ? p.originalSiteBatch->total
+                        : choice.receipt ? choice.receipt->total : p.intakeBatchTotal;
+                    title=choice.kind==3 ? QStringLiteral("未分批")
+                        : name+QStringLiteral("  共 ")+QString::number(static_cast<qlonglong>(count))+QStringLiteral(" 项");
+                    caption=title;
+                    tooltip=QStringLiteral("批次总数不随当前筛选变化。");
+                } else {
+                    title=decoded(p.name);
+                    if(p.websiteCompleted) title+=QStringLiteral("  ·  网页已完成");
+                    else if(p.collaboration==SyncState::pending) title+=QStringLiteral(" · 待同步");
+                    else if(p.collaboration==SyncState::applied) title+=QStringLiteral(" · 已同步");
+                    else if(p.collaboration==SyncState::review) title+=QStringLiteral(" · 待核对");
+                    auto urgency=decoded(p.originalUrgency).trimmed();
+                    if(urgency.isEmpty() && p.urgent) urgency=QStringLiteral("加急");
+                    if(urgency==QStringLiteral("普通") || urgency==QStringLiteral("正常") ||
+                        urgency==QStringLiteral("一般") || urgency==QStringLiteral("默认")) urgency.clear();
+                    caption=title;
+                    if(!urgency.isEmpty()) caption+=QStringLiteral(" · ")+urgency;
+                    tooltip=QStringLiteral("<qt>%1</qt>").arg(caption.toHtmlEscaped());
+                }
+                check(index.data(Qt::DisplayRole).toString()==title &&
+                      index.data(Qt::AccessibleTextRole).toString()==caption &&
+                      index.data(Qt::ToolTipRole).toString()==tooltip,
+                    "actual Qt lane header/card caption order differs from original grouping");
+                if(selectEach && !ref.header && !selected) {
+                    view.scrollTo(index);
+                    QTest::qWait(40);
+                    const auto rect=view.visualRect(index);
+                    check(!rect.isEmpty() && view.viewport()->rect().contains(rect.center()),"card not reachable");
+                    QTest::mouseClick(view.viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
+                    const auto rows=table.selectionModel()->selectedRows();
+                    check(rows.size()==1 && rows.front().row()==ref.sourceRow &&
+                          table.selectionModel()->currentIndex().row()==ref.sourceRow,
+                        "actual Qt card mapped to the wrong source row");
+                    selected=true;
+                }
+            }
+        }
+    };
+    compare({},false,true);
+    auto& search=control<QLineEdit>(*window,QStringLiteral("搜索项目"));
+    search.setText(QStringLiteral("匿名测试待交件"));
+    QTest::qWait(300);
+    compare("匿名测试待交件",false,true);
+    search.clear();
+    QTest::qWait(300);
+    compare({},false,false);
+    auto& archives=control<QComboBox>(*window,QStringLiteral("归档范围"));
+    archives.setCurrentIndex(1);
+    QTest::qWait(180);
+    compare({},true,true);
+    archives.setCurrentIndex(0);
+    QTest::qWait(180);
+    compare({},false,false);
 }
 
 void testBoardLanes(const std::filesystem::path& source)
@@ -1727,6 +1825,7 @@ int main(int argc, char* argv[])
         testProjectDetailsEdit(source);
         testFontScale(source);
         testBoardLanes(source);
+        testBoardProjectionOracle(source);
         testLaneCompaction(source);
         return 0;
     } catch (const std::exception& error) {

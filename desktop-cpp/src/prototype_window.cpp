@@ -1,6 +1,7 @@
 #include "prototype_window.hpp"
 
 #include "project_store.hpp"
+#include "project_board_projection.hpp"
 #include "startup_settings_row.hpp"
 #include "startup_preference.hpp"
 #ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
@@ -78,7 +79,6 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include <exception>
 #include <functional>
 #include <future>
-#include <map>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_map>
@@ -276,9 +276,18 @@ public:
 
     std::optional<std::int64_t> selectedReceipt() const { return selectedReceipt_; }
 
+    const BoardProjection& boardProjection() const
+    {
+        // A list-only session need not build or retain any board row plan.
+        if (!boardProjection_) boardProjection_.emplace(buildBoardProjection(rowCount(), selectedReceipt_,
+            [this](int row) -> const Project& { return projects_[row]; }));
+        return *boardProjection_;
+    }
+
     void replace(std::vector<Project> projects, std::optional<std::int64_t> selectedReceipt)
     {
         beginResetModel();
+        boardProjection_.reset();
         projects_ = std::move(projects);
         selectedReceipt_ = selectedReceipt;
         endResetModel();
@@ -287,12 +296,13 @@ public:
 private:
     std::vector<Project> projects_;
     std::optional<std::int64_t> selectedReceipt_;
+    mutable std::optional<BoardProjection> boardProjection_;
 };
 
 class ProjectLaneModel final : public QAbstractListModel {
 public:
-    ProjectLaneModel(ProjectModel& source, Status primary, std::optional<Status> secondary, QObject* parent)
-        : QAbstractListModel(parent), source_(source), primary_(primary), secondary_(secondary)
+    ProjectLaneModel(ProjectModel& source, std::size_t lane, QObject* parent)
+        : QAbstractListModel(parent), source_(source), lane_(lane)
     {
         connect(&source_, &QAbstractItemModel::modelReset, this, [this] { rebuild(); });
         rebuild();
@@ -365,8 +375,6 @@ private:
             return projectId == other.projectId && groupId == other.groupId;
         }
     };
-    struct Group { QString title; std::string identity; std::vector<int> sources; };
-
     void applyEntries(std::vector<Entry> next, std::vector<int> mapping)
     {
         const auto oldSize = entries_.size();
@@ -408,64 +416,37 @@ private:
 
     void rebuild()
     {
+        const auto& plan = source_.boardProjection().lanes.at(lane_);
         std::vector<Entry> next;
+        next.reserve(plan.rows.size());
         std::vector<int> mapping(source_.rowCount(), -1);
-        projectCount_ = 0;
-        enum class BatchSource { creation, receipt, original, unassigned };
-        std::map<std::pair<BatchSource, std::string>, std::size_t> groupPositions;
-        std::vector<Group> groups;
-        const auto appendProject = [this, &mapping, &next](int sourceRow) {
-            const auto& project = *source_.projectAt(sourceRow);
-            mapping[sourceRow] = static_cast<int>(next.size());
-            const auto title = decode(project.name);
-            next.push_back({sourceRow, project.websiteCompleted ? title + QStringLiteral("  ·  网页已完成")
-                                   : withSyncStatus(title, project.collaboration), project.id, {},
-                            boardUrgency(project)});
-        };
-        for (int i = 0; i < source_.rowCount(); ++i) {
-            const auto& p = *source_.projectAt(i);
-            const auto laneState = p.websiteCompleted ? Status::delivered : p.status;
-            if (laneState != primary_ && (!secondary_ || laneState != *secondary_)) continue;
-            ++projectCount_;
-            if (primary_ == Status::delivered) {
-                appendProject(i);
+        projectCount_ = plan.projectCount;
+        const auto selected = source_.selectedReceipt();
+        for (const auto& ref : plan.rows) {
+            const auto& p = *source_.projectAt(ref.sourceRow);
+            if (!ref.header) {
+                mapping[ref.sourceRow] = static_cast<int>(next.size());
+                const auto title = decode(p.name);
+                next.push_back({ref.sourceRow, p.websiteCompleted ? title + QStringLiteral("  ·  网页已完成")
+                                       : withSyncStatus(title, p.collaboration), p.id, {}, boardUrgency(p)});
                 continue;
             }
-            const auto selected = source_.selectedReceipt();
-            const auto match = selected ? std::find_if(p.receiptBatches.begin(), p.receiptBatches.end(),
-                [selected](const auto& batch) { return batch.id == *selected; }) : p.receiptBatches.end();
-            const bool explicitReceipt = match != p.receiptBatches.end();
-            const auto site = !explicitReceipt && p.originalSiteBatch.has_value();
-            const bool unassigned = !explicitReceipt && !site && p.originalSiteBinding.has_value();
-            const auto receipt = explicitReceipt ? &*match
-                : !site && !unassigned && !p.receiptBatches.empty() ? &p.receiptBatches.back() : nullptr;
-            const auto key = site ? std::make_pair(BatchSource::original, p.originalSiteBatch->id)
-                : receipt ? std::make_pair(BatchSource::receipt, std::to_string(receipt->id))
-                : unassigned ? std::make_pair(BatchSource::unassigned, std::string{})
-                : std::make_pair(BatchSource::creation, std::to_string(p.intakeBatchId));
-            auto [position, inserted] = groupPositions.emplace(key, groups.size());
-            if (inserted) {
-                const auto name = site
-                    ? QStringLiteral("%1（%2）").arg(decode(p.originalSiteBatch->label), decode(p.originalSiteBatch->id))
-                    : receipt ? decode(receipt->label) : decode(p.batchName);
-                const auto total = site ? p.originalSiteBatch->total : receipt ? receipt->total : p.intakeBatchTotal;
-                groups.push_back({unassigned ? QStringLiteral("未分批")
-                    : name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
-                        + QStringLiteral(" 项"),
-                    std::to_string(static_cast<int>(key.first)) + ":" + key.second, {}});
-            }
-            groups[position->second].sources.push_back(i);
-        }
-        for (const auto& group : groups) {
-            next.push_back({-1, group.title, 0, group.identity});
-            for (const auto row : group.sources) appendProject(row);
+            const auto choice = boardGroup(p, selected);
+            const auto site = choice.kind == BoardBatchSource::original;
+            const auto* receipt = choice.receipt;
+            const auto name = site
+                ? QStringLiteral("%1（%2）").arg(decode(p.originalSiteBatch->label), decode(p.originalSiteBatch->id))
+                : receipt ? decode(receipt->label) : decode(p.batchName);
+            const auto total = site ? p.originalSiteBatch->total : receipt ? receipt->total : p.intakeBatchTotal;
+            next.push_back({-1, choice.kind == BoardBatchSource::unassigned ? QStringLiteral("未分批")
+                : name + QStringLiteral("  共 ") + QString::number(static_cast<qlonglong>(total))
+                    + QStringLiteral(" 项"), 0, boardGroupIdentity(choice)});
         }
         applyEntries(std::move(next), std::move(mapping));
     }
 
     ProjectModel& source_;
-    Status primary_;
-    std::optional<Status> secondary_;
+    std::size_t lane_;
     std::vector<Entry> entries_;
     std::vector<int> rowMapping_;
     int projectCount_ = 0;
@@ -1779,7 +1760,7 @@ private:
             lane->setProperty("startupPerfLaneKind",static_cast<int>(i));
 #endif
             lane->setAccessibleName(i == 2 ? QStringLiteral("已完成列") : statusName(keys[i]) + QStringLiteral("列"));
-            auto* proxy = new ProjectLaneModel(*model_, keys[i], i == 0 ? std::optional{Status::active} : std::nullopt, lane);
+            auto* proxy = new ProjectLaneModel(*model_, i, lane);
             lane->setModel(proxy);
             lane->setModelColumn(0);
             lane->setWordWrap(true);
