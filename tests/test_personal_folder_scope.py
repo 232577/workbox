@@ -359,3 +359,74 @@ def test_folder_feedback_id_navigation_is_generation_bound(personal,created):
     assert selected==[normal[1]]
     summary=FloatingController._stale_folder_message(result)
     assert '收进 1 个文件' in summary and '21' not in summary and '22' not in summary
+
+
+@pytest.mark.parametrize(('mode','claimed','expect_keyword'),[
+    ('unobserved',None,False),
+    ('verified-local',None,False),
+    ('active',A.username,True),
+    ('active',None,True),
+    ('pending',None,True),
+    ('unobserved','',True),
+])
+def test_ordinary_preview_preserves_legacy_local_callback_and_scoped_forwarding(tmp_path,monkeypatch,mode,claimed,expect_keyword):
+    svc,site,ids=fixture(tmp_path)
+    if mode=='active':
+        observe(svc,A,TA)
+    elif mode in ('verified-local','pending'):
+        token=ReviewGeneration()
+        if mode=='pending':
+            token.set()
+        svc.observe_personal_folder_context(None,token)
+    source=tmp_path/'匿名普通材料.txt'
+    source.write_bytes(b'anonymous routing contract')
+    routed=[]
+    result=dict(candidates=[],requires_choice=False,basis='anonymous')
+    if expect_keyword:
+        def original(path,*,personal_account):
+            routed.append((path,personal_account))
+            return result
+    else:
+        def original(path):
+            routed.append((path,'legacy local'))
+            return result
+    monkeypatch.setattr(svc,'file_routing',original)
+    assert svc.direct_file_routing(source,personal_account=claimed) is result
+    assert routed==[(source,claimed if expect_keyword else 'legacy local')]
+    assert source.read_bytes()==b'anonymous routing contract' and counts(svc)==[0,0,0,0]
+
+
+def test_verified_local_preflight_retains_actual_error_and_never_copies(tmp_path,monkeypatch):
+    svc,site,ids=fixture(tmp_path)
+    svc.observe_personal_folder_context(None,ReviewGeneration())
+    source=tmp_path/'匿名连接检查.txt'
+    source.write_bytes(b'anonymous source')
+    def old_callback(path):
+        assert path==source
+        raise ValueError('拒绝目录联接')
+    monkeypatch.setattr(svc,'file_routing',old_callback)
+    with pytest.raises(ValueError,match='拒绝目录联接'):
+        svc.receive_path(source)
+    facts=svc.intake_log.list_recent()
+    assert facts[0]['status']=='failed' and '目录联接' in facts[0]['message']
+    assert source.read_bytes()==b'anonymous source' and counts(svc)==[0,0,0,0]
+
+
+@pytest.mark.parametrize('scoped',[False,True])
+def test_numeric_preview_keeps_review_gate_and_never_falls_into_ordinary_callback(tmp_path,monkeypatch,scoped):
+    svc,site,ids=fixture(tmp_path)
+    numbered=replace(TA,id='451',title='3.24通道温控软件')
+    literal=replace(TA,id='452',title='24通道温控软件')
+    site.sync(A,(TA,numbered,literal))
+    if scoped:
+        svc.observe_personal_folder_context(Snapshot(A,(TA,numbered,literal)),ReviewGeneration())
+    source=tmp_path/'24通道温控软件.txt'
+    source.write_bytes(b'anonymous numeric ambiguity')
+    expected={site.binding_for_task(A,numbered),site.binding_for_task(A,literal)} if scoped else set()
+    def ordinary(*args,**kwargs):
+        pytest.fail('numeric uncertainty must not reach ordinary callback')
+    monkeypatch.setattr(svc,'file_routing',ordinary)
+    routing=svc.direct_file_routing(source,personal_account=A.username if scoped else None)
+    assert routing['number_review'] and routing['requires_choice']
+    assert {row['id'] for row in routing['candidates']}==expected
+    assert source.read_bytes()==b'anonymous numeric ambiguity' and counts(svc)==[0,0,0,0]

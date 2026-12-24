@@ -807,6 +807,11 @@ class DesktopService(WorkBox):
     def direct_file_routing(self, path, *, personal_account=None):
         """File-drop preview only; no alternate title is an assignment or a new project."""
         if not needs_numeric_check(Path(path).name):
+            context = self.personal_folder_context()
+            # Preserve the legacy local callback signature, not a new authorization path.
+            if personal_account is None and (context is None or
+                    (context[0] is None and not context[1].is_set())):
+                return self.file_routing(path)
             return self.file_routing(path, personal_account=personal_account)
         account = site_account(personal_account) if personal_account else None
         routing = self._file_routing(path, account, number_review=True)
