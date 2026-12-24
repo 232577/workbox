@@ -42,6 +42,13 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include "components/basicinput/ComboBox.h"
 #include "components/textfields/LineEdit.h"
 #endif
+#ifdef WORKBOX_CPP_USE_FLUENT_DATAGRID
+#include "components/collections/DataGrid.h"
+#include "components/scrolling/ScrollBar.h"
+#include "design/Spacing.h"
+#include <QProxyStyle>
+#include <QStyleOptionSlider>
+#endif
 #include <QLineEdit>
 #include <QList>
 #include <QListView>
@@ -93,6 +100,119 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include <utility>
 
 namespace {
+#ifdef WORKBOX_CPP_USE_FLUENT_DATAGRID
+// The upstream ScrollBar paints a rounded thumb inside a 1.5px inset,
+// with a 16px minimum and no line buttons, but leaves press/drag handling to
+// QScrollBar. Native Qt styles otherwise reserve line-button space and derive
+// an unrelated slider rectangle (the visible top thumb cannot be grabbed).
+// This object supplies only the corresponding Qt hit/slider geometry. The
+// upstream widget still paints, animates, owns the range and receives all
+// normal QScrollBar events. No vendor source or drawing routine is changed.
+class DataGridScrollInteractionStyle final : public QProxyStyle {
+    struct Geometry { QRect groove; QRect thumb; QRect before; QRect after; bool reverse{}; };
+    static Geometry geometry(const QStyleOptionSlider& option)
+    {
+        const bool vertical=option.orientation==Qt::Vertical;
+        const QRectF track=QRectF(option.rect).adjusted(1.5,1.5,-1.5,-1.5);
+        const qreal length=vertical?track.height():track.width();
+        if(length<=0.0) return {};
+        const int begin=qRound(vertical?track.top():track.left());
+        const int extent=qRound(length);
+        if(extent<=0) return {};
+        const qreal range=static_cast<qreal>(option.maximum)-option.minimum;
+        const qreal page=std::max<qreal>(1.0,option.pageStep);
+        const qreal thumb=std::clamp(range>0.0?length*page/(range+page):length,
+                                    std::min<qreal>(16.0,length),length);
+        const bool reverse=option.upsideDown!=(!vertical && option.direction==Qt::RightToLeft);
+        qreal ratio=range>0.0?std::clamp((static_cast<qreal>(option.sliderPosition)-option.minimum)/range,0.0,1.0):0.0;
+        if(reverse) ratio=1.0-ratio;
+        const int thumbExtent=std::clamp(qRound(thumb),1,extent);
+        const int offset=std::clamp(qRound((length-thumb)*ratio),0,extent-thumbExtent);
+        const auto band=[&](int start,int size) {
+            return vertical?QRect(option.rect.left(),start,option.rect.width(),size)
+                           :QRect(start,option.rect.top(),size,option.rect.height());
+        };
+        Geometry result;
+        result.groove=band(begin,extent);
+        result.thumb=band(begin+offset,thumbExtent);
+        const int outerBegin=vertical?option.rect.top():option.rect.left();
+        const int outerEnd=vertical?option.rect.bottom():option.rect.right();
+        const int thumbBegin=begin+offset;
+        const int thumbEnd=thumbBegin+thumbExtent-1;
+        result.before=band(outerBegin,std::max(0,thumbBegin-outerBegin));
+        result.after=band(thumbEnd+1,std::max(0,outerEnd-thumbEnd));
+        result.reverse=reverse;
+        return result;
+    }
+    static const QStyleOptionSlider* overlayOption(ComplexControl control,const QStyleOptionComplex* option,
+                                                   const QWidget* widget)
+    {
+        if(control!=CC_ScrollBar || !qobject_cast<const fluent::scrolling::ScrollBar*>(widget)) return nullptr;
+        return qstyleoption_cast<const QStyleOptionSlider*>(option);
+    }
+public:
+    QRect subControlRect(ComplexControl control,const QStyleOptionComplex* option,
+                         SubControl sub,const QWidget* widget=nullptr) const override
+    {
+        const auto* slider=overlayOption(control,option,widget);
+        if(!slider) return QProxyStyle::subControlRect(control,option,sub,widget);
+        const auto g=geometry(*slider);
+        switch(sub) {
+        case SC_ScrollBarSlider: return g.thumb;
+        case SC_ScrollBarGroove: return g.groove;
+        case SC_ScrollBarSubPage: return g.reverse?g.after:g.before;
+        case SC_ScrollBarAddPage: return g.reverse?g.before:g.after;
+        case SC_ScrollBarSubLine: case SC_ScrollBarAddLine:
+        case SC_ScrollBarFirst: case SC_ScrollBarLast: return {};
+        default: return QProxyStyle::subControlRect(control,option,sub,widget);
+        }
+    }
+    SubControl hitTestComplexControl(ComplexControl control,const QStyleOptionComplex* option,
+                                     const QPoint& point,const QWidget* widget=nullptr) const override
+    {
+        const auto* slider=overlayOption(control,option,widget);
+        if(!slider) return QProxyStyle::hitTestComplexControl(control,option,point,widget);
+        const auto g=geometry(*slider);
+        if(g.thumb.contains(point)) return SC_ScrollBarSlider;
+        if(g.before.contains(point)) return g.reverse?SC_ScrollBarAddPage:SC_ScrollBarSubPage;
+        if(g.after.contains(point)) return g.reverse?SC_ScrollBarSubPage:SC_ScrollBarAddPage;
+        return SC_None;
+    }
+};
+void installDataGridInteractionStyle(fluent::collections::DataGrid& grid)
+{
+    for(auto* bar:{grid.verticalFluentScrollBar(),grid.horizontalFluentScrollBar()}) {
+        auto* interaction=new DataGridScrollInteractionStyle;
+        interaction->setParent(bar);
+        bar->setStyle(interaction);
+    }
+}
+void reserveDataGridTextWidth(fluent::collections::DataGrid& grid)
+{
+    // Keep the existing column names, order and minimum content budgets. The
+    // original upstream delegate additionally reserves Spacing::Medium on each
+    // side. In particular, keep the ordinary batch text slot, and size dates
+    // for a complete YYYY-MM-DD even at the existing maximum 110% font scale.
+    const auto enlarged=[](QFont font) {
+        if(font.pixelSize()>0) font.setPixelSize(qCeil(font.pixelSize()*1.10));
+        else if(font.pointSizeF()>0) font.setPointSizeF(font.pointSizeF()*1.10);
+        return font;
+    };
+    const QFontMetrics text(enlarged(grid.font()));
+    const QFontMetrics header(enlarged(grid.horizontalHeader()->font()));
+    const int padding=2*Spacing::Medium;
+    const int nativeMargin=2*(grid.style()->pixelMetric(QStyle::PM_FocusFrameHMargin,nullptr,&grid)+1);
+    int digit=0;
+    for(const auto c:QStringLiteral("0123456789")) digit=std::max(digit,text.horizontalAdvance(c));
+    const int dateWidth=8*digit+2*text.horizontalAdvance(QChar(u'-'))+padding+nativeMargin+1;
+    grid.setColumnWidth(2,std::max(grid.columnWidth(2),128+padding));
+    grid.setColumnWidth(3,std::max(grid.columnWidth(3),dateWidth));
+    for(int column=1;column<grid.model()->columnCount();++column) {
+        const int labelWidth=header.horizontalAdvance(grid.model()->headerData(column,Qt::Horizontal).toString())+padding+1;
+        grid.setColumnWidth(column,std::max(grid.columnWidth(column),labelWidth));
+    }
+}
+#endif
 #ifdef WORKBOX_CPP_USE_FLUENT_STYLE
 using WorkspaceComboBox = fluent::basicinput::ComboBox;
 using WorkspaceActionButton = fluent::basicinput::Button;
@@ -947,6 +1067,19 @@ public:
         table_ = new StartupPerfTableView;
         table_->setItemDelegate(new StartupPerfTableDelegate(table_));
         table_->setObjectName(QStringLiteral("startupPerfProjectTable"));
+#elif defined(WORKBOX_CPP_USE_FLUENT_DATAGRID)
+        // Reuse the original upstream collection view, including its own header,
+        // delegate, focus/selection and overlay chrome; the project model stays ours.
+        auto* grid = new fluent::collections::DataGrid;
+        installDataGridInteractionStyle(*grid);
+        grid->setSelectionMode(fluent::collections::SelectionMode::Extended);
+        grid->horizontalHeader()->setSectionsMovable(false);
+        // Keep the existing Qt list density and font-scale anchor contract.
+        grid->verticalHeader()->setMinimumSectionSize(1);
+        grid->verticalHeader()->setDefaultSectionSize(
+            grid->style()->pixelMetric(QStyle::PM_HeaderDefaultSectionSizeVertical,
+                                       nullptr, grid->verticalHeader()));
+        table_ = grid;
 #else
         table_ = new QTableView;
 #endif
@@ -970,6 +1103,9 @@ public:
         table_->setColumnWidth(3, 104);
         table_->setColumnWidth(4, 56);
         table_->setColumnWidth(5, 116);
+#ifdef WORKBOX_CPP_USE_FLUENT_DATAGRID
+        reserveDataGridTextWidth(*grid);
+#endif
         table_->verticalHeader()->hide();
         baseRowHeight_ = table_->verticalHeader()->defaultSectionSize();
         table_->verticalHeader()->setMinimumSectionSize(1);
