@@ -89,7 +89,7 @@ if(WORKBOX_CPP_ZIP_METADATA_CHECKER)
     target_link_libraries(workbox_zip_metadata_checker PRIVATE LibArchive::LibArchive bcrypt)
 endif()
 
-add_library(workbox_project_store src/project_store.cpp src/zip_source_integrity.cpp src/durable_ordinary_intake.cpp)
+add_library(workbox_project_store src/project_store.cpp src/delivery_history.cpp src/zip_source_integrity.cpp src/durable_ordinary_intake.cpp)
 target_include_directories(workbox_project_store PUBLIC src)
 target_compile_features(workbox_project_store PUBLIC cxx_std_20)
 if(MSVC)
@@ -113,7 +113,7 @@ if(WORKBOX_CPP_BUILD_GUI)
         target_compile_options(workbox_original_site_snapshot PUBLIC /utf-8)
     endif()
 
-    add_library(workbox_prototype_window STATIC src/prototype_window.cpp src/delivery_queue.cpp src/tray_session.cpp
+    add_library(workbox_prototype_window STATIC src/prototype_window.cpp src/delivery_history_dialog.cpp src/delivery_queue.cpp src/tray_session.cpp
         src/startup_preference.cpp src/startup_settings_row.cpp)
     target_link_libraries(workbox_prototype_window PUBLIC workbox_project_store workbox_original_site_snapshot Qt6::Widgets PRIVATE Threads::Threads)
     qt_add_executable(WorkBoxCppPrototype src/main.cpp)
@@ -143,7 +143,7 @@ if(WORKBOX_CPP_STARTUP_PERF_FIXTURE)
     # Compile the same prototype/store sources into an explicitly opted-in
     # executable. No macro or new linked object on the ordinary app/library.
     add_executable(workbox_startup_perf_fixture tests/startup_perf_fixture_main.cpp
-        src/prototype_window.cpp src/project_store.cpp src/zip_source_integrity.cpp
+        src/prototype_window.cpp src/delivery_history_dialog.cpp src/project_store.cpp src/delivery_history.cpp src/zip_source_integrity.cpp
         src/durable_ordinary_intake.cpp src/delivery_queue.cpp src/tray_session.cpp
         src/startup_preference.cpp src/startup_settings_row.cpp)
     target_include_directories(workbox_startup_perf_fixture PRIVATE src)
@@ -291,6 +291,11 @@ if(BUILD_TESTING)
     add_test(NAME cpp_project_store_contract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/create_fixture.py"
                 --test "$<TARGET_FILE:project_store_test>" --verify-native-save)
+    add_executable(delivery_history_test tests/delivery_history_test.cpp)
+    target_link_libraries(delivery_history_test PRIVATE workbox_project_store)
+    add_test(NAME cpp_local_project_delivery_history COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_delivery_history.py" --store "$<TARGET_FILE:delivery_history_test>")
+    set_tests_properties(cpp_local_project_delivery_history PROPERTIES TIMEOUT 90)
     if(WORKBOX_CPP_BUILD_GUI)
         find_package(Qt6 6.8 REQUIRED COMPONENTS Test Network)
         if(WIN32)
@@ -315,6 +320,7 @@ if(BUILD_TESTING)
             add_executable(anonymous_word_board_test tests/anonymous_word_board_test.cpp
                 src/anonymous_word_board.cpp src/anonymous_word_drop_widget.cpp src/project_store.cpp
                 src/durable_ordinary_intake.cpp src/zip_source_integrity.cpp src/prototype_window.cpp
+                src/delivery_history.cpp src/delivery_history_dialog.cpp
                 src/delivery_queue.cpp src/tray_session.cpp src/startup_preference.cpp src/startup_settings_row.cpp)
             target_include_directories(anonymous_word_board_test PRIVATE src)
             target_compile_definitions(anonymous_word_board_test PRIVATE
@@ -507,6 +513,13 @@ if(BUILD_TESTING)
 
         add_executable(project_window_test tests/project_window_test.cpp)
         target_link_libraries(project_window_test PRIVATE workbox_prototype_window Qt6::Test)
+        if(WIN32)
+            add_executable(delivery_history_window_test tests/delivery_history_window_test.cpp)
+            target_link_libraries(delivery_history_window_test PRIVATE workbox_prototype_window Qt6::Test)
+            add_test(NAME cpp_local_project_delivery_history_window COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_delivery_history.py" --qt "$<TARGET_FILE:delivery_history_window_test>")
+            set_tests_properties(cpp_local_project_delivery_history_window PROPERTIES TIMEOUT 90)
+        endif()
         if(TARGET native_webengine_loopback)
             add_test(NAME cpp_optional_native_main_board
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_native_main_board.py"

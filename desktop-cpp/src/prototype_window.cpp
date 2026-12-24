@@ -1,4 +1,5 @@
 #include "prototype_window.hpp"
+#include "delivery_history_dialog.hpp"
 
 #include "project_store.hpp"
 #include "project_board_projection.hpp"
@@ -22,7 +23,6 @@
 #include <QDialog>
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
 #include <QScopedValueRollback>
-#include <QPointer>
 namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noexcept; }
 #endif
 #include <QDialogButtonBox>
@@ -45,6 +45,7 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include <QMouseEvent>
 #include <QPair>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPersistentModelIndex>
@@ -973,6 +974,11 @@ public:
         namePreviewAction_->hide();
         sideLayout->addWidget(namePreviewAction_);
         connect(namePreviewAction_, &QPushButton::clicked, this, [this] { previewProjectName(); });
+        historyAction_=new QPushButton(QStringLiteral("交付历史…"),side);
+        historyAction_->setObjectName(QStringLiteral("projectDeliveryHistoryAction"));
+        historyAction_->hide();
+        sideLayout->addWidget(historyAction_);
+        connect(historyAction_,&QPushButton::clicked,this,[this]{showProjectDeliveryHistory();});
         materialState_ = new QLabel(side);
         materialState_->setObjectName(QStringLiteral("registeredMaterialState"));
         materialState_->setTextFormat(Qt::PlainText);
@@ -1232,6 +1238,7 @@ public:
         }
         // Keep the high-water mark after logout so an in-flight callback cannot restore it.
         if (namePreviewDialog_) namePreviewDialog_->reject();
+        if(historyDialog_)historyDialog_->invalidate();
         siteBoardTrial_ = std::move(scope);
         return true;
     }
@@ -2171,6 +2178,10 @@ private:
         detailEdit_->setVisible(rows.size() == 1);
         const auto* previewRow = rows.size() == 1 ? model_->projectAt(rows.first().row()) : nullptr;
         namePreviewAction_->setVisible(previewRow && mayPreviewProjectName(*previewRow));
+        const bool historyAllowed=previewRow&&mayViewLocalHistory(*previewRow);
+        historyAction_->setVisible(historyAllowed);
+        if(historyDialog_&&(!historyAllowed||historyDialog_->projectId()!=previewRow->id))
+            historyDialog_->invalidate();
         selected_->setText(QStringLiteral("已选 %1 项").arg(rows.size()));
         target_->setEnabled(false);
         apply_->setEnabled(false);
@@ -2284,6 +2295,40 @@ private:
     bool mayPreviewProjectName(const Project& project) const
     {
         return store_.canEdit() && !archivedView() && !project.blocked && !project.websiteCompleted && !searchTimer_.isActive();
+    }
+
+    bool mayViewLocalHistory(const Project& project) const
+    {
+        // This first slice deliberately cannot read any site-scoped board,
+        // including after logout. ProjectStore also checks the full local
+        // merge family against durable account/history associations.
+        return !importTrial_&&!nativeSiteBoard_&&!siteBoardTrial_&&!delivery_&&
+            !project.originalSiteBinding&&!searchTimer_.isActive();
+    }
+
+    const Project* selectedLocalHistoryProject() const
+    {
+        const auto selected=table_->selectionModel()->selectedRows();
+        if(selected.size()!=1)return nullptr;
+        const auto* project=model_->projectAt(selected.first().row());
+        return project&&mayViewLocalHistory(*project)?project:nullptr;
+    }
+
+    void showProjectDeliveryHistory()
+    {
+        const auto* selected=selectedLocalHistoryProject();
+        if(!selected||historyDialog_)return;
+        const auto id=selected->id;
+        auto* dialog=new DeliveryHistoryDialog(this,id,[this,id](auto day){
+            const auto* current=selectedLocalHistoryProject();
+            if(!current||current->id!=id)
+                return ProjectDeliveryHistory{DeliveryHistoryState::restricted,{}};
+            return store_.readLocalDeliveryHistory(id,std::move(day));
+        });
+        const auto* current=selectedLocalHistoryProject();
+        if(!current||current->id!=id){delete dialog;return;}
+        historyDialog_=dialog;
+        dialog->open();
     }
 
     void previewProjectName()
@@ -2646,6 +2691,8 @@ private:
     QLabel* details_{};
     QPushButton* detailEdit_{};
     QPushButton* namePreviewAction_{};
+    QPushButton* historyAction_{};
+    QPointer<DeliveryHistoryDialog> historyDialog_;
     QDialog* namePreviewDialog_{}; // Borrowed only while its modal event loop is running.
     QLabel* detailMetadata_{};
     QLabel* materialState_{};

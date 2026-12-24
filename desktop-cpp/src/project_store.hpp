@@ -1,6 +1,7 @@
 #pragma once
 
 #include "zip_source_integrity.hpp"
+#include "delivery_history.hpp"
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
 #include "durable_ordinary_intake.hpp"
 #endif
@@ -356,6 +357,11 @@ public:
                                                         std::span<const std::string_view> taskIds) const;
     // Registered metadata only; no directory discovery, file open or extraction.
     RegisteredMaterials listRegisteredMaterials(std::int64_t projectId) const;
+    // Only a local, unbound canonical project family in this private snapshot.
+    // Account/site history is not authorized by selecting a row in an anonymous
+    // window. Missing authority tables are unavailable, not an empty history.
+    ProjectDeliveryHistory readLocalDeliveryHistory(std::int64_t projectId,
+        std::optional<std::string> beijingDay=std::nullopt) const;
     // Read-only preflight inside an explicitly allowed folder; never extracts nor confirms a delivery.
     ZipDeliverySource previewZipDelivery(std::int64_t projectId,
                                          const std::filesystem::path& allowedRoot) const;
