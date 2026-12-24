@@ -6,13 +6,13 @@ from pathlib import Path, PurePosixPath
 HERE=Path(__file__).resolve().parent
 SHA='227764dba3dcd33db393c7640a0d8642d89b1e38'
 URL='https://github.com/calvinhxx/Fluent-Qt.git'
-MARKERS={f'test: verify #146 FluentQt font-init order diagnostic ({p})':p for p in ('windows','offscreen')}
+MARKERS={f'test: verify #146 FluentQt CTest-result verifier ({p})':p for p in ('windows','offscreen')}
 FILE_LOCKS={
 'fluent-adapter.patch':'2d3631ec478d0e7a7ed63960d551003c4dc137eb450b68167dd969d5b355a556',
 'fluent-upstream-files.tsv':'50b44ce90257a1d6dcffdb5bf19442229af12c4344e67cbc095c8bd23bc56b9d',
 }
 BASE='5c4e2897bcbcc919e767a0b2a877a17052826f89'
-EXPECTED_PARENT='21985a2d6fd7b22be667767e5ea7a63eeab5994c'  # replaced only after parent run terminal; fail closed until reviewed
+EXPECTED_PARENT='846b1b91d9aa7a7484e028a0dc571b23f7967f01'  # replaced only after parent run terminal; fail closed until reviewed
 GIT_SHA=re.compile(r'^[0-9a-f]{40}$')
 BASENAME='workbox-fluent-source-qa'
 SHOTS={'board-1200.png':'board-wide','board-910.png':'board-mid','board-660.png':'board-compact',
@@ -81,12 +81,12 @@ def admitted(root,head,event_base):
     merge=ident(root,'HEAD')
     check(rawparents(root,merge)==[BASE,head] and merge==os.environ.get('GITHUB_SHA'),'Actual hosted merge parents differ')
     check(event_base in {BASE,'c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8'},'Unrecognized base event metadata')
-    expected={'desktop-cpp/tests/fluent_hosted_qa.py','desktop-cpp/tests/fluent-adapter.patch',
-              '.github/workflows/cpp-prototype.yml'}
+    expected={'desktop-cpp/tests/fluent_hosted_qa.py','.github/workflows/cpp-prototype.yml'}
     changed=set(git(root,'diff','--name-only',EXPECTED_PARENT,head,'--').decode().splitlines())
     check(changed==expected,'Unreviewed changed path(s)')
-    check(ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent-adapter.patch')=='5ca396782928e9a468b00a1767975470d7daf0b0' and
-          ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent_hosted_qa.py')=='3653cc2360fe43868fda9ca0e08dd235bb7e2eb9' and
+    check(ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent-adapter.patch')=='d9096a76b4f87d5edddcd45bdf2aca0f4b91b7de' and
+          ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent_hosted_qa.py')=='32f9b6eaa3d4e630b05f9d84af077075ecccf41d' and
+          ident(root,'HEAD:desktop-cpp/tests/fluent-adapter.patch')=='d9096a76b4f87d5edddcd45bdf2aca0f4b91b7de' and
           ident(root,'HEAD:desktop-cpp/tests/fluent-upstream-files.tsv')=='756ce862cdcb2405ffda32c197764321dd4a3e89',
           'Previous failure candidate or immutable 388-file manifest differs')
     for p in ('desktop-cpp/src','desktop-cpp/CMakeLists.txt','desktop-cpp/tests/project_window_test.cpp','desktop-cpp/tests/create_fixture.py'):
@@ -184,6 +184,28 @@ def semantic_compare(a,b):
                       if v['first_selectable_visible'] else None))
                     for v in z['viewports']]
         check(rows(x)==rows(y),name+' row/selection/scroll anchor drift')
+
+
+def verify_exact_ctest_success(log, expected_build):
+    # The subprocess exit is checked by logged() before this parser runs.
+    # Admit only precisely one named Start, precisely one numbered 1/1 PASS,
+    # one strict zero-failed (explicit or CTest 4 implicit) summary, and real
+    # total test time. No other output, missing footer, or unmatched test.
+    raw=log.read_bytes()
+    check(raw.endswith(b'\n'),'Truncated CTest log')
+    lines=[line.strip() for line in raw.decode('utf-8',errors='strict').splitlines() if line.strip()]
+    check(len(lines)==5,'Unexpected CTest result line count')
+    normalize=lambda p:str(p).replace('\\','/').rstrip('/').casefold()
+    project=re.fullmatch(r'Test project (.+)',lines[0])
+    check(project and normalize(project[1])==normalize(expected_build),'Different CTest build directory')
+    started=re.fullmatch(r'Start\s+([1-9][0-9]*):\s+cpp_fluent_window_qa',lines[1])
+    passed=re.fullmatch(r'1/1\s+Test\s+#\s*([1-9][0-9]*):\s+cpp_fluent_window_qa\s+\.{3,}\s+Passed\s+([0-9]+(?:\.[0-9]+)?) sec',lines[2])
+    check(started and passed and started[1]==passed[1],'Required named 1/1 CTest did not explicitly pass')
+    check(lines[3] in {'100% tests passed, 0 tests failed out of 1','100% tests passed out of 1'},'Expected strict one-test zero-failed summary')
+    total=re.fullmatch(r'Total Test time \(real\)\s*=\s*([0-9]+(?:\.[0-9]+)?) sec',lines[4])
+    check(total and 0<float(passed[2])<=float(total[1])<float('inf'),'Missing or invalid CTest wall time')
+    return {'name':'cpp_fluent_window_qa','test_id':int(started[1]),'started':1,'passed':1,'failed':0,'total_tests':1,
+            'test_seconds':float(passed[2]),'total_seconds':float(total[1]),'summary':lines[3]}
 
 def main():
     root=HERE.parents[1];head=os.environ['FLUENT_EVENT_HEAD'];event_base=os.environ['FLUENT_EVENT_BASE']
@@ -329,7 +351,8 @@ def main():
     receipt_file(out,'scrolled-ab.json',{'same_fixture_sha256':scroll_sha,'failures':scroll_failures,'pixel_assertions_unchanged':True})
 
     logged(['ctest','--test-dir',build,'-C','Release','-R','^cpp_fluent_window_qa$','--output-on-failure'],src,test_env,out/'full-window-contract.log',300)
-    check('100% tests passed, 0 tests failed out of 1' in (out/'full-window-contract.log').read_text(encoding='utf-8',errors='replace'),'Expected candidate group did not run exactly once')
+    ctest_receipt=verify_exact_ctest_success(out/'full-window-contract.log',build)
+    receipt_file(out,'full-window-contract-receipt.json',ctest_receipt)
     check(not scroll_failures,'Dedicated unchanged scrolled-lane A/B failed: '+','.join(scroll_failures))
     check(sha(exe)==captured_sha and sha(orig)==original_sha and sha(plain_probe)==plain_probe_sha,'Executable changed during QA')
     receipt_file(out,'manifest.json',{'complete':True,'scope':'hosted anonymous QWidget render; not personal desktop',
@@ -338,7 +361,7 @@ def main():
         'ordinary_exe_sha256':original_sha,'original_plain_picker_exe_sha256':plain_probe_sha,'original_same_job_rebuild':True,'fluent_exe_sha256':captured_sha,'fixture_sha256':sha(fixture),
         'ordinary':ordinary,'fluent':candidate,'same_fixture':True,'same_pinned_cjk_font_sha256':sha(font_path),'scroll_ab_sha256':scroll_sha,'scroll_ab':'PASS','same_capture_platform_dpi_state':True,
         'native_windows_window':platform=='windows','ordinary_product_unchanged':True,
-        'full_candidate_window_contract':'PASS','upstream_interaction':'PASS','original_picker_interaction':'PASS','picker_compatibility':'PASS: anonymous Qt dialog attach/open/reject/cancel; full IN03 intake covered separately by ordinary regression, no actual Word submission in this candidate probe','runner_image':os.environ.get('ImageVersion'),
+        'full_candidate_window_contract':'PASS','full_window_ctest_receipt':ctest_receipt,'upstream_interaction':'PASS','original_picker_interaction':'PASS','picker_compatibility':'PASS: anonymous Qt dialog attach/open/reject/cancel; full IN03 intake covered separately by ordinary regression, no actual Word submission in this candidate probe','runner_image':os.environ.get('ImageVersion'),
         'run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT']})
     print('COMPLETE: 388 verified upstream sources, original/candidate same-fixture QWidget snapshots with semantic state, candidate window contract PASS, platform='+platform)
 if __name__=='__main__':
