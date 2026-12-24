@@ -218,14 +218,13 @@ jobs:
               vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA != '' &&
               github.event.pull_request.head.sha == vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA &&
               vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA == '5c4e2897bcbcc919e767a0b2a877a17052826f89' &&
-              github.event.pull_request.base.sha == vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA &&
               vars.WORKBOX_CPP_P0_SCALE_QA_PR != '' &&
               format('{0}', github.event.pull_request.number) == vars.WORKBOX_CPP_P0_SCALE_QA_PR &&
               vars.WORKBOX_CPP_P0_SCALE_QA_RECEIPT != '' }}
         shell: pwsh
         timeout-minutes: 4
         env:
-          P0_SCALE_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          P0_SCALE_EVENT_BASE_METADATA: ${{ github.event.pull_request.base.sha }}
           P0_SCALE_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           P0_SCALE_AUTH_BASE: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA }}
           P0_SCALE_AUTH_HEAD: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA }}
@@ -274,13 +273,20 @@ jobs:
                    'raw commit does not have exactly two full parent IDs')
               return tuple(line[7:].decode('ascii') for line in lines)
           actual=git('rev-parse','HEAD').decode('ascii').strip()
-          base,head=os.environ['P0_SCALE_EVENT_BASE'],os.environ['P0_SCALE_EVENT_HEAD']
+          # The PR payload's base SHA can be stale. It is diagnostic only.
+          # Authority is the reviewed base pin and the actual raw merge parents.
+          event_base=os.environ.get('P0_SCALE_EVENT_BASE_METADATA','')
+          print('P0 scale event base metadata (not authority):',
+                event_base if re.fullmatch(r'[0-9a-f]{40}',event_base) else '<missing-or-noncanonical>',flush=True)
+          base,head=os.environ['P0_SCALE_AUTH_BASE'],os.environ['P0_SCALE_EVENT_HEAD']
           need(all(re.fullmatch(r'[0-9a-f]{40}',v) for v in (actual,base,head)) and
                actual==os.environ['GITHUB_SHA']==os.environ['WORKBOX_P0_SMOKE_HEAD'] and
-               base==os.environ['P0_SCALE_AUTH_BASE']=='5c4e2897bcbcc919e767a0b2a877a17052826f89' and
+               base=='5c4e2897bcbcc919e767a0b2a877a17052826f89' and
                head==os.environ['P0_SCALE_AUTH_HEAD'],
-               'exact reviewed event/authorization merge context required')
+               'exact reviewed base/head authorization and same-run merge context required')
           parents=merge_parents(git('cat-file','commit',actual))
+          print('P0 scale raw merge context:',actual,'actual parents:',*parents,
+                'authorized parents:',base,head,flush=True)
           need(parents==(base,head),'actual PR merge parents differ from approved base/head (or changed order)')
           expected={
               'desktop-cpp/CMakeLists.txt':'22897c657c210fdadcaad42e6507f9b7b813161e5fba0dace26ac0212f92f5b1',
