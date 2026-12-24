@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "bound": true,
+  "mode": "group1",
+  "actual_base": "5c4e2897bcbcc919e767a0b2a877a17052826f89",
+  "allowed_event_bases": [
+    "5c4e2897bcbcc919e767a0b2a877a17052826f89",
+    "c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8"
+  ],
+  "product_sha": "8990af6b5473b491831b6bfcf647a5bab1e58a71",
+  "product_parent_sha": "a601ef553f176f072abc5f1064eb444c22b5af86",
+  "product_parent_tree": "eaff6ec94e029f6b14fa328a65381160d714c6b9",
+  "product_tree": "552e1c1f58808543b5a2637c9f5d6ff9b49f1a6a",
+  "desktop_cpp_tree": "9e66591491f8ec8f7f76d14e63e9a32355b5e398",
+  "src_tree": "854056521fa4cf3f7ec6c104e0ae83397ac942d5",
+  "workbox_tree": "c2e118fd37184bd00069e9ab416f694a453e2515",
+  "requirements_blob": "d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5",
+  "merged_payload_sha256": "00e8d612637bb8e742928545a4049c7c03dfa5eb1eed9c54fd8d5ce2538a001b"
+}

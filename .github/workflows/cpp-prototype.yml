@@ -18,6 +18,11 @@ jobs:
     name: C++ build and Qt tests
     runs-on: windows-latest
     timeout-minutes: 15
+    outputs:
+      post_r2_mode: ${{ steps.post_r2_default_gate.outputs.mode }}
+      post_r2_head: ${{ steps.post_r2_default_gate.outputs.head }}
+      post_r2_merge: ${{ steps.post_r2_default_gate.outputs.merge }}
+      post_r2_verified: ${{ steps.post_r2_default_contract.outputs.verified }}
     env:
       PYTHONUTF8: '1'
     steps:
@@ -30,6 +35,29 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Gate exact post-R2 feature one-use commit
+        id: post_r2_default_gate
+        if: >-
+          ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+              github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository }}
+        shell: pwsh
+        timeout-minutes: 1
+        env:
+          POST_R2_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          GIT_NO_LAZY_FETCH: '1'
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_NO_REPLACE_OBJECTS: '1'
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:POST_R2_EVENT_HEAD -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid feature marker head'}
+          $title=git show -s --format=%s $env:POST_R2_EVENT_HEAD
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect exact feature commit'}
+          if($title -cnotin @('test: verify #146 post-R2 group1 native 43','test: verify #146 post-R2 optional native XLSX and materials')){return}
+          python -B .github/qa/post-r2/feature_qa.py admit-default
+          if($LASTEXITCODE -ne 0){throw 'Exact post-R2 feature default QA not admitted'}
       - name: Get the verified Qt SDK
         shell: pwsh
         run: |
@@ -117,7 +145,24 @@ jobs:
           "WORKBOX_CPP_UI_EVENT_BASE=$eventBase" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Run the data and Qt regression tests
+        if: ${{ steps.post_r2_default_gate.outputs.admitted != 'true' }}
         run: ctest --test-dir .local/cpp-ci -C Release --verbose
+      - name: Run the same full native CTest once with exact post-R2 receipt
+        id: post_r2_default_contract
+        if: ${{ steps.post_r2_default_gate.outputs.admitted == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/feature_qa.py default
+          if($LASTEXITCODE -ne 0){throw 'Exact actual default native full CTest failed'}
+      - name: Save strict post-R2 default native receipt
+        if: ${{ always() && steps.post_r2_default_gate.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-post-r2-default-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-post-r2-default/evidence/
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify the original anonymous Qt UI captures
         if: ${{ steps.original_ui_baseline.outputs.admitted == 'true' }}
         shell: pwsh
