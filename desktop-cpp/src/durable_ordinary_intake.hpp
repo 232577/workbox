@@ -18,17 +18,21 @@ struct AnonymousIntakeChoice {
 };
 
 enum class DurableIntakeState { committed, replayed_receipt, refused, pending };
+enum class IntakeReceiptKind { none, copied, duplicate };
 struct DurableIntakeReceipt {
     DurableIntakeState state = DurableIntakeState::refused;
     std::int64_t workFileId{}, intakeEventId{};
     bool connectionMustClose{}; // rollback failed; caller discards this connection
+    IntakeReceiptKind kind=IntakeReceiptKind::none; // actual copied or duplicate event, not inferred from op replay
 };
 
 // Requires an existing exclusively owned anonymous fixture DB, current
-// connection in autocommit, FK ON, synchronous FULL/EXTRA, user_version=1. Provisioning is
+// connection in autocommit with no busy statements, FK ON, synchronous FULL/EXTRA, user_version=1. Provisioning is
 // deliberately separate; this function never opens or migrates a user's DB.
 // A pending result is NOT proof that there is no file or committed receipt.
 // If connectionMustClose is true, the caller must discard its connection.
+// Different opId + verified identical current payload logs a genuine duplicate
+// event referencing the previous work_file_id; it never inserts another file.
 // Neither replayed_receipt nor committed authorizes delivery; replay only reads
 // a prior committed DB receipt, not a new byte/ADS verification of its payload.
 // The application must still implement authenticated scope/sole writer and

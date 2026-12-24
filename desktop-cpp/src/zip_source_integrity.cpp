@@ -621,4 +621,101 @@ bool OrdinaryFileStage::matchesPublishedIntent(const OrdinaryStageIntent& expect
 
 void OrdinaryFileStage::release() noexcept { impl_.reset(); }
 
+
+#ifdef _WIN32
+struct OrdinaryExistingPair::Impl {
+    DirectoryChain sourceParents,targetParents;
+    File source{INVALID_HANDLE_VALUE},target{INVALID_HANDLE_VALUE};
+    OrdinaryPairEvidence proof;
+};
+#else
+struct OrdinaryExistingPair::Impl {};
+#endif
+
+OrdinaryExistingPair::OrdinaryExistingPair() noexcept = default;
+OrdinaryExistingPair::~OrdinaryExistingPair() = default;
+OrdinaryExistingPair::OrdinaryExistingPair(OrdinaryExistingPair&&) noexcept = default;
+
+OrdinaryStageResult OrdinaryExistingPair::retain(OrdinaryStageRequest r, OrdinaryScopeCheck check, std::stop_token stop)
+{
+    impl_.reset();
+#ifdef _WIN32
+    if (stop.stop_requested()) return StageResult::cancelled;
+    r.source.make_preferred(); r.directory.make_preferred();
+    if (!scopeAllows(check,r)) return StageResult::denied;
+    if (!localNtfsPath(r.source) || !localNtfsPath(r.directory) || r.directory==r.directory.root_path() ||
+        !acceptablePart(r.source.filename().native()) || r.source.filename().native().starts_with(L"~$") ||
+        !validOperationId(r.operationId) ||
+        CompareStringOrdinal(r.source.extension().c_str(),-1,L".zip",-1,TRUE)==CSTR_EQUAL)
+        return StageResult::unsupported_path_or_type;
+    if (r.bytes<=0 || r.sha256.size()!=64 ||
+        !std::all_of(r.sha256.begin(),r.sha256.end(),[](char c){ return (c>='0'&&c<='9')||(c>='a'&&c<='f'); }))
+        return StageResult::bad_evidence_or_read;
+    const auto targetPath=r.directory/r.source.filename();
+    auto p=std::make_unique<Impl>();
+    if (!pinDirectories(r.source.parent_path(),false,p->sourceParents) ||
+        !pinDirectories(r.directory,false,p->targetParents)) return StageResult::unsafe_source_or_directory;
+    const auto open=[](const FsPath& path) {
+        return CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    };
+    p->source.value=open(r.source);
+    p->target.value=open(targetPath);
+    const auto src=p->source.value,dst=p->target.value,dir=p->targetParents.back()->value;
+    if (!ordinaryRegular(src,r.source) || !ordinaryRegular(dst,targetPath)) return StageResult::unsafe_source_or_directory;
+    const auto srcId=readIdentity(src),dstId=readIdentity(dst),dirId=readIdentity(dir);
+    const auto srcTime=readMtimeNs(src),dstTime=readMtimeNs(dst);
+    if (!srcId||!dstId||!dirId||srcId==dstId||dstId->volumeSerial!=dirId->volumeSerial||!srcTime||!dstTime)
+        return StageResult::unsafe_source_or_directory;
+    LARGE_INTEGER srcSize{},dstSize{};
+    if (!GetFileSizeEx(src,&srcSize)||!GetFileSizeEx(dst,&dstSize)||
+        srcSize.QuadPart!=r.bytes||dstSize.QuadPart!=r.bytes) return StageResult::bad_evidence_or_read;
+    if (!onlyUnnamedStream(src,r.bytes)||!onlyUnnamedStream(dst,r.bytes)) return StageResult::streams_unsupported;
+    auto consume=[](const void*,DWORD) {
+#ifdef WORKBOX_DURABLE_INTAKE_COPY_TEST
+        if (!ordinaryStageTestCopyProgress()) return false;
+#endif
+        return true;
+    };
+    if (!visitHeldBytes(src,r.bytes,r.sha256,stop,consume) ||
+        !visitHeldBytes(dst,r.bytes,r.sha256,stop,consume))
+        return stop.stop_requested()?StageResult::cancelled:StageResult::bad_evidence_or_read;
+    p->proof={r.source,targetPath,*srcId,*dirId,*dstId,r.bytes,r.sha256,*srcTime,*dstTime};
+    impl_=std::move(p);
+    if (!matches(impl_->proof) || stop.stop_requested()) {
+        impl_.reset();
+        return stop.stop_requested()?StageResult::cancelled:StageResult::bad_evidence_or_read;
+    }
+    return StageResult::ready;
+#else
+    (void)r; (void)check; (void)stop;
+    return OrdinaryStageResult::unsupported_path_or_type;
+#endif
+}
+
+std::optional<OrdinaryPairEvidence> OrdinaryExistingPair::evidence() const
+{
+#ifdef _WIN32
+    if (impl_) return impl_->proof;
+#endif
+    return std::nullopt;
+}
+
+bool OrdinaryExistingPair::matches(const OrdinaryPairEvidence& expected) const noexcept try
+{
+#ifdef _WIN32
+    if (!impl_ || !(impl_->proof==expected)) return false;
+    const auto src=impl_->source.value,dst=impl_->target.value,dir=impl_->targetParents.back()->value;
+    return ordinaryRegular(src,expected.sourcePath) && ordinaryRegular(dst,expected.targetPath) &&
+        sameLocalName(dir,expected.targetPath.parent_path()) &&
+        readIdentity(src)==expected.sourceIdentity && readIdentity(dst)==expected.targetIdentity &&
+        readIdentity(dir)==expected.directoryIdentity &&
+        onlyUnnamedStream(src,expected.verifiedBytes) && onlyUnnamedStream(dst,expected.verifiedBytes) &&
+        readMtimeNs(src)==expected.sourceMtimeNs && readMtimeNs(dst)==expected.targetMtimeNs;
+#else
+    (void)expected;
+    return false;
+#endif
+} catch (...) { return false; }
+
 }  // namespace workbox::prototype

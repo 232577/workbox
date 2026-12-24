@@ -91,4 +91,37 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+
+// A read-only lease proving a newly dropped Word and an already registered
+// ordinary file have exact bytes, with stable held identities and no observed
+// ADS. Not an authorization or duplicate decision; caller must also compare
+// prior durable target/directory identity, registered metadata and current scope.
+// Existing payload is never renamed, overwritten or deleted by this class.
+struct OrdinaryPairEvidence {
+    std::filesystem::path sourcePath, targetPath;
+    OrdinaryFileIdentity sourceIdentity, directoryIdentity, targetIdentity;
+    std::int64_t verifiedBytes{};
+    std::string verifiedSha256;
+    std::int64_t sourceMtimeNs{}, targetMtimeNs{};
+    bool operator==(const OrdinaryPairEvidence&) const = default;
+};
+
+class OrdinaryExistingPair {
+public:
+    OrdinaryExistingPair() noexcept;
+    ~OrdinaryExistingPair();
+    OrdinaryExistingPair(OrdinaryExistingPair&&) noexcept;
+    OrdinaryExistingPair& operator=(OrdinaryExistingPair&&) = delete;
+    OrdinaryExistingPair(const OrdinaryExistingPair&) = delete;
+    OrdinaryExistingPair& operator=(const OrdinaryExistingPair&) = delete;
+    OrdinaryStageResult retain(OrdinaryStageRequest, OrdinaryScopeCheck, std::stop_token = {});
+    std::optional<OrdinaryPairEvidence> evidence() const;
+    // Read-only identity/stream/mtime check on held default-stream handles.
+    // Does not claim default-stream sharing excludes creation of named streams.
+    bool matches(const OrdinaryPairEvidence&) const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace workbox::prototype

@@ -1,7 +1,7 @@
 -- Explicit anonymous-only scope and intent fixture. No application migration.
 CREATE TABLE wb_cpp_intake_fixture_scope(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    kind TEXT NOT NULL CHECK(kind='anonymous-first-copy-v1'),
+    kind TEXT NOT NULL CHECK(kind='anonymous-copy-redrop-v2'),
     root TEXT NOT NULL,
     account TEXT NOT NULL,
     generation INTEGER NOT NULL CHECK(generation>0),
@@ -17,20 +17,28 @@ CREATE TABLE wb_cpp_ordinary_intake_ops(
     remote_round INTEGER NOT NULL, local_round INTEGER NOT NULL,
     source_path TEXT NOT NULL, workspace TEXT NOT NULL, final_path TEXT NOT NULL COLLATE NOCASE,
     stage_path TEXT NOT NULL COLLATE NOCASE, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'copied' CHECK(kind IN('copied','duplicate')),
+    anchor_op_id TEXT NOT NULL DEFAULT '',
     phase TEXT NOT NULL CHECK(phase IN('reserved','prepared','committed')),
     evidence TEXT, mtime_ns INTEGER,
-    file_id INTEGER UNIQUE REFERENCES work_files(id),
+    file_id INTEGER REFERENCES work_files(id),
     event_id INTEGER UNIQUE REFERENCES file_intake_events(id),
+    CHECK((kind='copied' AND anchor_op_id='') OR (kind='duplicate' AND length(anchor_op_id)=32)),
     CHECK((phase='reserved' AND evidence IS NULL AND mtime_ns IS NULL AND file_id IS NULL AND event_id IS NULL) OR
           (phase='prepared' AND evidence IS NOT NULL AND mtime_ns IS NOT NULL AND file_id IS NULL AND event_id IS NULL) OR
           (phase='committed' AND evidence IS NOT NULL AND mtime_ns IS NOT NULL AND file_id IS NOT NULL AND event_id IS NOT NULL))
 );
 CREATE UNIQUE INDEX wb_cpp_ordinary_one_unresolved_project ON wb_cpp_ordinary_intake_ops(project_id) WHERE phase!='committed';
+CREATE UNIQUE INDEX wb_cpp_ordinary_one_copy_anchor ON wb_cpp_ordinary_intake_ops(file_id) WHERE kind='copied' AND phase='committed';
 -- Protect against accidental edits; these are not an authentication/anti-tamper mechanism.
 CREATE TRIGGER wb_cpp_ordinary_insert_reserved BEFORE INSERT ON wb_cpp_ordinary_intake_ops
 WHEN NEW.phase!='reserved'
  OR EXISTS(SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE op_id=NEW.op_id)
  OR EXISTS(SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE project_id=NEW.project_id AND phase!='committed')
+ OR (NEW.kind='duplicate' AND NOT EXISTS(SELECT 1 FROM wb_cpp_ordinary_intake_ops a
+       WHERE a.op_id=NEW.anchor_op_id AND a.kind='copied' AND a.phase='committed'
+         AND a.project_id=NEW.project_id AND a.final_path=NEW.final_path COLLATE BINARY
+         AND a.bytes=NEW.bytes AND a.sha256=NEW.sha256 COLLATE BINARY))
 BEGIN SELECT RAISE(ABORT,'fixture intent must start reserved without replacing any recorded operation'); END;
 CREATE TRIGGER wb_cpp_ordinary_advance_only BEFORE UPDATE ON wb_cpp_ordinary_intake_ops
 WHEN (NEW.op_id COLLATE BINARY IS NOT OLD.op_id COLLATE BINARY OR
@@ -49,10 +57,21 @@ WHEN (NEW.op_id COLLATE BINARY IS NOT OLD.op_id COLLATE BINARY OR
       NEW.final_path COLLATE BINARY IS NOT OLD.final_path COLLATE BINARY OR
       NEW.stage_path COLLATE BINARY IS NOT OLD.stage_path COLLATE BINARY OR
       NEW.bytes COLLATE BINARY IS NOT OLD.bytes COLLATE BINARY OR
-      NEW.sha256 COLLATE BINARY IS NOT OLD.sha256 COLLATE BINARY)
+      NEW.sha256 COLLATE BINARY IS NOT OLD.sha256 COLLATE BINARY OR
+      NEW.kind COLLATE BINARY IS NOT OLD.kind COLLATE BINARY OR
+      NEW.anchor_op_id COLLATE BINARY IS NOT OLD.anchor_op_id COLLATE BINARY)
  OR NOT ((OLD.phase='reserved' AND NEW.phase='prepared') OR
          (OLD.phase='prepared' AND NEW.phase='committed'
           AND NEW.evidence COLLATE BINARY IS OLD.evidence COLLATE BINARY AND NEW.mtime_ns IS OLD.mtime_ns))
+ OR (NEW.event_id IS NOT NULL AND EXISTS(
+        SELECT 1 FROM wb_cpp_ordinary_intake_ops prior
+         WHERE prior.event_id=NEW.event_id AND prior.op_id!=NEW.op_id))
+ OR (NEW.kind='copied' AND NEW.phase='committed' AND NEW.file_id IS NOT NULL AND EXISTS(
+        SELECT 1 FROM wb_cpp_ordinary_intake_ops prior
+         WHERE prior.kind='copied' AND prior.phase='committed' AND prior.file_id=NEW.file_id AND prior.op_id!=NEW.op_id))
+ OR (NEW.kind='duplicate' AND NEW.phase='committed' AND NOT EXISTS(
+        SELECT 1 FROM wb_cpp_ordinary_intake_ops a WHERE a.op_id=NEW.anchor_op_id
+          AND a.kind='copied' AND a.phase='committed' AND a.file_id=NEW.file_id))
 BEGIN SELECT RAISE(ABORT,'fixture intent facts immutable or invalid phase transition'); END;
 CREATE TRIGGER wb_cpp_ordinary_no_delete BEFORE DELETE ON wb_cpp_ordinary_intake_ops
 BEGIN SELECT RAISE(ABORT,'retain fixture intake journal'); END;

@@ -58,8 +58,52 @@ std::string data(const fs::path& p) {
     return {std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
 }
 
+// Helpers act only on files whose anonymous test directory is checked below.
+static FILETIME filetime(const fs::path& p) {
+    HANDLE h=CreateFileW(p.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    CHECK(h!=INVALID_HANDLE_VALUE);
+    FILETIME t{}; const bool ok=GetFileTime(h,nullptr,nullptr,&t)!=0; CloseHandle(h); CHECK(ok); return t;
+}
+static void setFiletime(const fs::path& p,FILETIME t) {
+    HANDLE h=CreateFileW(p.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    CHECK(h!=INVALID_HANDLE_VALUE); const bool ok=SetFileTime(h,nullptr,nullptr,&t)!=0; CloseHandle(h); CHECK(ok);
+}
+static FILE_ID_INFO fixtureIdentity(const fs::path& p) {
+    HANDLE h=CreateFileW(p.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    CHECK(h!=INVALID_HANDLE_VALUE); FILE_ID_INFO i{};
+    const bool ok=GetFileInformationByHandleEx(h,FileIdInfo,&i,sizeof i)!=0; CloseHandle(h); CHECK(ok); return i;
+}
+static void fixtureWrite(const fs::path& p,const std::string& bytes) {
+    std::ofstream out(p,std::ios::binary); out<<bytes; out.close(); CHECK(out);
+}
+static bool sameTime(FILETIME a,FILETIME b) {
+    return a.dwLowDateTime==b.dwLowDateTime && a.dwHighDateTime==b.dwHighDateTime;
+}
+// This independent stream opener is deliberate fault injection on the
+// private anonymous fixture. It does not assume a default-stream read lease
+// and its sharing flags prevent creation of another NTFS named stream.
+static bool fixtureAddAds(const fs::path& stream) noexcept {
+    HANDLE h=CreateFileW(stream.c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (h==INVALID_HANDLE_VALUE) return false;
+    DWORD written{};
+    const bool ok=WriteFile(h,"late",4,&written,nullptr)!=0 && written==4;
+    CloseHandle(h); return ok;
+}
+struct LateAdsFixture {
+    fs::path sourceStream,targetStream;
+    bool invoked=false,ok=false;
+};
+static void afterDuplicateEvent(sqlite3_context* context,int,sqlite3_value**) noexcept {
+    auto* fault=static_cast<LateAdsFixture*>(sqlite3_user_data(context));
+    fault->invoked=true;
+    fault->ok=fixtureAddAds(fault->sourceStream) && fixtureAddAds(fault->targetStream);
+    if (fault->ok) sqlite3_result_int(context,1);
+    else sqlite3_result_error(context,"anonymous ADS injection failed",-1);
+}
+
 int main(int argc, char** argv) try {
-    CHECK(argc==6);
+    CHECK(argc==8);
     const bool repeat=std::string_view(argv[1])=="replay";
     CHECK(repeat || std::string_view(argv[1])=="exercise");
     const std::string digest=argv[2];
@@ -73,12 +117,20 @@ int main(int argc, char** argv) try {
     CHECK(longOriginal.size()>2*64*1024);
     const std::string longDigest=argv[4];
     const auto longBytes=std::stoll(argv[5]);
+    const auto redrop=root/"incoming-redrop"/src.filename();
+    const auto conflict=root/"incoming-conflict"/src.filename();
+    const std::string conflictDigest=argv[6];
+    const auto conflictBytes=std::stoll(argv[7]);
+    CHECK(data(redrop)==original && data(conflict)!=original);
     CHECK(longOriginal.size()==static_cast<std::size_t>(longBytes));
     auto longReq=[&](int n,unsigned operation) {
         return OrdinaryStageRequest{longSource,root/"work"/("WB-"+std::to_string(n)),longBytes,longDigest,id(operation)};
     };
     auto req=[&](int n,unsigned operation) {
         return OrdinaryStageRequest{src,root/"work"/("WB-"+std::to_string(n)),bytes,digest,id(operation)};
+    };
+    auto redropReq=[&](int n,unsigned operation) {
+        auto r=req(n,operation); r.source=redrop; return r;
     };
     auto intake=[&](Database& db,int project,unsigned op) {
         return intakeAnonymousRegisteredWord(db.db,choice(project),req(project,op));
@@ -94,6 +146,12 @@ int main(int argc, char** argv) try {
             const auto inner=intakeAnonymousRegisteredWord(db.db,choice(15),longReq(15,15));
             CHECK(outer.state==S::replayed_receipt && outer.workFileId==4 && outer.intakeEventId==4);
             CHECK(inner.state==S::replayed_receipt && inner.workFileId==3 && inner.intakeEventId==3);
+            const auto duplicate=intakeAnonymousRegisteredWord(db.db,choice(1),redropReq(1,42));
+            CHECK(duplicate.state==S::replayed_receipt && duplicate.kind==IntakeReceiptKind::duplicate &&
+                  duplicate.workFileId==1 && duplicate.intakeEventId==5);
+            const auto longDuplicate=intakeAnonymousRegisteredWord(db.db,choice(14),longReq(14,1401));
+            CHECK(longDuplicate.state==S::replayed_receipt && longDuplicate.kind==IntakeReceiptKind::duplicate &&
+                  longDuplicate.workFileId==4 && longDuplicate.intakeEventId==10);
             return 0; // separate process reopens persistent store
         }
 
@@ -112,7 +170,8 @@ int main(int argc, char** argv) try {
         db.sql("UPDATE wb_cpp_intake_fixture_scope SET complete=1 WHERE singleton=1;PRAGMA user_version=99");
         CHECK(intake(db,1,1).state==S::refused);
         db.sql("PRAGMA user_version=1");
-        CHECK(intake(db,1,42).state==S::refused); // distinct ID, same material: no second row
+        // Distinct-ID duplicate is exercised below with another real source
+        // path, after existing first-copy/rollback/concurrency assertions.
         auto changed=req(1,1); changed.sha256[0]=(changed.sha256[0]=='0'?'1':'0');
         CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),changed).state==S::refused);
         CHECK(intakeAnonymousRegisteredWord(db.db,choice(2),req(2,1)).state==S::refused); // same opId changed project
@@ -247,6 +306,179 @@ int main(int argc, char** argv) try {
         second.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=7 WHERE singleton=1");
         CHECK(intakeAnonymousRegisteredWord(second.db,choice(16),longReq(16,16)).state==S::pending);
         CHECK(data(longSource)==longOriginal);
+    }
+    {
+        Database db;
+        // A live caller-owned SELECT creates an implicit read context even
+        // when sqlite3_get_autocommit reports true. Do not touch/reset it.
+        sqlite3_stmt* busy=nullptr;
+        CHECK(sqlite3_prepare_v2(db.db,"SELECT id FROM projects ORDER BY id",-1,&busy,nullptr)==SQLITE_OK);
+        CHECK(sqlite3_step(busy)==SQLITE_ROW && sqlite3_stmt_busy(busy) && sqlite3_get_autocommit(db.db));
+        CHECK(intake(db,20,20).state==S::refused);
+        CHECK(sqlite3_stmt_busy(busy) && sqlite3_step(busy)==SQLITE_ROW);
+        CHECK(sqlite3_finalize(busy)==SQLITE_OK);
+
+        // Same basename and actual bytes at a different source path. New
+        // event is a genuine duplicate receipt, original work file is untouched.
+        auto duplicate=intakeAnonymousRegisteredWord(db.db,choice(1),redropReq(1,42));
+        CHECK(duplicate.state==S::committed && duplicate.kind==IntakeReceiptKind::duplicate &&
+              duplicate.workFileId==1 && duplicate.intakeEventId==5);
+        auto replay=intakeAnonymousRegisteredWord(db.db,choice(1),redropReq(1,42));
+        CHECK(replay.state==S::replayed_receipt && replay.kind==IntakeReceiptKind::duplicate &&
+              replay.workFileId==1 && replay.intakeEventId==5);
+        CHECK(intake(db,1,42).state==S::refused); // same opId, different source path
+        auto mismatch=req(1,43); mismatch.source=conflict; mismatch.sha256=conflictDigest; mismatch.bytes=conflictBytes;
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),mismatch).state==S::refused);
+        CHECK(data(req(1,1).directory/src.filename())==original && data(redrop)==original);
+
+        // Actual remote round changed: first-round registered materials cannot
+        // be selected by a stale request (the fixture is restored afterwards).
+        db.sql("UPDATE original_site_bindings SET round=2 WHERE project_id=1");
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),redropReq(1,44)).state==S::refused);
+        auto later=choice(1); later.remoteRound=2; later.localRound=2;
+        CHECK(intakeAnonymousRegisteredWord(db.db,later,redropReq(1,44)).state==S::refused);
+        db.sql("UPDATE original_site_bindings SET round=1 WHERE project_id=1");
+
+        // An ambiguous second real file/metadata row in this anonymous project
+        // must not make it pick a candidate based only on basename/hash.
+        const auto ambiguous=fs::path((req(1,1).directory/src.filename()).native()+L".ambiguous");
+        fixtureWrite(ambiguous,original);
+        db.sql("INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns) "
+               "SELECT project_id,source_path,path||'.ambiguous',filename,size,sha256,mtime_ns FROM work_files WHERE id=1");
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),redropReq(1,45)).state==S::refused);
+        db.sql("DELETE FROM work_files WHERE project_id=1 AND path LIKE '%.ambiguous'");
+        CHECK(fs::remove(ambiguous)); // explicit test-owned fixture cleanup, not recovery policy
+
+        // Target same path, same length, same identity, and preserved mtime,
+        // but actual bytes changed. Metadata/mtime alone must never deduplicate.
+        auto copy17=intake(db,17,17);
+        CHECK(copy17.state==S::committed && copy17.kind==IntakeReceiptKind::copied && copy17.workFileId==5);
+        auto damaged=req(17,17).directory/src.filename();
+        auto tm=filetime(damaged);
+        auto before=fixtureIdentity(damaged);
+        auto corrupt=original; corrupt.back()^=1;
+        fixtureWrite(damaged,corrupt); setFiletime(damaged,tm);
+        auto after=fixtureIdentity(damaged);
+        CHECK(before.VolumeSerialNumber==after.VolumeSerialNumber &&
+              !std::memcmp(before.FileId.Identifier,after.FileId.Identifier,16));
+        CHECK(sameTime(filetime(damaged),tm) && fs::file_size(damaged)==original.size());
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(17),redropReq(17,1701)).state==S::pending);
+        CHECK(data(damaged)==corrupt && data(redrop)==original);
+
+        // Replacement with the same bytes and timestamp is STILL not the
+        // prior registered file identity. Create replacement before removing
+        // the old file so Windows cannot recycle its ID for our replacement.
+        CHECK(intake(db,18,18).state==S::committed);
+        const auto replaced=req(18,18).directory/src.filename();
+        const auto replacement=replaced.parent_path()/"replacement.tmp";
+        tm=filetime(replaced); before=fixtureIdentity(replaced);
+        fixtureWrite(replacement,original); setFiletime(replacement,tm);
+        CHECK(fs::remove(replaced)); fs::rename(replacement,replaced);
+        after=fixtureIdentity(replaced);
+        CHECK(std::memcmp(before.FileId.Identifier,after.FileId.Identifier,16)!=0);
+        CHECK(sameTime(filetime(replaced),tm) && fs::file_size(replaced)==original.size());
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(18),redropReq(18,1801)).state==S::pending);
+        CHECK(data(replaced)==original);
+
+        CHECK(intake(db,19,19).state==S::committed);
+        const auto streamTarget=req(19,19).directory/src.filename();
+        const fs::path stream(streamTarget.native()+L":external");
+        fixtureWrite(stream,"keep");
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(19),redropReq(19,1901)).state==S::pending);
+        CHECK(data(stream)=="keep" && data(streamTarget)==original);
+    }
+    {
+        Database first,second;
+        bool entered=false;
+        duringCopy=[&] {
+            entered=true;
+            CHECK(sqlite3_get_autocommit(first.db));
+            CHECK(intakeAnonymousRegisteredWord(second.db,choice(14),longReq(14,1401)).state==S::pending);
+            CHECK(intakeAnonymousRegisteredWord(second.db,choice(14),longReq(14,1402)).state==S::pending);
+            const auto other=intake(second,20,20);
+            CHECK(other.state==S::committed && other.kind==IntakeReceiptKind::copied &&
+                  other.workFileId==8 && other.intakeEventId==9);
+        };
+        // The read-only pair verifier also runs its source/target hashing
+        // outside the writer lock, using the two original held files.
+        const auto duplicate=intakeAnonymousRegisteredWord(first.db,choice(14),longReq(14,1401));
+        duringCopy={};
+        CHECK(entered && duplicate.state==S::committed && duplicate.kind==IntakeReceiptKind::duplicate &&
+              duplicate.workFileId==4 && duplicate.intakeEventId==10);
+        CHECK(data(longReq(14,14).directory/longSource.filename())==longOriginal);
+        CHECK(data(longReq(15,15).directory/longSource.filename())==longOriginal);
+    }
+    {
+        Database first,second;
+        bool entered=false;
+        duringCopy=[&] {
+            entered=true;
+            CHECK(sqlite3_get_autocommit(first.db));
+            second.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=8 WHERE singleton=1");
+        };
+        const auto stale=intakeAnonymousRegisteredWord(first.db,choice(15),longReq(15,1501));
+        duringCopy={};
+        CHECK(entered && stale.state==S::pending);
+        second.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=7 WHERE singleton=1");
+        CHECK(data(longReq(15,15).directory/longSource.filename())==longOriginal);
+    }
+    {
+        Database db;
+        bool entered=false;
+        const auto target=req(20,20).directory/src.filename();
+        const auto late=fs::path(target.native()+L":during_hash");
+        duringCopy=[&] {
+            entered=true;
+            CHECK(sqlite3_get_autocommit(db.db));
+            CHECK(fixtureAddAds(late));
+        };
+        const auto blocked=intakeAnonymousRegisteredWord(db.db,choice(20),redropReq(20,2001));
+        duringCopy={};
+        CHECK(entered && blocked.state==S::pending);
+        CHECK(data(target)==original && data(late)=="late" && data(redrop)==original);
+    }
+    {
+        // Separate Word pair allows the fault injection to preserve both
+        // named streams without contaminating any earlier source scenario.
+        Database db;
+        auto first=req(21,21); first.source=root/"incoming"/"late-event.docx";
+        auto second=redropReq(21,2101); second.source=root/"incoming-redrop"/"late-event.docx";
+        CHECK(data(first.source)==original && data(second.source)==original);
+        const auto created=intakeAnonymousRegisteredWord(db.db,choice(21),first);
+        CHECK(created.state==S::committed && created.kind==IntakeReceiptKind::copied &&
+              created.workFileId==9 && created.intakeEventId==11);
+        const auto target=first.directory/first.source.filename();
+        LateAdsFixture fault{fs::path(second.source.native()+L":after_event"),
+                             fs::path(target.native()+L":after_event")};
+        CHECK(sqlite3_create_function_v2(db.db,"fixture_late_pair_ads",0,SQLITE_UTF8,
+                  &fault,afterDuplicateEvent,nullptr,nullptr,nullptr)==SQLITE_OK);
+        db.sql("CREATE TRIGGER fixture_late_pair_event AFTER INSERT ON file_intake_events "
+               "WHEN NEW.project_id=21 AND NEW.status='duplicate' BEGIN SELECT fixture_late_pair_ads(); END;");
+        const auto blocked=intakeAnonymousRegisteredWord(db.db,choice(21),second);
+        db.sql("DROP TRIGGER fixture_late_pair_event");
+        CHECK(sqlite3_create_function_v2(db.db,"fixture_late_pair_ads",0,SQLITE_UTF8,
+                  nullptr,nullptr,nullptr,nullptr,nullptr)==SQLITE_OK);
+        CHECK(fault.invoked && fault.ok && blocked.state==S::pending && !blocked.connectionMustClose);
+        CHECK(data(second.source)==original && data(target)==original &&
+              data(fault.sourceStream)=="late" && data(fault.targetStream)=="late");
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(21),second).state==S::pending);
+        // As with INSERT OR REPLACE, UPDATE OR REPLACE can otherwise delete
+        // immutable old operation rows via UNIQUE conflict resolution even
+        // without DELETE triggers when recursive_triggers is OFF.
+        db.sql("PRAGMA recursive_triggers=OFF");
+        db.denied("UPDATE OR REPLACE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=9,event_id=1 "
+                  "WHERE project_id=21 AND kind='duplicate'");
+        db.sql("INSERT INTO file_intake_events(status,source_path,filename) "
+               "VALUES('failed','fixture-isolated-guard-event','fixture-isolated-guard-event')");
+        const auto disposableEvent=sqlite3_last_insert_rowid(db.db);
+        db.denied(("UPDATE OR REPLACE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=1,event_id="+
+                   std::to_string(disposableEvent)+" WHERE project_id=2").c_str());
+        db.sql(("DELETE FROM file_intake_events WHERE id="+std::to_string(disposableEvent)+
+                " AND source_path='fixture-isolated-guard-event'").c_str());
+        const auto untouched=intake(db,1,1);
+        CHECK(untouched.state==S::replayed_receipt && untouched.kind==IntakeReceiptKind::copied &&
+              untouched.intakeEventId==1 && untouched.workFileId==1);
+        CHECK(intake(db,2,2).state==S::pending);
     }
     // Reopen immediately before separate process replay, no reliance on memory.
     Database db;

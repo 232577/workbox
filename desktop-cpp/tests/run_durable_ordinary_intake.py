@@ -14,6 +14,8 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-", dir=pathlib.Path.
     root = pathlib.Path(folder).resolve()
     incoming = root / "incoming"
     incoming.mkdir()
+    (root/"incoming-redrop").mkdir()
+    (root/"incoming-conflict").mkdir()
     work = root / "work"
     work.mkdir()
     source = incoming / "anonymous.docx"
@@ -34,6 +36,24 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-", dir=pathlib.Path.
 <w:body><w:p><w:r><w:t>Anonymous receipt fixture</w:t></w:r></w:p></w:body></w:document>''')
     original = source.read_bytes()
     digest = hashlib.sha256(original).hexdigest()
+    redrop=root/"incoming-redrop"/source.name
+    redrop.write_bytes(original)
+    (incoming/"late-event.docx").write_bytes(original)
+    late_event_source=root/"incoming-redrop"/"late-event.docx"
+    late_event_source.write_bytes(original)
+    # Legitimate same-byte drop can have a different source mtime.
+    import os
+    os.utime(redrop,ns=(source.stat().st_atime_ns,source.stat().st_mtime_ns-2_000_000_000))
+    conflict=root/"incoming-conflict"/source.name
+    with ZipFile(source,"r") as sample, ZipFile(conflict,"w",ZIP_DEFLATED) as package:
+        for name in sample.namelist():
+            payload=sample.read(name)
+            if name=="word/document.xml":
+                payload=payload.replace(b"Anonymous receipt fixture",b"Distinct content conflict")
+            package.writestr(name,payload)
+    conflict_bytes=conflict.read_bytes()
+    conflict_digest=hashlib.sha256(conflict_bytes).hexdigest()
+    assert conflict_digest!=digest
     long_source = incoming / "long-copy.docx"
     with ZipFile(source,"r") as sample, ZipFile(long_source,"w",ZIP_STORED) as package:
         for name in sample.namelist():
@@ -50,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-", dir=pathlib.Path.
         db.executescript((HERE / "native_intake_fixture_journal.sql").read_text(encoding="utf-8"))
         db.execute("INSERT INTO batches(id,name) VALUES(1,'anonymous batch')")
         db.execute("INSERT INTO messages(id,batch_id,raw_text) VALUES(1,1,'anonymous batch')")
-        for n in range(1, 17):
+        for n in range(1, 22):
             project = work / f"WB-{n}"
             project.mkdir()
             title = f"fixture project {n}"
@@ -63,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-", dir=pathlib.Path.
         db.execute("INSERT INTO project_deletions(project_id) VALUES(8)")
         db.execute("INSERT INTO project_details(project_id,archived_at) VALUES(9,'2026-01-01T00:00:00Z')")
         db.execute("INSERT INTO project_change_blocks(project_id,operation_id,reason) VALUES(10,'fixture-block','fixture')")
-        db.execute("INSERT INTO wb_cpp_intake_fixture_scope VALUES(1,'anonymous-first-copy-v1',?,'fixture-material',1,7,1)",
+        db.execute("INSERT INTO wb_cpp_intake_fixture_scope VALUES(1,'anonymous-copy-redrop-v2',?,'fixture-material',1,7,1)",
                    (str(root),))
         db.executescript("""
 CREATE TRIGGER fixture_fail_event BEFORE INSERT ON file_intake_events WHEN NEW.project_id IN (3,13)
@@ -83,7 +103,7 @@ WHEN NEW.id=11 BEGIN SELECT RAISE(IGNORE); END;
         print("anonymous real-schema DDL and fixture preflight only")
     else:
         for mode in ("exercise", "replay"):
-            subprocess.run([str(exe),mode,digest,str(len(original)),long_digest,str(len(long_original))],
+            subprocess.run([str(exe),mode,digest,str(len(original)),long_digest,str(len(long_original)),conflict_digest,str(len(conflict_bytes))],
                            cwd=root,check=True,timeout=50)
         with contextlib.closing(sqlite3.connect(root / "fixture.sqlite")) as db:
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -96,23 +116,53 @@ WHEN NEW.id=11 BEGIN SELECT RAISE(IGNORE); END;
             inner=work/"WB-15"/long_source.name
             assert outer.read_bytes()==inner.read_bytes()==long_source.read_bytes()==long_original
             assert not list((work/"WB-16").iterdir())
-            assert db.execute("SELECT project_id,path,source_path,filename,size,sha256,mtime_ns FROM work_files ORDER BY id").fetchall() == [
-                (1,str(final),str(source),source.name,len(original),digest,final.stat().st_mtime_ns),
-                (12,str(late),str(source),source.name,len(original),digest,late.stat().st_mtime_ns),
-                (15,str(inner),str(long_source),long_source.name,len(long_original),long_digest,inner.stat().st_mtime_ns),
-                (14,str(outer),str(long_source),long_source.name,len(long_original),long_digest,outer.stat().st_mtime_ns)]
-            assert db.execute("SELECT status,project_id,work_file_id,manual,target_path,sha256 FROM file_intake_events ORDER BY id").fetchall() == [
-                ("copied",1,1,1,str(final),digest),("copied",12,2,1,str(late),digest),
-                ("copied",15,3,1,str(inner),long_digest),("copied",14,4,1,str(outer),long_digest)]
-            assert db.execute("SELECT project_id,phase,file_id,event_id FROM wb_cpp_ordinary_intake_ops ORDER BY project_id").fetchall() == [
-                (1,"committed",1,1),(2,"prepared",None,None),(3,"prepared",None,None),(4,"prepared",None,None),
-                (6,"reserved",None,None),(11,"prepared",None,None),(12,"committed",2,2),(13,"prepared",None,None),
-                (14,"committed",4,4),(15,"committed",3,3),(16,"reserved",None,None)]
-            assert db.execute("SELECT id FROM projects WHERE status='待交付' ORDER BY id").fetchall() == [(1,), (12,), (14,), (15,)]
+            corrupt=bytearray(original); corrupt[-1]^=1
+            assert (work/"WB-17"/source.name).read_bytes()==bytes(corrupt)
+            assert (work/"WB-18"/source.name).read_bytes()==original
+            assert (work/"WB-19"/source.name).read_bytes()==original
+            assert pathlib.Path(str(work/"WB-19"/source.name)+":external").read_bytes()==b"keep"
+            assert redrop.read_bytes()==original and conflict.read_bytes()==conflict_bytes
+            assert (work/"WB-20"/source.name).read_bytes()==original
+            assert pathlib.Path(str(work/"WB-20"/source.name)+":during_hash").read_bytes()==b"late"
+            late_event_target=work/"WB-21"/late_event_source.name
+            assert late_event_target.read_bytes()==late_event_source.read_bytes()==original
+            assert pathlib.Path(str(late_event_source)+":after_event").read_bytes()==b"late"
+            assert pathlib.Path(str(late_event_target)+":after_event").read_bytes()==b"late"
+            files=db.execute("SELECT id,project_id,path,source_path,filename,size,sha256,mtime_ns FROM work_files ORDER BY id").fetchall()
+            assert [row[:2] for row in files]==[(1,1),(2,12),(3,15),(4,14),(5,17),(6,18),(7,19),(8,20),(9,21)]
+            for fid,pid,path,source_path,filename,size,sha,mtime in files:
+                original_source=long_source if pid in (14,15) else (incoming/"late-event.docx" if pid==21 else source)
+                baseline=long_original if pid in (14,15) else original
+                assert path==str(work/f"WB-{pid}"/original_source.name)
+                assert source_path==str(original_source) and filename==original_source.name
+                assert (size,sha)==(len(baseline),hashlib.sha256(baseline).hexdigest())
+                if pid not in (19,20,21): # rejected named stream mutations can alter mtime
+                    assert mtime==pathlib.Path(path).stat().st_mtime_ns
+            assert db.execute("""SELECT id,status,project_id,work_file_id,manual,source_path FROM file_intake_events
+                ORDER BY id""").fetchall()==[
+                (1,"copied",1,1,1,str(source)),(2,"copied",12,2,1,str(source)),
+                (3,"copied",15,3,1,str(long_source)),(4,"copied",14,4,1,str(long_source)),
+                (5,"duplicate",1,1,1,str(redrop)),(6,"copied",17,5,1,str(source)),
+                (7,"copied",18,6,1,str(source)),(8,"copied",19,7,1,str(source)),
+                (9,"copied",20,8,1,str(source)),(10,"duplicate",14,4,1,str(long_source)),
+                (11,"copied",21,9,1,str(incoming/"late-event.docx"))]
+            assert db.execute("SELECT project_id,phase,kind,file_id,event_id FROM wb_cpp_ordinary_intake_ops ORDER BY project_id,kind,op_id").fetchall()==[
+                (1,"committed","copied",1,1),(1,"committed","duplicate",1,5),(2,"prepared","copied",None,None),
+                (3,"prepared","copied",None,None),(4,"prepared","copied",None,None),(6,"reserved","copied",None,None),
+                (11,"prepared","copied",None,None),(12,"committed","copied",2,2),(13,"prepared","copied",None,None),
+                (14,"committed","copied",4,4),(14,"committed","duplicate",4,10),
+                (15,"committed","copied",3,3),(15,"reserved","duplicate",None,None),(16,"reserved","copied",None,None),
+                (17,"committed","copied",5,6),(17,"reserved","duplicate",None,None),
+                (18,"committed","copied",6,7),(18,"reserved","duplicate",None,None),
+                (19,"committed","copied",7,8),(19,"reserved","duplicate",None,None),
+                (20,"committed","copied",8,9),(20,"reserved","duplicate",None,None),
+                (21,"committed","copied",9,11),(21,"prepared","duplicate",None,None)]
+            assert db.execute("SELECT id FROM projects WHERE status='待交付' ORDER BY id").fetchall() == [
+                (1,),(12,),(14,),(15,),(17,),(18,),(19,),(20,),(21,)]
             for table in ("delivery_events","original_site_deliveries","document_version_commits","work_file_supersessions",
                           "managed_copy_births","managed_copy_release_items","zips"):
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,), table
-            assert db.execute("SELECT count(*) FROM projects").fetchone() == (16,)
+            assert db.execute("SELECT count(*) FROM projects").fetchone() == (21,)
             assert (work / "WB-2" / source.name).read_bytes() == b"unowned sentinel"
             assert (work / "WB-3" / source.name).read_bytes() == original
             assert (work / "WB-11" / source.name).read_bytes() == original
@@ -120,4 +170,4 @@ WHEN NEW.id=11 BEGIN SELECT RAISE(IGNORE); END;
             assert not list((work/"WB-4").iterdir())
             assert not list((work/"WB-6").iterdir())
             assert not list(work.rglob("~$workbox-intake-*.partial")) # specifically these successful cleanup fixtures
-        print("durable fixture: two-process receipt, rollback, real-copy two-connection concurrency checks passed")
+        print("durable fixture: actual copied/duplicate receipt, identity/bytes/ADS, rollback and two-connection checks passed")
