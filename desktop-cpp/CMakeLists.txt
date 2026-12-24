@@ -71,7 +71,7 @@ if(WORKBOX_CPP_LIBARCHIVE_PROBE)
     endif()
 endif()
 
-add_library(workbox_project_store src/project_store.cpp src/zip_source_integrity.cpp)
+add_library(workbox_project_store src/project_store.cpp src/zip_source_integrity.cpp src/durable_ordinary_intake.cpp)
 target_include_directories(workbox_project_store PUBLIC src)
 target_compile_features(workbox_project_store PUBLIC cxx_std_20)
 if(MSVC)
@@ -185,6 +185,19 @@ if(BUILD_TESTING)
         add_test(NAME cpp_ordinary_file_stage COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_ordinary_stage.py" "$<TARGET_FILE:ordinary_file_stage_test>")
         set_tests_properties(cpp_ordinary_file_stage PROPERTIES TIMEOUT 60)
+
+        add_executable(durable_ordinary_intake_test tests/durable_ordinary_intake_test.cpp
+            src/durable_ordinary_intake.cpp src/zip_source_integrity.cpp)
+        target_include_directories(durable_ordinary_intake_test PRIVATE src)
+        target_compile_features(durable_ordinary_intake_test PRIVATE cxx_std_20)
+        target_compile_definitions(durable_ordinary_intake_test PRIVATE WORKBOX_ORDINARY_STAGE_TEST)
+        target_link_libraries(durable_ordinary_intake_test PRIVATE winsqlite3 bcrypt)
+        if(MSVC)
+            target_compile_options(durable_ordinary_intake_test PRIVATE /utf-8)
+        endif()
+        add_test(NAME cpp_native_durable_word_first_copy COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_durable_ordinary_intake.py" "$<TARGET_FILE:durable_ordinary_intake_test>")
+        set_tests_properties(cpp_native_durable_word_first_copy PROPERTIES TIMEOUT 120)
     endif()
 
     add_executable(project_store_intake_projection_test tests/project_store_intake_projection_test.cpp)
