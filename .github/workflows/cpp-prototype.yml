@@ -1845,3 +1845,64 @@ jobs:
           path: ${{ runner.temp }}/workbox-fluent-ordinary-product-qa/evidence/
           if-no-files-found: error
           retention-days: 7
+  post_r2_optin_features:
+    name: Post-R2 native opt-in (${{ matrix.module }})
+    needs: windows
+    if: >-
+      ${{ success() && needs.windows.outputs.post_r2_mode == 'final' &&
+          needs.windows.outputs.post_r2_verified == 'true' &&
+          github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+          github.event.pull_request.draft == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository }}
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [xlsx, material]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: '1'
+      GIT_NO_LAZY_FETCH: '1'
+      GIT_OPTIONAL_LOCKS: '0'
+      GIT_NO_REPLACE_OBJECTS: '1'
+      POST_R2_MODULE: ${{ matrix.module }}
+      POST_R2_DEFAULT_HEAD: ${{ needs.windows.outputs.post_r2_head }}
+      POST_R2_DEFAULT_MERGE: ${{ needs.windows.outputs.post_r2_merge }}
+      POST_R2_DEFAULT_VERIFIED: ${{ needs.windows.outputs.post_r2_verified }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Admit exact same-sha independently isolated opt-in runner
+        id: post_r2_optin_admission
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/feature_qa.py admit-optin --module $env:POST_R2_MODULE
+          if($LASTEXITCODE -ne 0){throw 'Exact opt-in admission denied'}
+      - name: Build actual native opt-in and execute every registered CTest
+        id: post_r2_optin_contract
+        if: ${{ steps.post_r2_optin_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 35
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/optin_qa.py --module $env:POST_R2_MODULE
+          if($LASTEXITCODE -ne 0){throw 'Actual ON native full CTest failed'}
+      - name: Save isolated native opt-in build and full CTest receipt
+        if: ${{ always() && steps.post_r2_optin_admission.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-post-r2-optin-${{ matrix.module }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-post-r2-optin-${{ matrix.module }}/evidence/
+          if-no-files-found: error
+          retention-days: 7

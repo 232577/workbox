@@ -22,11 +22,11 @@ TITLE = {
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
-    "final": ("4368157ae0ae573db7e073c2ceb7c795e6758f94", "5d6f480cbdf8812c538aa527c959d7f2e9c1977b"),
+    "final": ("0ca657073229ab49bc16d153a030226c1f293cb9", "7a97e66960f7496f8e0217bd1ad7f17b8e3be610"),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
-    "final": {WORKFLOW, REL+"gate-lock.json", REL+"optin_qa.py", REL+"xlsx-dependencies.json",
+    "final": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"xlsx-dependencies.json",
               REL+"verify-xlsx-dependencies.py", REL+"official-source-files.tsv", REL+"xlsx-reader-wheel-lock.txt"},
 }
 QT_SHA = "41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f"
@@ -202,6 +202,8 @@ def validate_cache(build,repo,qt,python,mode):
          vals.get("WORKBOX_CPP_BUILD_GUI")=="ON","actual configured native build differs")
     for x in ("STARTUP_PERF_FIXTURE","ZIP_METADATA_CHECKER","LIBARCHIVE_PROBE","WEBENGINE_PROBE"):
         need(vals.get("WORKBOX_CPP_"+x,"OFF")=="OFF","unexpected extra trial "+x)
+    for option in ("WORKBOX_CPP_FLUENT_STYLE","WORKBOX_CPP_FLUENT_DATAGRID","WORKBOX_CPP_FLUENT_QA"):
+        need(vals.get(option,"OFF")=="OFF","unexpected active Fluent switch "+option)
     for x in ("PROFILE_INCLUDE","SPDLOG_INCLUDE"):
         need(not vals.get("WORKBOX_CPP_"+x),"unexpected extra include "+x)
     for option,enabled in (("XLSX_EXPORT_TRIAL",mode=="final_xlsx_on"),("MATERIAL_CHECK_TRIAL",mode=="final_material_on")):
