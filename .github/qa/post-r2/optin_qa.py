@@ -1,4 +1,4 @@
-"""Actual #146 post-R2 opt-in MSVC Windows QA. Only exact admitted final marker."""
+"""Actual #146 post-R2 opt-in MSVC Windows QA. Only exact admitted final or merge-guard marker."""
 from __future__ import annotations
 import argparse
 import csv
@@ -189,7 +189,7 @@ def main():
          "-DWORKBOX_CPP_LIBARCHIVE_PROBE=OFF","-DWORKBOX_CPP_WEBENGINE_PROBE=OFF",
          "-DWORKBOX_CPP_PROFILE_INCLUDE=","-DWORKBOX_CPP_SPDLOG_INCLUDE=",
          f"-DCMAKE_PREFIX_PATH={qt}",f"-DQt6_DIR={qt/'lib'/'cmake'/'Qt6'}",f"-DPython3_EXECUTABLE={python}",*extra])
-    mode="final_xlsx_on" if args.module=="xlsx" else "final_material_on"
+    mode=gate.suite_mode(state["mode"],args.module)
     vals=gate.validate_cache(build,repo,qt,python,mode)
     gate.need(vals["CMAKE_GENERATOR"]=="Visual Studio 18 2026","actual CMake generator fallback")
     for flag in known_fluent:

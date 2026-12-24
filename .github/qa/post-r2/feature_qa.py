@@ -19,16 +19,26 @@ WORKFLOW = ".github/workflows/cpp-prototype.yml"
 TITLE = {
     "group1": "test: verify #146 post-R2 group1 native 43",
     "final": "test: verify #146 post-R2 optional native XLSX and materials",
+    "merge_guard": "test: verify #146 post-B merge graph resource guard",
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
     "final": ("0ca657073229ab49bc16d153a030226c1f293cb9", "7a97e66960f7496f8e0217bd1ad7f17b8e3be610"),
+    "merge_guard": ("df305f189968f696bb2d13691a9114eaf44961cb", "d818b923d78759449205bd7b6d532a75687badd3"),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
     "final": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"xlsx-dependencies.json",
               REL+"verify-xlsx-dependencies.py", REL+"official-source-files.tsv", REL+"xlsx-reader-wheel-lock.txt"},
+    "merge_guard": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"ctest-expected.json"},
 }
+GUARD_PREVIOUS_B = {'head': '428b9fd5aeca818e9321db6a5e4ff4622a77b933', 'head_tree': '62b26a24db6dd50971b7b852a146dfa61a7b89e3', 'signed_merge': '4977bb437c1eb0ff4fbca5a8407373a3894aea44', 'signed_merge_tree': '625df955528d087108d40785caac977dee7c2532'}
+GUARD_PRODUCT_TREE = "755607ad15f277cc20c73b6f96fb47d6e9ecdab4"
+GUARD_PRODUCT_PATHS = {'desktop-cpp/CMakeLists.txt': '6312083fbb0c148a5aa3299ee00d69b09dc00a4e', 'desktop-cpp/src/project_store.cpp': '276290f1db15944ada6c31c0e3d628ae508201e0', 'desktop-cpp/tests/project_store_merge_cycle_test.cpp': '29619f139faac07be30bb355abecb27a701eb1be', 'desktop-cpp/tests/run_project_store_merge_cycle.py': 'a006ddbd81153121db48160f2c19b4aca0f68c50'}
+GUARD_ACTUAL_BASE = "5c4e2897bcbcc919e767a0b2a877a17052826f89"
+GUARD_EVENT_BASES = ["5c4e2897bcbcc919e767a0b2a877a17052826f89", "c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8"]
+GUARD_CTEST = {"merge_guard_default": ("final_default", 44), "merge_guard_xlsx_on": ("final_xlsx_on", 46), "merge_guard_material_on": ("final_material_on", 46)}
+GUARD_OLD_INVENTORY_SHA256 = "c4412c61541a194565ccc6793e973c69ee78bc5a7c08c5ddbb3e908e918ee666"
 QT_SHA = "41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f"
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 SHA64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -65,6 +75,60 @@ def normalized_tree_sha(repo, ref, mode):
     rows=git(repo,"ls-tree","-r","-z","--full-tree",ref).split(b"\0")
     result=b"".join(row+b"\0" for row in rows if row and row.split(b"\t",1)[1] not in exclude)
     return hashlib.sha256(result).hexdigest()
+
+def verify_guard_product(repo,cfg):
+    # This one-use successor is the verified original B marker plus exactly the
+    # four-file resource guard. Do not widen another feature's parent or tree.
+    need(cfg.get("previous_b")==GUARD_PREVIOUS_B and
+         cfg["actual_base"]==GUARD_ACTUAL_BASE and
+         sorted(cfg["allowed_event_bases"])==sorted(GUARD_EVENT_BASES),
+         "guard previous actual B identity differs")
+    need(cfg["product_parent_sha"]==GUARD_PREVIOUS_B["head"] and
+         cfg["product_parent_tree"]==GUARD_PREVIOUS_B["head_tree"] and
+         cfg["product_tree"]==GUARD_PRODUCT_TREE,"guard exact previous parent/product tree differs")
+    need(parents(repo,cfg["product_sha"])==[GUARD_PREVIOUS_B["head"]] and
+         g(repo,"rev-parse",cfg["product_sha"]+"^{tree}")==GUARD_PRODUCT_TREE and
+         g(repo,"rev-parse",GUARD_PREVIOUS_B["head"]+"^{tree}")==GUARD_PREVIOUS_B["head_tree"],
+         "guard raw product/actual B parent differs")
+    changed=set(git(repo,"diff","--no-renames","--name-only","-z",
+                    GUARD_PREVIOUS_B["head"],cfg["product_sha"],"--").decode("utf-8").split("\0"))-{""}
+    need(changed==set(GUARD_PRODUCT_PATHS),"guard product changed outside exact four paths")
+    for path,oid in GUARD_PRODUCT_PATHS.items():
+        need(git(repo,"ls-tree","-z",cfg["product_sha"],"--",path)==
+             ("100644 blob "+oid+"\t"+path+"\0").encode("utf-8"),"guard product blob differs: "+path)
+
+def expected_names(mode,inventory=None):
+    values=json_read(HERE/"ctest-expected.json") if inventory is None else inventory
+    expected=values[mode]
+    if mode in GUARD_CTEST:
+        baseline_values={k:v for k,v in values.items() if k not in GUARD_CTEST}
+        need(hashlib.sha256(json.dumps(baseline_values,sort_keys=True,separators=(",",":")).encode()).hexdigest()==GUARD_OLD_INVENTORY_SHA256,
+             "original B CTest name inventories differ")
+        need(set(values)==set(baseline_values)|set(GUARD_CTEST),"missing independent guard inventory")
+        baseline,count=GUARD_CTEST[mode]
+        old=values[baseline]
+        need(len(old)==len(set(old))==count-1 and
+             "cpp_project_store_merge_cycle_guard" not in old and
+             len(expected)==len(set(expected))==count and
+             set(expected)==set(old)|{"cpp_project_store_merge_cycle_guard"},
+             "guard must retain every original B test and add exactly the resource guard")
+    else:
+        need(len(expected)==len(set(expected)) and len(expected)==(43 if mode in ("group1_default","final_default") else 45),
+             "invalid bound CTest count")
+    return expected
+
+def verify_same_default(mode,module,head,merge,env):
+    need(mode in ("final","merge_guard") and module in ("xlsx","material") and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
+         env.get("POST_R2_DEFAULT_MERGE")==merge and env.get("POST_R2_DEFAULT_HEAD")==head,
+         "same-sha ordinary default job not verified")
+    if mode=="merge_guard":
+        need(env.get("POST_R2_DEFAULT_MODE")=="merge_guard","same exact guard default 44 mode not verified")
+
+def suite_mode(feature,module=None):
+    if module is None:
+        return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default"}[feature]
+    need(feature in ("final","merge_guard") and module in ("xlsx","material"),"invalid independent opt-in mode")
+    return feature+"_"+module+"_on"
 
 def plain_directory(path):
     path=Path(os.path.abspath(path))
@@ -133,6 +197,7 @@ def inspect(kind, module=None):
     need(g(repo,"rev-parse",cfg["product_sha"]+"^{tree}")==cfg["product_tree"] and
          g(repo,"rev-parse",cfg["product_parent_sha"]+"^{tree}")==cfg["product_parent_tree"],
          "real product/parent tree mismatch")
+    if mode=="merge_guard":verify_guard_product(repo,cfg)
     changed=set(git(repo,"diff","--no-renames","--name-only","-z",cfg["product_sha"],head,"--").decode("utf-8").split("\0"))-{""}
     need(changed==ALLOWED[mode],"marker changed outside exact test-only path set")
     for path in ALLOWED[mode]:
@@ -151,9 +216,7 @@ def inspect(kind, module=None):
     need(not git(repo,"status","--porcelain","--untracked-files=all","--",
                "desktop-cpp","workbox","requirements-lock.txt",WORKFLOW,REL),"source or test gate is dirty")
     if kind=="optin":
-        need(mode=="final" and module in ("xlsx","material") and os.environ.get("POST_R2_DEFAULT_VERIFIED")=="true" and
-             os.environ.get("POST_R2_DEFAULT_MERGE")==merge and os.environ.get("POST_R2_DEFAULT_HEAD")==head,
-             "same-sha ordinary 43 job not verified")
+        verify_same_default(mode,module,head,merge,os.environ)
     else:need(kind=="default" and module is None,"invalid mode")
     rt=fixed_ntfs(os.environ["RUNNER_TEMP"])
     root=rt/("workbox-post-r2-default" if kind=="default" else "workbox-post-r2-optin-"+module)
@@ -206,7 +269,7 @@ def validate_cache(build,repo,qt,python,mode):
         need(vals.get(option,"OFF")=="OFF","unexpected active Fluent switch "+option)
     for x in ("PROFILE_INCLUDE","SPDLOG_INCLUDE"):
         need(not vals.get("WORKBOX_CPP_"+x),"unexpected extra include "+x)
-    for option,enabled in (("XLSX_EXPORT_TRIAL",mode=="final_xlsx_on"),("MATERIAL_CHECK_TRIAL",mode=="final_material_on")):
+    for option,enabled in (("XLSX_EXPORT_TRIAL",mode in ("final_xlsx_on","merge_guard_xlsx_on")),("MATERIAL_CHECK_TRIAL",mode in ("final_material_on","merge_guard_material_on"))):
         need(vals.get("WORKBOX_CPP_"+option,"OFF")==("ON" if enabled else "OFF"),"wrong actual trial switch "+option)
     need(same_path(vals.get("Python3_EXECUTABLE") or vals["_Python3_EXECUTABLE"],python),"unexpected CTest Python")
     for module in ("Qt6","Qt6Core","Qt6Gui","Qt6Widgets","Qt6Test","Qt6Network"):
@@ -228,8 +291,9 @@ def exe_hashes(build,mode):
     names={p.name.lower() for p in paths}
     required={"workboxcppprototype.exe","project_window_test.exe","delivery_history_test.exe",
               "delivery_history_window_test.exe","word_material_tail_test.exe","board_cross_lane_selection_test.exe"}
-    if mode=="final_xlsx_on":required|={"project_table_export_test.exe","project_table_export_window_test.exe"}
-    if mode=="final_material_on":required|={"material_check_window_test.exe","empty_delivery_review_window_test.exe"}
+    if mode in GUARD_CTEST:required.add("project_store_merge_cycle_test.exe")
+    if mode in ("final_xlsx_on","merge_guard_xlsx_on"):required|={"project_table_export_test.exe","project_table_export_window_test.exe"}
+    if mode in ("final_material_on","merge_guard_material_on"):required|={"material_check_window_test.exe","empty_delivery_review_window_test.exe"}
     need(required<=names,"native target executables missing: "+str(sorted(required-names)))
     return {p.name:sha(p) for p in paths}
 
@@ -253,9 +317,8 @@ def verify_junit(path,expected):
 
 def suite(state,build,qt,qt_archive,python,mode,env=None):
     repo=Path(state["repo"]);build=plain_directory(build);qt=plain_directory(qt);evidence=Path(state["evidence"])
-    expected=json_read(HERE/"ctest-expected.json")[mode]
-    need(len(expected)==len(set(expected)) and len(expected)==(43 if mode in ("group1_default","final_default") else 45),
-         "invalid bound CTest count")
+    need(mode==suite_mode(state["mode"],state["module"]),"CTest suite does not match admitted feature/module")
+    expected=expected_names(mode)
     vals=validate_cache(build,repo,qt,python,mode)
     cmake=Path(vals["CMAKE_COMMAND"]).resolve(strict=True);ctest=cmake.with_name("ctest.exe")
     need(ctest.is_file(),"actual configured CMake sibling ctest is absent")
@@ -284,7 +347,7 @@ def suite(state,build,qt,qt_archive,python,mode,env=None):
 def default_run():
     state=admitted("default")
     rt=Path(os.environ["RUNNER_TEMP"])
-    mode="group1_default" if state["mode"]=="group1" else "final_default"
+    mode=suite_mode(state["mode"])
     suite(state,Path(state["repo"])/".local"/"cpp-ci",Path(os.environ["WORKBOX_QT_ROOT"]),
           rt/"workbox-qtbase.7z",Path(sys.executable),mode)
     output(verified="true",head=state["head"],merge=state["merge"])

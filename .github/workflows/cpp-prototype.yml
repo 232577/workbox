@@ -55,7 +55,7 @@ jobs:
           if($env:POST_R2_EVENT_HEAD -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid feature marker head'}
           $title=git show -s --format=%s $env:POST_R2_EVENT_HEAD
           if($LASTEXITCODE -ne 0){throw 'Cannot inspect exact feature commit'}
-          if($title -cnotin @('test: verify #146 post-R2 group1 native 43','test: verify #146 post-R2 optional native XLSX and materials')){return}
+          if($title -cnotin @('test: verify #146 post-R2 group1 native 43','test: verify #146 post-R2 optional native XLSX and materials','test: verify #146 post-B merge graph resource guard')){return}
           python -B .github/qa/post-r2/feature_qa.py admit-default
           if($LASTEXITCODE -ne 0){throw 'Exact post-R2 feature default QA not admitted'}
       - name: Get the verified Qt SDK
@@ -1849,7 +1849,7 @@ jobs:
     name: Post-R2 native opt-in (${{ matrix.module }})
     needs: windows
     if: >-
-      ${{ success() && needs.windows.outputs.post_r2_mode == 'final' &&
+      ${{ success() && (needs.windows.outputs.post_r2_mode == 'final' || needs.windows.outputs.post_r2_mode == 'merge_guard') &&
           needs.windows.outputs.post_r2_verified == 'true' &&
           github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
           github.event.pull_request.number == 146 && github.run_attempt == 1 &&
@@ -1873,6 +1873,7 @@ jobs:
       POST_R2_DEFAULT_HEAD: ${{ needs.windows.outputs.post_r2_head }}
       POST_R2_DEFAULT_MERGE: ${{ needs.windows.outputs.post_r2_merge }}
       POST_R2_DEFAULT_VERIFIED: ${{ needs.windows.outputs.post_r2_verified }}
+      POST_R2_DEFAULT_MODE: ${{ needs.windows.outputs.post_r2_mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
