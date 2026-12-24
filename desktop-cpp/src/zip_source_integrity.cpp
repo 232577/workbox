@@ -1,4 +1,5 @@
 #include "zip_source_integrity.hpp"
+#include "ordinary_file_stage.hpp"
 #include <utility>
 
 #ifdef _WIN32
@@ -63,6 +64,42 @@ bool sameLocalName(HANDLE handle, const std::filesystem::path& path)
     return matches(expanded.starts_with(prefix) ? expanded.substr(prefix.size()) : expanded);
 }
 
+template<class OnChunk>
+bool visitHeldBytes(HANDLE handle, std::int64_t expectedSize, std::string_view expectedSha256,
+                    std::stop_token stop, OnChunk onChunk)
+{
+    Algorithm algorithm;
+    if (BCryptOpenAlgorithmProvider(&algorithm.value, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    ULONG used = 0, objectSize = 0, hashSize = 0;
+    if (BCryptGetProperty(algorithm.value, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectSize),
+                          sizeof objectSize, &used, 0) < 0 || objectSize == 0 || objectSize > 1024 * 1024 ||
+        BCryptGetProperty(algorithm.value, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashSize),
+                          sizeof hashSize, &used, 0) < 0 || hashSize != 32) return false;
+    std::vector<UCHAR> object(objectSize);
+    Digest digest;
+    if (BCryptCreateHash(algorithm.value, &digest.value, object.data(), objectSize, nullptr, 0, 0) < 0)
+        return false;
+    std::array<UCHAR, 64 * 1024> block{};
+    std::int64_t bytes = 0;
+    while (!stop.stop_requested()) {
+        DWORD count = 0;
+        if (!ReadFile(handle, block.data(), static_cast<DWORD>(block.size()), &count, nullptr)) return false;
+        if (!count) break;
+        if (expectedSize - bytes < count || BCryptHashData(digest.value, block.data(), count, 0) < 0 ||
+                !onChunk(block.data(), count)) return false;
+        bytes += count;
+    }
+    if (stop.stop_requested() || bytes != expectedSize) return false;
+    std::array<UCHAR, 32> actual{};
+    if (BCryptFinishHash(digest.value, actual.data(), static_cast<ULONG>(actual.size()), 0) < 0) return false;
+    constexpr std::string_view hex = "0123456789abcdef";
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        if (hex[actual[i] >> 4] != expectedSha256[i * 2] || hex[actual[i] & 15] != expectedSha256[i * 2 + 1])
+            return false;
+    }
+    return !stop.stop_requested();
+}
+
 template<class OnChunk, class OnVerified>
 bool visitRecordedZipBytes(const std::filesystem::path& file, std::int64_t expectedSize,
                             std::string_view expectedSha256, std::stop_token stop,
@@ -83,36 +120,8 @@ bool visitRecordedZipBytes(const std::filesystem::path& file, std::int64_t expec
             (requireSingleLink && identity.nNumberOfLinks != 1) ||
             !GetFileSizeEx(source.value, &length) || length.QuadPart != expectedSize) return false;
 
-    Algorithm algorithm;
-    if (BCryptOpenAlgorithmProvider(&algorithm.value, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
-    ULONG used = 0, objectSize = 0, hashSize = 0;
-    if (BCryptGetProperty(algorithm.value, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectSize),
-                          sizeof objectSize, &used, 0) < 0 || objectSize == 0 || objectSize > 1024 * 1024 ||
-        BCryptGetProperty(algorithm.value, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashSize),
-                          sizeof hashSize, &used, 0) < 0 || hashSize != 32) return false;
-    std::vector<UCHAR> object(objectSize);
-    Digest digest;
-    if (BCryptCreateHash(algorithm.value, &digest.value, object.data(), objectSize, nullptr, 0, 0) < 0)
-        return false;
-    std::array<UCHAR, 64 * 1024> block{};
-    std::int64_t bytes = 0;
-    while (!stop.stop_requested()) {
-        DWORD count = 0;
-        if (!ReadFile(source.value, block.data(), static_cast<DWORD>(block.size()), &count, nullptr)) return false;
-        if (!count) break;
-        if (expectedSize - bytes < count || BCryptHashData(digest.value, block.data(), count, 0) < 0 ||
-                !onChunk(block.data(), count)) return false;
-        bytes += count;
-    }
-    if (stop.stop_requested() || bytes != expectedSize) return false;
-    std::array<UCHAR, 32> actual{};
-    if (BCryptFinishHash(digest.value, actual.data(), static_cast<ULONG>(actual.size()), 0) < 0) return false;
-    constexpr std::string_view hex = "0123456789abcdef";
-    for (std::size_t i = 0; i < actual.size(); ++i) {
-        if (hex[actual[i] >> 4] != expectedSha256[i * 2] || hex[actual[i] & 15] != expectedSha256[i * 2 + 1])
-            return false;
-    }
-    return !stop.stop_requested() && onVerified(source);
+    return visitHeldBytes(source.value, expectedSize, expectedSha256, stop, onChunk) &&
+           !stop.stop_requested() && onVerified(source);
 }
 
 struct TrialFile {
@@ -281,5 +290,327 @@ bool copyRecordedZipForTrial(const std::filesystem::path& file, std::int64_t exp
     return false;
 #endif
 }
+
+#ifdef _WIN32
+
+#ifdef WORKBOX_ORDINARY_STAGE_TEST
+// Defined only by the anonymous test executable; never linked into production.
+bool ordinaryStageTestFalseRenameReceipt() noexcept;
+#endif
+namespace {
+using StageResult = OrdinaryStageResult;
+using FsPath = std::filesystem::path;
+
+bool acceptablePart(std::wstring_view name)
+{
+    if (name.empty() || name.size() > 255 || name.back() == L' ' || name.back() == L'.' ||
+        name.find_first_of(L"<>:\"/\\|?*") != name.npos ||
+        std::any_of(name.begin(), name.end(), [](wchar_t c) { return c < 32; })) return false;
+    auto stem = std::wstring(name.substr(0, name.find(L'.')));
+    while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+    for (auto& c : stem) if (c >= L'a' && c <= L'z') c -= L'a' - L'A';
+    if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL" ||
+        stem == L"CONIN$" || stem == L"CONOUT$") return false;
+    return !(stem.size() == 4 && (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) &&
+             ((stem[3] >= L'0' && stem[3] <= L'9') || stem[3] == L'\u00b9' ||
+              stem[3] == L'\u00b2' || stem[3] == L'\u00b3'));
+}
+
+bool localNtfsPath(const FsPath& p)
+{
+    auto const& s = p.native();
+    if (s.size() < 3 || s.size() >= 32760 || s[1] != L':' || s[2] != L'\\' ||
+        !((s[0] >= L'A' && s[0] <= L'Z') || (s[0] >= L'a' && s[0] <= L'z'))) return false;
+    const auto root = p.root_path();
+    wchar_t system[32]{};
+    if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED ||
+        !GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, system, 32) ||
+        CompareStringOrdinal(system, -1, L"NTFS", -1, TRUE) != CSTR_EQUAL) return false;
+    for (const auto& part : p.relative_path()) if (!acceptablePart(part.native())) return false;
+    return true;
+}
+
+// Hold each parent by its non-reparse handle without delete sharing. Never
+// operate on an alternate path if protection of a component is unavailable.
+using DirectoryChain = std::vector<std::unique_ptr<File>>;
+bool pinDirectories(const FsPath& path, bool destination, DirectoryChain& pins)
+{
+    if (path.empty()) return false;
+    FsPath current = path.root_path();
+    auto pin = [&](bool last) {
+        auto holder = std::make_unique<File>();
+        holder->value = CreateFileW(current.c_str(), FILE_READ_ATTRIBUTES | (last && destination ? FILE_ADD_FILE : 0),
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION id{};
+        if (holder->value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(holder->value, &id) ||
+            !(id.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (id.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !sameLocalName(holder->value, current)) return false;
+        pins.push_back(std::move(holder));
+        return true;
+    };
+    if (!pin(path == current)) return false;
+    for (const auto& part : path.relative_path()) {
+        current /= part;
+        if (!pin(current == path)) return false;
+    }
+    return true;
+}
+
+// Fail closed on unsupported enumeration, additional streams (including
+// Zone.Identifier), inconsistent size, or an uninspectable stream list.
+bool onlyUnnamedStream(HANDLE handle, std::int64_t expected)
+{
+    alignas(FILE_STREAM_INFO) std::array<std::byte, 4096> data{};
+    if (!GetFileInformationByHandleEx(handle, FileStreamInfo, data.data(), static_cast<DWORD>(data.size()))) return false;
+    FILE_STREAM_INFO info{};
+    std::memcpy(&info, data.data(), sizeof(info));
+    constexpr std::wstring_view unnamed = L"::$DATA";
+    return !info.NextEntryOffset && info.StreamSize.QuadPart == expected &&
+           info.StreamNameLength == unnamed.size() * sizeof(wchar_t) &&
+           std::memcmp(data.data() + offsetof(FILE_STREAM_INFO, StreamName), unnamed.data(), info.StreamNameLength) == 0;
+}
+
+bool ordinaryRegular(HANDLE file, const FsPath& path)
+{
+    BY_HANDLE_FILE_INFORMATION id{};
+    return file != INVALID_HANDLE_VALUE && GetFileType(file) == FILE_TYPE_DISK && sameLocalName(file, path) &&
+        GetFileInformationByHandle(file, &id) && id.nNumberOfLinks == 1 &&
+        !(id.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+std::optional<OrdinaryFileIdentity> readIdentity(HANDLE handle)
+{
+    FILE_ID_INFO info{};
+    if (!GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof info)) return std::nullopt;
+    OrdinaryFileIdentity id{};
+    id.volumeSerial = info.VolumeSerialNumber;
+    static_assert(sizeof(info.FileId.Identifier) == sizeof(id.fileId));
+    std::copy_n(info.FileId.Identifier, id.fileId.size(), id.fileId.begin());
+    if (!id.volumeSerial || std::all_of(id.fileId.begin(), id.fileId.end(), [](auto c){ return !c; }))
+        return std::nullopt;
+    return id;
+}
+
+bool validOperationId(std::string_view id)
+{
+    return id.size() == 32 && std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    }) && std::any_of(id.begin(), id.end(), [](char c) { return c != '0'; });
+}
+
+std::optional<std::int64_t> readMtimeNs(HANDLE handle, FILETIME* raw = nullptr)
+{
+    FILETIME ft{};
+    if (!GetFileTime(handle, nullptr, nullptr, &ft)) return std::nullopt;
+    constexpr std::uint64_t epoch = 116444736000000000ULL;
+    constexpr std::uint64_t representable = 9223372036854775807ULL / 100;
+    const std::uint64_t ticks = (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    const auto distance = ticks >= epoch ? ticks - epoch : epoch - ticks;
+    if (distance > representable) return std::nullopt;
+    if (raw) *raw = ft;
+    const auto ns = static_cast<std::int64_t>(distance * 100);
+    return ticks >= epoch ? ns : -ns;
+}
+
+bool scopeAllows(const OrdinaryScopeCheck& check, const OrdinaryStageRequest& req)
+{
+    try { return check && check(req); } catch (...) { return false; }
+}
+} // namespace
+
+struct OrdinaryFileStage::Impl {
+    OrdinaryStageRequest request;
+    OrdinaryScopeCheck check;
+    std::stop_token preparationStop;
+    DirectoryChain sourceParents, targetParents;
+    File source{INVALID_HANDLE_VALUE};
+    TrialFile stage{INVALID_HANDLE_VALUE};
+    OrdinaryStageIntent evidence;
+    enum class State { prepared, renamed, renameUncertain };
+    State state = State::prepared;
+    bool ownershipRecorded = false;
+
+    bool stillOwnStage() const noexcept try {
+        return ownershipRecorded && !targetParents.empty() &&
+            sameLocalName(targetParents.back()->value, request.directory) &&
+            readIdentity(targetParents.back()->value) == evidence.directoryIdentity &&
+            ordinaryRegular(stage.value, evidence.stagedPath) &&
+            readIdentity(stage.value) == evidence.payloadIdentity;
+    } catch (...) { return false; }
+
+    bool discardVerifiedStage() noexcept {
+        LARGE_INTEGER actualSize{};
+        if (!stillOwnStage() || !GetFileSizeEx(stage.value, &actualSize) ||
+            !onlyUnnamedStream(stage.value, actualSize.QuadPart)) return false;
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        return SetFileInformationByHandle(stage.value, FileDispositionInfo, &disposition, sizeof disposition) != 0;
+    }
+
+    ~Impl() {
+        // For ordinary stages do not use the unconditional trial destructor
+        // delete: only the original path and exact owned file ID allow removal.
+        // Do not sweep orphans when identification or deletion is uncertain.
+        if (state == State::prepared) (void)discardVerifiedStage();
+        stage.published = true; // close only; no second deletion attempt
+    }
+};
+#else
+struct OrdinaryFileStage::Impl {};
+#endif
+
+OrdinaryFileStage::OrdinaryFileStage() noexcept = default;
+OrdinaryFileStage::~OrdinaryFileStage() = default;
+OrdinaryFileStage::OrdinaryFileStage(OrdinaryFileStage&&) noexcept = default;
+
+OrdinaryStageResult OrdinaryFileStage::prepare(OrdinaryStageRequest req, OrdinaryScopeCheck check, std::stop_token stop)
+{
+#ifdef _WIN32
+    if (impl_ && impl_->state != Impl::State::prepared) return StageResult::retained_intent;
+    impl_.reset();
+    if (stop.stop_requested()) return StageResult::cancelled;
+    req.source.make_preferred(); req.directory.make_preferred();
+    if (!scopeAllows(check, req)) return StageResult::denied;
+    if (!localNtfsPath(req.source) || !localNtfsPath(req.directory) ||
+        req.directory == req.directory.root_path() || !acceptablePart(req.source.filename().native()) ||
+        req.source.filename().native().starts_with(L"~$") || !validOperationId(req.operationId) ||
+        CompareStringOrdinal(req.source.extension().c_str(), -1, L".zip", -1, TRUE) == CSTR_EQUAL)
+        return StageResult::unsupported_path_or_type;
+    if (req.bytes < 0 || req.sha256.size() != 64 ||
+        !std::all_of(req.sha256.begin(), req.sha256.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        })) return StageResult::bad_evidence_or_read;
+    auto p = std::make_unique<Impl>();
+    p->request = req;
+    if (!pinDirectories(req.source.parent_path(), false, p->sourceParents) ||
+        !pinDirectories(req.directory, true, p->targetParents)) return StageResult::unsafe_source_or_directory;
+    p->source.value = CreateFileW(req.source.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    LARGE_INTEGER size{};
+    if (!ordinaryRegular(p->source.value, req.source)) return StageResult::unsafe_source_or_directory;
+    if (!GetFileSizeEx(p->source.value, &size) || size.QuadPart != req.bytes) return StageResult::bad_evidence_or_read;
+    if (!onlyUnnamedStream(p->source.value, req.bytes)) return StageResult::streams_unsupported;
+    FILETIME originalWriteTime{};
+    const auto mtimeNs = readMtimeNs(p->source.value, &originalWriteTime);
+    const auto sourceId = readIdentity(p->source.value);
+    const auto directoryId = readIdentity(p->targetParents.back()->value);
+    if (!mtimeNs || !sourceId || !directoryId) return StageResult::unsafe_source_or_directory;
+
+    const auto stageName = L"~$workbox-intake-" +
+        std::wstring(req.operationId.begin(), req.operationId.end()) + L".partial";
+    const auto stagePath = req.directory / stageName;
+    p->stage.value = CreateFileW(stagePath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (!ordinaryRegular(p->stage.value, stagePath)) return StageResult::staging_io;
+    const auto payloadId = readIdentity(p->stage.value);
+    if (!payloadId || payloadId->volumeSerial != directoryId->volumeSerial || sourceId == payloadId)
+        return StageResult::unsafe_source_or_directory;
+    p->evidence = {req.operationId, req.source, stagePath, req.directory / req.source.filename(),
+                   *sourceId, *directoryId, *payloadId, req.bytes, req.sha256, *mtimeNs};
+    p->ownershipRecorded = true;
+    bool writeFailed = false;
+    if (!visitHeldBytes(p->source.value, req.bytes, req.sha256, stop, [&](const void* block, DWORD count) {
+        DWORD written{};
+        writeFailed = !WriteFile(p->stage.value, block, count, &written, nullptr) || written != count;
+        return !writeFailed;
+    })) return stop.stop_requested() ? StageResult::cancelled :
+               (writeFailed ? StageResult::staging_io : StageResult::bad_evidence_or_read);
+    LARGE_INTEGER zero{};
+    if (!FlushFileBuffers(p->stage.value) || !SetFilePointerEx(p->stage.value, zero, nullptr, FILE_BEGIN) ||
+        !visitHeldBytes(p->stage.value, req.bytes, req.sha256, stop, [](const void*, DWORD) {return true;}))
+        return stop.stop_requested() ? StageResult::cancelled : StageResult::staging_io;
+    if (!onlyUnnamedStream(p->source.value, req.bytes) || !onlyUnnamedStream(p->stage.value, req.bytes))
+        return StageResult::streams_unsupported;
+    if (!SetFileTime(p->stage.value, nullptr, nullptr, &originalWriteTime) ||
+        !FlushFileBuffers(p->stage.value) || readMtimeNs(p->stage.value) != *mtimeNs ||
+        readMtimeNs(p->source.value) != *mtimeNs) return StageResult::staging_io;
+    if (stop.stop_requested()) return StageResult::cancelled;
+    if (!p->stillOwnStage()) return StageResult::unsafe_source_or_directory;
+    p->check = std::move(check); p->preparationStop = stop;
+    impl_ = std::move(p);
+    return StageResult::ready;
+#else
+    (void)req; (void)check; (void)stop;
+    return OrdinaryStageResult::unsupported_path_or_type;
+#endif
+}
+
+OrdinaryStageResult OrdinaryFileStage::publish(std::stop_token stop)
+{
+#ifdef _WIN32
+    if (impl_ && impl_->state != Impl::State::prepared) return StageResult::retained_intent;
+    auto p = std::move(impl_); // pre-rename failure destroys only the held stage
+    if (!p) return StageResult::no_stage;
+    const auto& req = p->request;
+    auto cancelled = [&] { return stop.stop_requested() || p->preparationStop.stop_requested(); };
+    if (cancelled()) return StageResult::cancelled;
+    if (!scopeAllows(p->check, req)) return StageResult::denied;
+    const auto dir = p->targetParents.back()->value;
+    if (!ordinaryRegular(p->source.value, req.source) || !p->stillOwnStage() ||
+        readIdentity(p->source.value) != p->evidence.sourceIdentity) return StageResult::unsafe_source_or_directory;
+    if (!onlyUnnamedStream(p->source.value, req.bytes) || !onlyUnnamedStream(p->stage.value, req.bytes))
+        return StageResult::streams_unsupported;
+    if (readMtimeNs(p->source.value) != p->evidence.mtimeNs ||
+        readMtimeNs(p->stage.value) != p->evidence.mtimeNs) return StageResult::staging_io;
+    if (cancelled()) return StageResult::cancelled;
+    // Treat every rename attempt as potentially effective until proved otherwise.
+    p->state = Impl::State::renameUncertain;
+    bool renamed = false;
+    try { renamed = publishTrial(p->stage.value, dir, req.source.filename().native()); }
+    catch (...) {} // cannot safely infer from an exception where the file is now
+#ifdef WORKBOX_ORDINARY_STAGE_TEST
+    if (renamed && ordinaryStageTestFalseRenameReceipt()) renamed = false;
+#endif
+    if (!renamed) {
+        if (p->discardVerifiedStage()) return StageResult::publish_conflict_or_io;
+        impl_ = std::move(p);
+        return StageResult::published_uncertain;
+    }
+    p->state = Impl::State::renamed; // successful rename is the cancellation boundary
+    impl_ = std::move(p);
+    return matchesPublishedIntent(impl_->evidence) ? StageResult::published : StageResult::published_unverified;
+#else
+    (void)stop;
+    return OrdinaryStageResult::no_stage;
+#endif
+}
+
+std::optional<OrdinaryStageIntent> OrdinaryFileStage::intent() const
+{
+#ifdef _WIN32
+    if (impl_) return impl_->evidence;
+#endif
+    return std::nullopt;
+}
+
+OrdinaryStageResult OrdinaryFileStage::recheckPublishedIntent(const OrdinaryStageIntent& expected) const noexcept try
+{
+#ifdef _WIN32
+    if (!impl_ || impl_->state == Impl::State::prepared) return StageResult::no_stage;
+    if (impl_->state == Impl::State::renameUncertain) return StageResult::published_uncertain;
+    if (!(expected == impl_->evidence)) return StageResult::bad_evidence_or_read;
+    const auto target = impl_->stage.value;
+    const auto source = impl_->source.value;
+    if (!sameLocalName(impl_->targetParents.back()->value, impl_->request.directory) ||
+        readIdentity(impl_->targetParents.back()->value) != expected.directoryIdentity ||
+        !ordinaryRegular(target, expected.finalPath) || readIdentity(target) != expected.payloadIdentity ||
+        !ordinaryRegular(source, expected.sourcePath) || readIdentity(source) != expected.sourceIdentity)
+        return StageResult::unsafe_source_or_directory;
+    if (!onlyUnnamedStream(source, expected.verifiedBytes) || !onlyUnnamedStream(target, expected.verifiedBytes))
+        return StageResult::streams_unsupported;
+    return readMtimeNs(source) == expected.mtimeNs && readMtimeNs(target) == expected.mtimeNs
+           ? StageResult::published : StageResult::bad_evidence_or_read;
+#else
+    (void)expected;
+    return OrdinaryStageResult::no_stage;
+#endif
+} catch (...) { return OrdinaryStageResult::bad_evidence_or_read; }
+
+bool OrdinaryFileStage::matchesPublishedIntent(const OrdinaryStageIntent& expected) const noexcept
+{
+    return recheckPublishedIntent(expected) == OrdinaryStageResult::published;
+}
+
+void OrdinaryFileStage::release() noexcept { impl_.reset(); }
 
 }  // namespace workbox::prototype

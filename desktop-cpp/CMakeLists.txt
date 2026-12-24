@@ -173,6 +173,20 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_delivery_attempt_journal.py"
                 "$<TARGET_FILE:delivery_attempt_journal_test>")
     set_tests_properties(cpp_durable_attempt_journal PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        add_executable(ordinary_file_stage_test tests/ordinary_file_stage_test.cpp src/zip_source_integrity.cpp)
+        target_include_directories(ordinary_file_stage_test PRIVATE src)
+        target_compile_features(ordinary_file_stage_test PRIVATE cxx_std_20)
+        target_compile_definitions(ordinary_file_stage_test PRIVATE WORKBOX_ORDINARY_STAGE_TEST)
+        target_link_libraries(ordinary_file_stage_test PRIVATE bcrypt)
+        if(MSVC)
+            target_compile_options(ordinary_file_stage_test PRIVATE /utf-8)
+        endif()
+        add_test(NAME cpp_ordinary_file_stage COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_ordinary_stage.py" "$<TARGET_FILE:ordinary_file_stage_test>")
+        set_tests_properties(cpp_ordinary_file_stage PROPERTIES TIMEOUT 60)
+    endif()
+
     add_executable(project_store_intake_projection_test tests/project_store_intake_projection_test.cpp)
     target_link_libraries(project_store_intake_projection_test PRIVATE workbox_project_store)
     add_test(NAME cpp_project_store_intake_projection
