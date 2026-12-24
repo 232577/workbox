@@ -1,4 +1,7 @@
 #include "prototype_window.hpp"
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+#include "project_table_export_dialog.hpp"
+#endif
 #include "delivery_history_dialog.hpp"
 
 #include "project_store.hpp"
@@ -1169,6 +1172,12 @@ public:
         namePreviewAction_->hide();
         sideLayout->addWidget(namePreviewAction_);
         connect(namePreviewAction_, &QPushButton::clicked, this, [this] { previewProjectName(); });
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+        projectTableAction_=new QPushButton(QStringLiteral("所选项目表…"),side);
+        projectTableAction_->setObjectName("projectTableExportAction");projectTableAction_->hide();
+        sideLayout->addWidget(projectTableAction_);
+        connect(projectTableAction_,&QPushButton::clicked,this,[this]{showProjectTableExport();});
+#endif
         historyAction_=new QPushButton(QStringLiteral("交付历史…"),side);
         historyAction_->setObjectName(QStringLiteral("projectDeliveryHistoryAction"));
         historyAction_->hide();
@@ -1289,6 +1298,9 @@ public:
             projectViews_->setCurrentIndex(index);
             updateDetailsPaneVisibility();
             refreshBoardLanes();
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+            projectTableAction_->setVisible(projectTableSelection().has_value());
+#endif
         });
 
         baseFont_ = font();
@@ -1434,6 +1446,9 @@ public:
         // Keep the high-water mark after logout so an in-flight callback cannot restore it.
         if (namePreviewDialog_) namePreviewDialog_->reject();
         if(historyDialog_)historyDialog_->invalidate();
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+        if(projectTableDialog_)projectTableDialog_->invalidate();
+#endif
         if (siteBoardTrial_ && (siteBoardTrial_->account != scope.account ||
             siteBoardTrial_->sessionGeneration != scope.sessionGeneration ||
             (siteBoardTrial_->complete && !scope.complete))) {
@@ -1558,6 +1573,9 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override
     {
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+        if(projectTableDialog_)projectTableDialog_->invalidate();
+#endif
         if (!delivery_) {
             QWidget::closeEvent(event);
             return;
@@ -2355,6 +2373,9 @@ private:
                 return false;
             }
 #endif
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+            if(projectTableDialog_)projectTableDialog_->invalidate();
+#endif
             if (siteBoardTrial_) render(ProjectListing{});
             showError(this, QStringLiteral("无法刷新项目清单"), error);
             return false;
@@ -2445,6 +2466,9 @@ private:
         detailEdit_->setVisible(rows.size() == 1);
         const auto* previewRow = rows.size() == 1 ? model_->projectAt(rows.first().row()) : nullptr;
         namePreviewAction_->setVisible(previewRow && mayPreviewProjectName(*previewRow));
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+        projectTableAction_->setVisible(projectTableSelection().has_value());
+#endif
         const bool historyAllowed=previewRow&&mayViewLocalHistory(*previewRow);
         historyAction_->setVisible(historyAllowed);
         if(historyDialog_&&(!historyAllowed||historyDialog_->projectId()!=previewRow->id))
@@ -2597,6 +2621,50 @@ private:
         historyDialog_=dialog;
         dialog->open();
     }
+
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+    std::optional<std::vector<std::int64_t>> projectTableSelection() const{
+        if(!siteBoardTrial_||!siteBoardTrial_->complete||siteBoardTrial_->account.empty()||
+           !siteBoardTrial_->sessionGeneration.value_or(0)||archivedView()||searchTimer_.isActive()||
+           delivery_||view_->currentIndex()!=0)return {};
+        auto rows=table_->selectionModel()->selectedRows();
+        if(rows.empty()||rows.size()>500)return {};
+        std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.row()<b.row();});
+        std::vector<std::int64_t> ids;
+        for(const auto& index:rows){
+            const auto* p=model_->projectAt(index.row());
+            if(!p||p->blocked||p->websiteCompleted||!p->originalSiteBinding||
+               p->originalSiteBinding->accountUsername!=siteBoardTrial_->account||
+               std::find(siteBoardTrial_->taskIds.begin(),siteBoardTrial_->taskIds.end(),p->originalSiteBinding->taskId)==siteBoardTrial_->taskIds.end())return {};
+            ids.push_back(p->id);
+        }
+        return ids;
+    }
+    void showProjectTableExport(){
+        const auto ids=projectTableSelection();
+        if(!ids||projectTableDialog_)return;
+        const auto verified=*siteBoardTrial_;
+        const std::vector<std::string_view> tasks(verified.taskIds.begin(),verified.taskIds.end());
+        const SiteBoardScope scope{verified.account,verified.complete,tasks,verified.sessionGeneration};
+        const auto frozen=store_.freezeProjectExportSelection(scope,ProjectExportMode::selectedRows,*ids);
+        if(!frozen){message_->setText(QStringLiteral("所选项目范围无法核对，未导出。"));return;}
+        const auto caption=QStringLiteral("所选项目（%1项）").arg(ids->size()).toUtf8().toStdString();
+        auto read=[this,frozen,caption]() -> std::optional<ProjectTablePayload>{
+            if(!siteBoardTrial_||!siteBoardTrial_->complete||!siteBoardTrial_->sessionGeneration.value_or(0))return {};
+            const auto& v=*siteBoardTrial_;
+            const std::vector<std::string_view> tasks(v.taskIds.begin(),v.taskIds.end());
+            const auto current=store_.readFrozenProjectExportSelection(*frozen,{v.account,v.complete,tasks,v.sessionGeneration},true);
+            return current?makeProjectTableExport(*current,caption):std::nullopt;
+        };
+        auto payload=read();
+        if(!payload){message_->setText(QStringLiteral("所选项目、旧轮次或批次无法核对，未导出。"));return;}
+        const bool fixture=!nativeSiteBoard_&&verified.account=="fixture-export-a"&&
+            source_.filename()=="fixture.sqlite"&&
+            source_.parent_path().filename().string().starts_with("cpp-project-export-fixture-");
+        projectTableDialog_=new ProjectTableExportDialog(this,std::move(*payload),std::move(read),source_,fixture);
+        projectTableDialog_->open();
+    }
+#endif
 
     void previewProjectName()
     {
@@ -2962,6 +3030,10 @@ private:
     QPushButton* historyAction_{};
     QPointer<DeliveryHistoryDialog> historyDialog_;
     QDialog* namePreviewDialog_{}; // Borrowed only while its modal event loop is running.
+#ifdef WORKBOX_CPP_XLSX_EXPORT_TRIAL
+    QPushButton* projectTableAction_{};
+    QPointer<ProjectTableExportDialog> projectTableDialog_;
+#endif
     QLabel* detailMetadata_{};
     QLabel* materialState_{};
     QTreeWidget* materialFiles_{};

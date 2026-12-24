@@ -1021,11 +1021,11 @@ std::optional<FrozenProjectExportSelection> ProjectStore::freezeProjectExportSel
 }
 
 std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::readFrozenProjectExportSelection(
-        const FrozenProjectExportSelection& selection, const SiteBoardScope& current) const {
+        const FrozenProjectExportSelection& selection, const SiteBoardScope& current, bool directCurrentBindingsOnly) const {
     if (!current.complete || !current.sessionGeneration ||
         *current.sessionGeneration != selection.sessionGeneration_ || current.account != selection.account_ ||
         exportScopeTasks(current) != selection.taskIds_) return std::nullopt;
-    return scopedProjectExportSourceRows(current, selection.mode_, selection.projectIds_);
+    return scopedProjectExportSourceRows(current, selection.mode_, selection.projectIds_, directCurrentBindingsOnly);
 }
 
 std::optional<std::vector<std::int64_t>> ProjectStore::scopedProjectExportIds(
@@ -1135,7 +1135,7 @@ std::optional<std::string> projectExportBeijingDate(std::string_view timestamp) 
 
 // Project canonical membership is resolved only for the verified export
 // selection. A covered member must not suppress an uncovered sibling's batch.
-static void fillExportBatchCodes(sqlite3* db, std::vector<ProjectExportSourceRow>& rows) {
+static void fillExportBatchCodes(sqlite3* db, std::vector<ProjectExportSourceRow>& rows, bool strict = false) {
     using Id = std::int64_t;
     std::unordered_set<Id> selected, covered, skippedReceipts;
     for (const auto& row : rows) selected.insert(row.id);
@@ -1167,7 +1167,19 @@ static void fillExportBatchCodes(sqlite3* db, std::vector<ProjectExportSourceRow
         covered.insert(raw);
         markers[it->second.target].push_back(value);
     };
+    if(strict&&tables.contains("task_items")&&(!tables.contains("task_groups")||!tables.contains("task_actions")))
+        throw std::runtime_error("任务批次依据无法核实，未导出。");
     if (tables.contains("task_groups") && tables.contains("task_items") && tables.contains("task_actions")) {
+        if(strict){
+            Statement missing(db,R"sql(
+                WITH latest AS (SELECT task_id,MAX(id) AS action_id FROM task_actions WHERE kind='move' GROUP BY task_id)
+                SELECT i.project_id FROM task_items i
+                LEFT JOIN latest l ON l.task_id=i.id LEFT JOIN task_actions a ON a.id=l.action_id
+                LEFT JOIN task_groups g ON g.id=CASE WHEN l.action_id IS NULL THEN i.original_group_id ELSE a.target_group_id END
+                WHERE g.id IS NULL OR typeof(g.code)!='text' OR length(g.code)=0)sql");
+            while(missing.next())if(members.contains(missing.integer(0)))
+                throw std::runtime_error("任务批次依据无法核实，未导出。");
+        }
         Statement groups(db, R"sql(
             WITH latest AS (SELECT task_id,MAX(id) AS action_id FROM task_actions WHERE kind='move' GROUP BY task_id)
             SELECT i.project_id,g.id,g.created_at,g.code FROM task_items i
@@ -1192,7 +1204,10 @@ static void fillExportBatchCodes(sqlite3* db, std::vector<ProjectExportSourceRow
         while (receipts.next()) {
             if (skippedReceipts.contains(receipts.integer(0))) continue;
             const auto ids = parseReceiptProjectIds(receipts.text(1));
-            if (!ids) continue;
+            if (!ids) {
+                if (strict) throw std::runtime_error("收件批次依据无法核实，未导出。");
+                continue;
+            }
             const auto value = marker('R', receipts.integer(0), receipts.text(2));
             for (Id raw : *ids) attach(raw, value);
         }
@@ -1218,12 +1233,40 @@ static void fillExportBatchCodes(sqlite3* db, std::vector<ProjectExportSourceRow
 }
 
 std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectExportSourceRows(
-        const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> frozenIds) const {
+        const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> frozenIds,
+        bool directCurrentBindingsOnly) const {
     try {
         auto* db = connection_.get();
         const ReadSnapshot snapshot(db);
         const auto ids = scopedProjectExportIds(scope, mode, frozenIds);
         if (!ids || ids->empty()) return std::nullopt;
+        if (directCurrentBindingsOnly) {
+            // This selected-table slice has no authority to export local fallback,
+            // other accounts or an old merge/rework family. Verify direct binding
+            // and its current membership in the same read snapshot as the rows.
+            if (mode != ProjectExportMode::selectedRows || !scope.complete || scope.account.empty() ||
+                !scope.sessionGeneration.value_or(0) || ids->size()>500) return std::nullopt;
+            const std::unordered_set<std::string_view> tasks(scope.taskIds.begin(),scope.taskIds.end());
+            if(tasks.empty() || tasks.size()!=scope.taskIds.size()) return std::nullopt;
+            for(const auto id:*ids){
+                Statement binding(db,R"sql(
+                    SELECT b.account_username,b.task_id
+                    FROM original_site_active_projects b JOIN projects p ON p.id=b.project_id
+                    WHERE p.id=? AND b.active_project_id=p.id AND b.title=p.name COLLATE BINARY
+                      AND typeof(b.round)='integer' AND b.round=1 AND typeof(b.available)='integer' AND b.available=1
+                      AND b.revision!='' AND b.website_completed_revision='' AND b.return_revision=''
+                      AND NOT EXISTS(SELECT 1 FROM project_merges m WHERE m.source_id=p.id OR m.target_id=p.id)
+                      AND NOT EXISTS(SELECT 1 FROM original_site_reworks r WHERE r.old_id=p.id OR r.new_id=p.id
+                                     OR (r.account=b.account_username AND r.task_id=b.task_id))
+                      AND NOT EXISTS(SELECT 1 FROM project_change_blocks c WHERE c.project_id=p.id)
+                      AND NOT EXISTS(SELECT 1 FROM project_deletions d WHERE d.project_id=p.id)
+                      AND NOT EXISTS(SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+                )sql");
+                binding.bind(1,id);
+                if(!binding.next() || binding.text(0)!=scope.account || !tasks.contains(binding.text(1)) ||
+                   binding.next()) return std::nullopt;
+            }
+        }
         std::vector<ProjectExportSourceRow> result;
         result.reserve(ids->size());
         constexpr std::size_t chunkSize = 800;
@@ -1257,7 +1300,10 @@ std::optional<std::vector<ProjectExportSourceRow>> ProjectStore::scopedProjectEx
                 result.push_back(std::move(found->second));
             }
         }
-        fillExportBatchCodes(db, result);
+        if(directCurrentBindingsOnly&&readReceiptMemberships(db).warnings!=0)return std::nullopt;
+        fillExportBatchCodes(db, result, directCurrentBindingsOnly);
+        if(directCurrentBindingsOnly&&std::any_of(result.begin(),result.end(),[](const auto& r){return r.batchCodes.empty();}))
+            return std::nullopt;
         return result;
     } catch (const std::runtime_error&) {
         return std::nullopt;

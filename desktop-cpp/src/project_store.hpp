@@ -272,7 +272,8 @@ public:
     std::optional<FrozenProjectExportSelection> freezeProjectExportSelection(
         const SiteBoardScope& scope, ProjectExportMode mode, std::span<const std::int64_t> visibleIds) const;
     std::optional<std::vector<ProjectExportSourceRow>> readFrozenProjectExportSelection(
-        const FrozenProjectExportSelection& selection, const SiteBoardScope& current) const;
+        const FrozenProjectExportSelection& selection, const SiteBoardScope& current,
+        bool directCurrentBindingsOnly = false) const;
     explicit ProjectStore(const std::filesystem::path& source);
     bool canEdit() const noexcept { return editable_; }
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
@@ -349,7 +350,7 @@ public:
         std::span<const std::int64_t> frozenIds = {}) const;
     std::optional<std::vector<ProjectExportSourceRow>> scopedProjectExportSourceRows(
         const SiteBoardScope& scope, ProjectExportMode mode,
-        std::span<const std::int64_t> frozenIds = {}) const;
+        std::span<const std::int64_t> frozenIds = {}, bool directCurrentBindingsOnly = false) const;
     // Diagnostic classification only. The caller must have independently verified the account
     // and whether its snapshot covers the entire relevant work list.
     SiteBoardVisibility siteBoardVisibility(std::int64_t projectId, std::string_view account,
