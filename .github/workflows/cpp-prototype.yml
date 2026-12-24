@@ -161,7 +161,28 @@ jobs:
           if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
           $exeSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
           Write-Host "P0 executable=$exe SHA256=$exeSha"
-          $python=(Get-Command python -CommandType Application).Source
+          # setup-python already selected exactly this runner-cached x64 interpreter.
+          # Get-Command python can enumerate multiple PATH entries (incl. WindowsApps).
+          if([string]::IsNullOrWhiteSpace($env:pythonLocation) -or [string]::IsNullOrWhiteSpace($env:RUNNER_TOOL_CACHE) -or
+             $env:pythonLocation -notmatch '^[A-Za-z]:\\' -or $env:RUNNER_TOOL_CACHE -notmatch '^[A-Za-z]:\\' -or
+             $env:pythonLocation -match '[;*?~]' -or $env:RUNNER_TOOL_CACHE -match '[;*?~]'){throw 'Missing or ambiguous setup-python path'}
+          $expectedPythonRoot=Join-Path $env:RUNNER_TOOL_CACHE 'Python\3.11.9\x64'
+          if($env:pythonLocation -ine $expectedPythonRoot){throw 'Unexpected setup-python cache/version path'}
+          $pythonRoot=Get-Item -LiteralPath $expectedPythonRoot
+          if(@($pythonRoot).Count -ne 1 -or !$pythonRoot.PSIsContainer -or $pythonRoot.FullName -ine $expectedPythonRoot -or
+             ($pythonRoot.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid setup-python root'}
+          $pythonItem=Get-Item -LiteralPath (Join-Path $expectedPythonRoot 'python.exe')
+          if(@($pythonItem).Count -ne 1 -or $pythonItem.PSIsContainer -or
+             $pythonItem.FullName -ine (Join-Path $expectedPythonRoot 'python.exe') -or
+             ($pythonItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid setup-python executable'}
+          for($parent=$pythonItem.Directory;$null -ne $parent;$parent=$parent.Parent){
+            if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Aliased setup-python directory'}
+          }
+          $python=[string]$pythonItem.FullName
+          $pythonProof=@(& $python -I -S -B -c 'import sys,struct; print(sys.executable); print(".".join(map(str,sys.version_info[:3]))); print(struct.calcsize("P")*8)')
+          if($LASTEXITCODE -ne 0 -or $pythonProof.Count -ne 3 -or $pythonProof[0] -ine $python -or
+             $pythonProof[1] -cne '3.11.9' -or $pythonProof[2] -cne '64'){throw 'Unexpected actual setup-python runtime; no fallback'}
+          Write-Host "P0 interpreter=$python version=$($pythonProof[1]) x64 SHA256=$((Get-FileHash -Algorithm SHA256 -LiteralPath $python).Hash.ToLowerInvariant())"
           # Driver invokes --paint-contract-only and independently verifies its
           # actual module list and executable, then both 100-row modes once.
           # Old SQL is read from the pinned sparse Git blobs, not imported.
