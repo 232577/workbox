@@ -1297,6 +1297,96 @@ std::optional<std::vector<ExactProjectNameCandidate>> ProjectStore::listExactPro
     return candidates;
 }
 
+std::optional<IntakeReviewProjection> ProjectStore::projectIntakeReview(
+        const SiteBoardScope& current, std::uint64_t observationGeneration,
+        std::span<const CopiedSiteTaskIdentity> observed,
+        std::span<const std::string_view> storedSpellings) const {
+    const auto field = [](std::string_view s) {
+        return !s.empty() && s.size() <= 4096 && s.find('\0') == s.npos;
+    };
+    if (!canEdit() || !current.complete || !field(current.account) || observationGeneration == 0 ||
+        current.sessionGeneration != observationGeneration || storedSpellings.empty() ||
+        storedSpellings.size() > 16) return std::nullopt;
+    std::unordered_set<std::string_view> tasks;
+    for (auto id : current.taskIds)
+        if (!field(id) || !tasks.insert(id).second) return std::nullopt;
+    std::unordered_map<std::string_view, const CopiedSiteTaskIdentity*> packet;
+    for (const auto& o : observed)
+        if (o.account != current.account || !tasks.contains(o.task) || !field(o.title) || !field(o.revision) ||
+            !packet.emplace(o.task,&o).second) return std::nullopt;
+
+    if (packet.size() != tasks.size()) return std::nullopt;
+
+    std::string sql = "WITH requested(value) AS (VALUES ";
+    for (auto name : storedSpellings) {
+        if (!field(name)) return std::nullopt;
+        sql += "(?),";
+    }
+    sql.back() = ')';
+    // One statement over the private snapshot. The raw-binding universe and
+    // deduplicated candidates precede visibility; siteBoardEligibleProjectIds
+    // would incorrectly discard hidden namesakes. Source-only aliases are
+    // review hints, never evidence of a current batch/ordinal by themselves.
+    sql += R"sql(
+        , raw AS (
+            SELECT c.canonical_id AS pid, b.* FROM original_site_bindings b
+            JOIN project_canonical c ON c.project_id=b.project_id
+        ), named AS (
+            SELECT p.id AS pid, 1 AS recorded FROM projects p
+             WHERE NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+               AND p.name COLLATE BINARY IN (SELECT value FROM requested)
+            UNION ALL SELECT c.canonical_id, 1 FROM project_name_aliases a
+              JOIN project_canonical c ON c.project_id=a.project_id
+              WHERE a.name COLLATE BINARY IN (SELECT value FROM requested)
+            UNION ALL SELECT pid, 0 FROM raw
+              WHERE title COLLATE BINARY IN (SELECT value FROM requested)
+                 OR source_intake_alias COLLATE BINARY IN (SELECT value FROM requested)
+                 OR source_copy_alias COLLATE BINARY IN (SELECT value FROM requested)
+        ), matched AS (SELECT pid, MAX(recorded) AS recorded FROM named GROUP BY pid)
+        SELECT p.id, n.recorded, o.account_username, o.task_id, o.title, o.revision,
+            COALESCE(h.round_number,1),
+            o.available=1 AND o.project_id=p.id AND o.title=p.name COLLATE BINARY
+            AND (SELECT COUNT(*) FROM raw WHERE pid=p.id)=1
+            AND NOT EXISTS (SELECT 1 FROM project_merges m WHERE m.source_id=p.id)
+            AND NOT EXISTS (SELECT 1 FROM project_deletions x WHERE x.project_id=p.id AND x.deleted_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM project_details d WHERE d.project_id=p.id AND d.archived_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM project_change_blocks k WHERE k.project_id=p.id)
+            AND NOT EXISTS (SELECT 1 FROM original_site_reworks r WHERE r.old_id=p.id)
+            AND (h.new_id IS NULL OR (h.account=o.account_username AND h.task_id=o.task_id
+                                     AND typeof(h.round_number)='integer' AND h.round_number>=2))
+            AND NOT EXISTS (SELECT 1 FROM original_site_reworks r WHERE r.account=o.account_username
+                             AND r.task_id=o.task_id AND r.round_number>COALESCE(h.round_number,1))
+        FROM matched n JOIN projects p ON p.id=n.pid
+        LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
+        LEFT JOIN original_site_reworks h ON h.new_id=p.id
+        ORDER BY p.id)sql";
+    try {
+        Statement query(connection_.get(),sql);
+        int ordinal=0;
+        for (auto name : storedSpellings) query.bind(++ordinal,name);
+        IntakeReviewProjection out;
+        std::size_t total=0;
+        std::int64_t lastId=0;
+        bool recorded=false;
+        while (query.next()) {
+            ++total;
+            const auto id=query.integer(0);
+            if (id <= lastId) return std::nullopt; // duplicate active view row, or invalid id
+            lastId=id;
+            if (query.integer(7)!=1 || query.text(2)!=current.account) continue;
+            const auto entry=packet.find(query.text(3));
+            if (entry==packet.end() || entry->second->title!=query.text(4) ||
+                entry->second->revision!=query.text(5)) continue;
+            out.visible.push_back({id,query.integer(6)});
+            recorded=query.integer(1)==1;
+        }
+        out.needsDisambiguation = total!=1 || out.visible.size()!=1 || !recorded;
+        return out;
+    } catch (const std::runtime_error&) {
+        return std::nullopt; // missing #195 evidence must never turn into a local/auto route
+    }
+}
+
 std::optional<ProjectNamePreview> ProjectStore::previewNormalizedProjectName(
     std::int64_t sourceId, std::string_view name, const SiteBoardScope* scope) const {
     if (!canEdit() || sourceId <= 0) return std::nullopt;

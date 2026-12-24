@@ -173,6 +173,11 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_delivery_attempt_journal.py"
                 "$<TARGET_FILE:delivery_attempt_journal_test>")
     set_tests_properties(cpp_durable_attempt_journal PROPERTIES TIMEOUT 20)
+    add_executable(project_store_intake_projection_test tests/project_store_intake_projection_test.cpp)
+    target_link_libraries(project_store_intake_projection_test PRIVATE workbox_project_store)
+    add_test(NAME cpp_project_store_intake_projection
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_store_intake_fixture.py"
+                "$<TARGET_FILE:project_store_intake_projection_test>")
     add_executable(project_store_test tests/project_store_test.cpp)
     target_link_libraries(project_store_test PRIVATE workbox_project_store)
     add_test(NAME cpp_project_store_contract

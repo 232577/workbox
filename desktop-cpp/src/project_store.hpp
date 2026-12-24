@@ -175,6 +175,17 @@ struct NormalizedProjectNameCandidate {
     bool operator==(const NormalizedProjectNameCandidate&) const = default;
 };
 
+// Evidence for a project picker only. No outcome authorizes a write, automatic
+// selection, or creation of a project. Foreign and historical ids never leave the store.
+struct IntakeReviewId {
+    std::int64_t projectId, localReworkRound;
+    bool operator==(const IntakeReviewId&) const = default;
+};
+struct IntakeReviewProjection {
+    std::vector<IntakeReviewId> visible;
+    bool needsDisambiguation{true};
+};
+
 struct ProjectNamePreview {
     // False means one or more visible names could not be compared. Not a uniqueness check.
     bool complete{};
@@ -239,6 +250,19 @@ public:
     // an authenticated scope; this method cannot fetch or dispatch to a site.
     bool applyOrderedSiteObservation(const SiteBoardScope&, const OrderedSiteObservation&);
 
+    // Query one tier of exact stored spellings, not a filename parser. The caller
+    // supplies the current verified account/list and in-process generation of
+    // its separately verified task/title/revision packet, not values from disk.
+    // Every task in the complete scope must have exactly one observation.
+    // Session generation is caller-supplied; the local rework round is not a
+    // separately authenticated remote assignment epoch.
+    // An unsupported schema or inconsistent packet returns nullopt; no fallback
+    // to the local project list. A fresh store and authorization are still
+    // required if a later intake operation is implemented.
+    std::optional<IntakeReviewProjection> projectIntakeReview(
+        const SiteBoardScope& current, std::uint64_t observationGeneration,
+        std::span<const CopiedSiteTaskIdentity> observed,
+        std::span<const std::string_view> storedSpellings) const;
     // Read-only first stage: exact stored spelling and verified scope only.
     // No match does not imply uniqueness, and a candidate never authorizes a change.
     std::optional<std::vector<ExactProjectNameCandidate>> listExactProjectNameCandidates(
