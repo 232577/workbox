@@ -13,6 +13,15 @@ import sys
 import tempfile
 import time
 
+# Only the anonymous timed Python child gets a single delayed diagnostic.
+# Arm before fixture/product imports so an import stall is also observable.
+# Inherited stderr reaches the CI log; the watchdog never exits the process or
+# creates a readiness marker. Parent deadline and child success gates remain.
+_PYTHON_CHILD = __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--python-child"
+if _PYTHON_CHILD:
+    import faulthandler
+    faulthandler.dump_traceback_later(10, repeat=False, file=sys.stderr, exit=False)
+
 from create_fixture import create_fixture
 
 ROWS = 700
@@ -131,8 +140,12 @@ def compare(executable: Path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--python-child":
-        sys.exit(python_child(Path(sys.argv[2]), Path(sys.argv[3])))
+    if _PYTHON_CHILD:
+        try:
+            status = python_child(Path(sys.argv[2]), Path(sys.argv[3]))
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+        sys.exit(status)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     config = parser.parse_args()
