@@ -1,23 +1,38 @@
 """One admitted official QA run, real Qt widgets, no changes to the product checkout."""
 from __future__ import annotations
-import csv, hashlib, json, os, re, shutil, struct, subprocess, sys
+import csv, hashlib, json, os, re, shutil, struct, subprocess, sys, sqlite3
 from pathlib import Path, PurePosixPath
 
 HERE=Path(__file__).resolve().parent
 SHA='227764dba3dcd33db393c7640a0d8642d89b1e38'
 URL='https://github.com/calvinhxx/Fluent-Qt.git'
-MARKERS={f'test: verify #146 FluentQt picker-layout diagnostic ({p})':p for p in ('windows','offscreen')}
+MARKERS={f'test: verify #146 FluentQt Chinese-font scroll diagnostic ({p})':p for p in ('windows','offscreen')}
 FILE_LOCKS={
-'fluent-adapter.patch':'6d635036667c73553270ec6840b91d848af4646236948000578ac24f3a5ba952',
+'fluent-adapter.patch':'92262daf9ae5ec89fd2b95633f9648899d4fb2fe0b22450e83223c26494b728f',
 'fluent-upstream-files.tsv':'50b44ce90257a1d6dcffdb5bf19442229af12c4344e67cbc095c8bd23bc56b9d',
 }
 BASE='5c4e2897bcbcc919e767a0b2a877a17052826f89'
-EXPECTED_PARENT='d998182d2a5700a5064730d9c7d59e33c8774472'  # replaced only after parent run terminal; fail closed until reviewed
+EXPECTED_PARENT='585474fa14e6c4b890ad2422b18efd268f1308fd'  # replaced only after parent run terminal; fail closed until reviewed
 GIT_SHA=re.compile(r'^[0-9a-f]{40}$')
 BASENAME='workbox-fluent-source-qa'
 SHOTS={'board-1200.png':'board-wide','board-910.png':'board-mid','board-660.png':'board-compact',
        'board-details.png':'board-selected-details','list.png':'list-after-batch-state-change'}
 UPSTREAM_COUNT=388
+# Additional test-only raw CJK asset and upstream OFL/provenance; the original
+# 388-file library manifest remains exactly unchanged.
+CJK_FILES={
+    'third_party/fonts/noto-sans-sc/NotoSansSC-Regular.otf':('fc0fda9394367c16c1af7555a2ae4d5e2e6a6f02','faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9'),
+    'third_party/fonts/noto-sans-sc/LICENSE.txt':('d952d62c065f3f35fb83a173496e90b21525aef3','6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2'),
+    'third_party/fonts/noto-sans-sc/README.md':('055af7c01791f18b2d69947a07e0fd94beea83e3','f53d04da025db9e72367b93299465c5ad0c874213ea8d5773f0608c87c5cc6d6'),
+}
+CJK_FONT=next(iter(CJK_FILES))
+def stage_cjk(upstream,ref,dest):
+    expected={name:pair[0] for name,pair in CJK_FILES.items()}
+    check(tree(upstream,ref,tuple(expected))==expected,'Pinned CJK asset/provenance blob differs')
+    dest.mkdir()
+    extract(upstream,expected,dest,{name:pair[1] for name,pair in CJK_FILES.items()})
+    return dest/CJK_FONT
+
 
 def check(ok,what):
     if not ok: raise RuntimeError(what)
@@ -70,8 +85,8 @@ def admitted(root,head,event_base):
               '.github/workflows/cpp-prototype.yml'}
     changed=set(git(root,'diff','--name-only',EXPECTED_PARENT,head,'--').decode().splitlines())
     check(changed==expected,'Unreviewed changed path(s)')
-    check(ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent-adapter.patch')=='bc51a2d63a1edaf5cfdda102da494a3ea9b9fd27' and
-          ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent_hosted_qa.py')=='57ef1bf6deffa65ffd2a6638b3dfbe98d3cff1be' and
+    check(ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent-adapter.patch')=='32e1b32fe8e376a0c3feaeb07e1f44be3c89f2ab' and
+          ident(root,EXPECTED_PARENT+':desktop-cpp/tests/fluent_hosted_qa.py')=='957f163657317d6d08507cb037935525f530ca11' and
           ident(root,'HEAD:desktop-cpp/tests/fluent-upstream-files.tsv')=='756ce862cdcb2405ffda32c197764321dd4a3e89',
           'Previous failure candidate or immutable 388-file manifest differs')
     for p in ('desktop-cpp/src','desktop-cpp/CMakeLists.txt','desktop-cpp/tests/project_window_test.cpp','desktop-cpp/tests/create_fixture.py'):
@@ -119,12 +134,15 @@ def logged(args,root,env,log,seconds):
         with log.open('xb') as handle:
             p=subprocess.run([str(x) for x in args],cwd=root,env=env,stdout=handle,stderr=subprocess.STDOUT,timeout=seconds)
     finally:
-        if log.name in {'plain-picker-interaction.log','upstream-interaction.log'} and log.exists():
+        if log.name in {'plain-picker-interaction.log','upstream-interaction.log','ordinary-scroll-contract.log','fluent-scroll-contract.log','full-window-contract.log','window-tests.log'} and log.exists():
             # Only fixed anonymous probe lines, no arbitrary build logs or paths.
             print('BEGIN '+log.name,flush=True)
             lines=log.read_text(encoding='utf-8',errors='replace').splitlines()
-            for line in [v for v in lines if v.startswith(('PICKER_DIAG ','PICKER_ASSERT ','UPSTREAM_ASSERT '))][:80]:
-                print(line[:600],flush=True)
+            urgent=[v for v in lines if v.startswith('SCROLL_DIAG ') or
+                    (v.startswith('FONT_ASSERT ') and ' FAIL ' in v) or v.startswith('The upper row must not move;')]
+            routine=[v for v in lines if v.startswith(('PICKER_DIAG ','PICKER_ASSERT ','UPSTREAM_ASSERT ','FONT_DIAG ','FONT_ASSERT ')) and v not in urgent]
+            for line in (urgent+routine)[:100]:
+                print(line[:900],flush=True)
             print('END '+log.name,flush=True)
     check(p.returncode==0,str(log.name)+' failed with exit '+str(p.returncode))
 
@@ -144,7 +162,7 @@ def capture(exe,source,fixture,out,platform,candidate,base_env):
     for fn,state in SHOTS.items():
         png=out/fn;side=out/(fn+'.json');data=png.read_bytes();meta=json.loads(side.read_text(encoding='utf-8'))
         check(meta['scope']==('anonymous-test-FluentQt-QWidget-grab' if candidate else 'anonymous-test-QWidget-grab')
-              and meta['state']==state and meta['platform']==platform and meta['qt']=='6.8.3' and meta['fixture_sha256']==before,fn+' invalid capture identity')
+              and meta['state']==state and meta['platform']==platform and meta['qt']=='6.8.3' and meta['fixture_sha256']==before and meta['font_family']=='Noto Sans SC',fn+' invalid capture identity')
         check(data[:16]==b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR' and struct.unpack('>II',data[16:24])==(meta['image_width'],meta['image_height']),fn+' invalid PNG')
         check(all(meta[k]>0 for k in ('logical_dpi_x','logical_dpi_y','pixmap_device_pixel_ratio','logical_width','logical_height')),'Invalid render metrics')
         check(any(v['visible'] and v['first_selectable_visible'] for v in meta['viewports']),fn+' lacks visible data')
@@ -154,7 +172,7 @@ def capture(exe,source,fixture,out,platform,candidate,base_env):
 def semantic_compare(a,b):
     for name in SHOTS:
         x,y=a[name]['metadata'],b[name]['metadata']
-        for k in ('platform','logical_width','logical_height','logical_dpi_x','logical_dpi_y','pixmap_device_pixel_ratio','fixture_sha256'):
+        for k in ('platform','logical_width','logical_height','logical_dpi_x','logical_dpi_y','pixmap_device_pixel_ratio','fixture_sha256','font_family'):
             check(x[k]==y[k],name+' differs: '+k)
         def rows(z):
             return [(v['accessible_name'],v['visible'],v['rows'],sorted(v['selected_titles']),
@@ -187,6 +205,16 @@ def main():
     # no credential persistence, no separate package/platform/library downloads.
     call(['git','-c','credential.helper=','-c','core.autocrlf=false','fetch','--depth','1','--no-tags','--no-recurse-submodules',URL,SHA],upstream,env,120)
     src,vendor=source_stage(root,work,upstream,'FETCH_HEAD')
+    font_path=stage_cjk(upstream,'FETCH_HEAD',work/'font-provenance')
+    receipt_file(out,'test-cjk-font.json',{'repository':'calvinhxx/Fluent-Qt','revision':SHA,
+        'official_source_revision':'f8d157532fbfaeda587e826d4cd5b21a49186f7c',
+        'official_source_path':'Sans/SubsetOTF/SC/NotoSansSC-Regular.otf','font_sha256':sha(font_path),
+        'family':'Noto Sans SC','scope':'process-local identical QA font; no system install',
+        'supplemental_assets':{k:{'git_blob':v[0],'sha256':v[1]} for k,v in CJK_FILES.items()}})
+    for name in CJK_FILES:
+        if name.endswith('.otf'):continue
+        destination=out/'licenses'/name;destination.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(work/'font-provenance'/name,destination)
     # Keep exact upstream notices and every original blob identity in output.
     shutil.copyfile(src/'desktop-cpp/tests/fluent-upstream-files.tsv',out/'upstream-files.tsv')
     for p in ('LICENSE','THIRD_PARTY_NOTICES.md','TRADEMARKS.md','third_party/fonts/inter/LICENSE.txt',
@@ -197,6 +225,7 @@ def main():
     build=work/'build'
     b_env=os.environ.copy()
     b_env['PATH']=str(qt/'bin')+os.pathsep+b_env['PATH']
+    b_env['WORKBOX_QA_PINNED_CJK_FONT']=str(font_path)
     # This separate job has its own runner; rebuild only the known original
     # QWidget regression executable from unmodified source, rather than
     # sharing its earlier ordinary-job binary or rerunning all ordinary tests.
@@ -204,11 +233,20 @@ def main():
     extract(root,tree(root,'HEAD',('desktop-cpp','workbox')),original_source)
     # Same dedicated probe in the original and candidate, but never patch
     # original product code, original regression driver or the Git checkout.
-    for name in ('src/fluent_picker_visibility_probe.hpp','tests/fluent_plain_picker_control.cpp'):
+    for name in ('src/fluent_picker_visibility_probe.hpp','tests/fluent_plain_picker_control.cpp',
+                 'src/qa_chinese_font.hpp','src/qa_scroll_diagnostics.hpp','tests/qa_driver_edits.py'):
         to=original_source/'desktop-cpp'/name
         check(not to.exists(),'Would overwrite original source: '+name)
         shutil.copyfile(src/'desktop-cpp'/name,to)
-    with (original_source/'desktop-cpp/CMakeLists.txt').open('a',encoding='utf-8') as cm:
+    original_tests=original_source/'desktop-cpp/tests'
+    logged([sys.executable,'-B',original_tests/'qa_driver_edits.py',original_tests/'project_window_test.cpp',
+            original_tests/'qa_original_driver.cpp'],original_source,b_env,out/'original-driver.log',30)
+    original_cmake=original_source/'desktop-cpp/CMakeLists.txt'
+    ctext=original_cmake.read_text(encoding='utf-8')
+    anchor='add_executable(project_window_test tests/project_window_test.cpp)'
+    check(ctext.count(anchor)==1,'Original isolated CMake driver anchor changed')
+    original_cmake.write_text(ctext.replace(anchor,'add_executable(project_window_test tests/qa_original_driver.cpp)'),encoding='utf-8')
+    with original_cmake.open('a',encoding='utf-8') as cm:
         cm.write('\nadd_executable(workbox_plain_picker_control tests/fluent_plain_picker_control.cpp)\n'
                  'target_link_libraries(workbox_plain_picker_control PRIVATE workbox_prototype_window Qt6::Test)\n'
                  'target_include_directories(workbox_plain_picker_control PRIVATE src)\n'
@@ -266,14 +304,35 @@ def main():
     ordinary=capture(orig,original_source,fixture,out/'ordinary',platform,False,b_env)
     candidate=capture(exe,src,fixture,out/'fluent',platform,True,b_env)
     semantic_compare(ordinary,candidate)
+    # Reproduce the exact existing scrolled-lane fixture recipe once, then
+    # run the unchanged original pixel/identity assertions against two copies.
+    scroll_fixture=work/'scrolled-lanes.db'
+    logged([sys.executable,'-B',original_source/'desktop-cpp/tests/create_fixture.py',scroll_fixture,'--extra-projects','80'],
+           original_source,b_env,out/'scroll-fixture.log',45)
+    with sqlite3.connect(scroll_fixture) as db:
+        db.executemany('UPDATE projects SET name=? WHERE id=?',[
+            ('项目设备控制联动监测与设备状态复核运行记录台账'*2+str(pid),pid) for pid in range(12,89,8)])
+        db.commit()
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    db.close()
+    scroll_sha=sha(scroll_fixture);scroll_failures=[]
+    for label,binary,source_dir in (('ordinary-scroll-contract',orig,original_source),('fluent-scroll-contract',exe,src)):
+        case=work/(label+'.db');shutil.copyfile(scroll_fixture,case)
+        check(sha(case)==scroll_sha,'Different scrolled diagnostic input')
+        try:logged([binary,'--scrolled-lane-contract',case],source_dir,test_env,out/(label+'.log'),45)
+        except (RuntimeError,subprocess.TimeoutExpired):scroll_failures.append(label)
+        check(sha(case)==scroll_sha==sha(scroll_fixture),'Scrolled fixture was modified')
+    receipt_file(out,'scrolled-ab.json',{'same_fixture_sha256':scroll_sha,'failures':scroll_failures,'pixel_assertions_unchanged':True})
+
     logged(['ctest','--test-dir',build,'-C','Release','-R','^cpp_fluent_window_qa$','--output-on-failure'],src,test_env,out/'full-window-contract.log',300)
     check('100% tests passed, 0 tests failed out of 1' in (out/'full-window-contract.log').read_text(encoding='utf-8',errors='replace'),'Expected candidate group did not run exactly once')
+    check(not scroll_failures,'Dedicated unchanged scrolled-lane A/B failed: '+','.join(scroll_failures))
     check(sha(exe)==captured_sha and sha(orig)==original_sha and sha(plain_probe)==plain_probe_sha,'Executable changed during QA')
     receipt_file(out,'manifest.json',{'complete':True,'scope':'hosted anonymous QWidget render; not personal desktop',
         'platform':platform,'head':head,'merge':merge,'upstream':SHA,'upstream_file_count':UPSTREAM_COUNT,
         'prototype_source_tree':ident(root,'HEAD:desktop-cpp/src'),'adapter_sha256':FILE_LOCKS['fluent-adapter.patch'],
         'ordinary_exe_sha256':original_sha,'original_plain_picker_exe_sha256':plain_probe_sha,'original_same_job_rebuild':True,'fluent_exe_sha256':captured_sha,'fixture_sha256':sha(fixture),
-        'ordinary':ordinary,'fluent':candidate,'same_fixture':True,'same_capture_platform_dpi_state':True,
+        'ordinary':ordinary,'fluent':candidate,'same_fixture':True,'same_pinned_cjk_font_sha256':sha(font_path),'scroll_ab_sha256':scroll_sha,'scroll_ab':'PASS','same_capture_platform_dpi_state':True,
         'native_windows_window':platform=='windows','ordinary_product_unchanged':True,
         'full_candidate_window_contract':'PASS','upstream_interaction':'PASS','original_picker_interaction':'PASS','picker_compatibility':'PASS: anonymous Qt dialog attach/open/reject/cancel; full IN03 intake covered separately by ordinary regression, no actual Word submission in this candidate probe','runner_image':os.environ.get('ImageVersion'),
         'run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT']})

@@ -168,7 +168,7 @@
              auto* statusActions = new QHBoxLayout;
 --- /dev/null
 +++ b/desktop-cpp/tests/make_fluent_driver.py
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,114 @@
 +from pathlib import Path
 +import hashlib, sys
 +source,out=(Path(s) for s in sys.argv[1:])
@@ -177,6 +177,8 @@
 +edits=[('#include <QApplication>',
 +  '#ifdef WORKBOX_CPP_FLUENT_QA\n'
 +  '#include <FluentQt/FluentQt.h>\n'
++  '#include "qa_chinese_font.hpp"\n'
++  '#include "qa_scroll_diagnostics.hpp"\n'
 +  '#include "fluent_picker_visibility_probe.hpp"\n'
 +  '#include "components/basicinput/Button.h"\n'
 +  '#include "components/basicinput/ComboBox.h"\n'
@@ -230,6 +232,7 @@
 +  '        check(qEnvironmentVariableIsEmpty("WORKBOX_CPP_UI_BASELINE_OUT"), "Candidate must not write R0 '
 +  'evidence.");\n'
 +  '        check(fluent::initializeResources(), "FluentQt resources or licensed fonts failed to load.");\n'
++  '        workbox::qafont::initialize(true);\n'
 +  '        const auto applyTheme = [](Qt::ColorScheme s) {\n'
 +  '            fluent::FluentElement::setTheme(s == Qt::ColorScheme::Dark\n'
 +  '                ? fluent::FluentElement::Dark : fluent::FluentElement::Light);\n'
@@ -262,6 +265,13 @@
 +  '            check(field.text().isEmpty(), "UPSTREAM_ASSERT U03 Clicking actual upstream icon did not '
 +  'clear project search.");\n'
 +  '            std::cout << "UPSTREAM_ASSERT U03 PASS" << std::endl;\n'
++  '            workbox::qafont::layoutCheck("upstream-search",field.font(),field.placeholderText());\n'
++  '            for (const auto* combo : window->findChildren<fluent::basicinput::ComboBox*>())\n'
++  '                for (int i=0;i<combo->count();++i)\n'
++  '                    workbox::qafont::layoutCheck("upstream-combo",combo->font(),combo->itemText(i));\n'
++  '            for (const auto* button : window->findChildren<fluent::basicinput::Button*>())\n'
++  '                if (!button->text().isEmpty())\n'
++  '                    workbox::qafont::layoutCheck("upstream-button",button->font(),button->text());\n'
 +  '            workbox::pickerqa::verify(*window,nativePath(app.arguments().at(2)).parent_path());\n'
 +  '            return 0;\n'
 +  '        }\n'
@@ -271,7 +281,8 @@
 +    if text.count(before)!=1: raise SystemExit('Expected one pinned anchor')
 +    text=text.replace(before,after)
 +if out.resolve()==source.resolve(): raise SystemExit('Refusing to overwrite original test')
-+out.write_text(text, encoding='utf-8')
++from qa_driver_edits import scroll_edits
++out.write_text(scroll_edits(text), encoding='utf-8')
 --- /dev/null
 +++ b/desktop-cpp/src/fluent_picker_visibility_probe.hpp
 @@ -0,0 +1,115 @@
@@ -392,9 +403,10 @@
 +} // namespace workbox::pickerqa
 --- /dev/null
 +++ b/desktop-cpp/tests/fluent_plain_picker_control.cpp
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +// The unstyled original window with the exact same dynamic-attach probe.
 +#include "fluent_picker_visibility_probe.hpp"
++#include "qa_chinese_font.hpp"
 +#include <QApplication>
 +#include <QLineEdit>
 +#include <QSettings>
@@ -403,6 +415,7 @@
 +    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
 +    QApplication app(argc,argv);
 +    try {
++        workbox::qafont::initialize(false);
 +        workbox::pickerqa::check(app.arguments().size()==2,"C01","One anonymous input");
 +        const QTemporaryDir settings;
 +        workbox::pickerqa::check(settings.isValid(),"C02","Isolated settings");
@@ -425,3 +438,173 @@
 +        return 0;
 +    } catch(const std::exception& e) { std::cerr << e.what() << std::endl;return 1; }
 +}
+--- /dev/null
++++ b/desktop-cpp/src/qa_chinese_font.hpp
+@@ -0,0 +1,95 @@
++#pragma once
++// Isolated QA font only: actual upstream OFL Noto Sans SC face, same bytes
++// for ordinary and Fluent runs. No system install, font drawing or fake text.
++#include <QApplication>
++#include <QCryptographicHash>
++#include <QFile>
++#include <QFontDatabase>
++#include <QFontInfo>
++#include <QFontMetrics>
++#include <QGlyphRun>
++#include <QRawFont>
++#include <QTextLayout>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++namespace workbox::qafont {
++inline void require(bool ok,const char* id,const char* why) {
++    std::cout << "FONT_ASSERT " << id << (ok?" PASS ":" FAIL ") << why << std::endl;
++    if(!ok) throw std::runtime_error(std::string("FONT_ASSERT ")+id+" "+why);
++}
++inline QString sample() { return QStringLiteral("待开发待交付已完成项目名称批次备注搜索选择更新归档日期工作台 123 WorkBox 中文字体"); }
++inline int missing(const QRawFont& face,const QString& chars) {
++    int count=0;
++    if(!face.isValid()) return chars.size();
++    for(auto ch:chars) if(!ch.isSpace() && !face.supportsCharacter(ch)) ++count;
++    return count;
++}
++inline void layoutCheck(const char* label,const QFont& font,const QString& text) {
++    if(text.isEmpty()) return;
++    QTextLayout layout(text,font);
++    layout.beginLayout();
++    auto line=layout.createLine();
++    require(line.isValid(),"F06","Actual QTextLayout line");
++    line.setLineWidth(10000);
++    layout.endLayout();
++    int glyphs=0,zeros=0,notoGlyphs=0;
++    for(const auto& run:layout.glyphRuns()) {
++        const auto face=run.rawFont();
++        const auto indexes=run.glyphIndexes();
++        glyphs+=indexes.size();
++        for(auto index:indexes) if(index==0) ++zeros;
++        if(face.familyName()==QStringLiteral("Noto Sans SC")) notoGlyphs+=indexes.size();
++    }
++    const QFontMetrics metrics(font);
++    bool han=false;
++    for(auto ch:text) if(ch.unicode()>=0x3400 && ch.unicode()<=0x9fff) {han=true;break;}
++    std::cout << "FONT_DIAG " << label << " requested=" << font.family().toStdString()
++              << " effective=" << QFontInfo(font).family().toStdString()
++              << " font_height=" << metrics.height() << " advance=" << metrics.horizontalAdvance(text)
++              << " glyphs=" << glyphs << " missing=" << zeros << " noto_glyphs=" << notoGlyphs << std::endl;
++    require(glyphs>0 && zeros==0 && metrics.horizontalAdvance(text)>0 && (!han || notoGlyphs>0),
++            "F07","Actual text shaping renders glyphs including pinned Han fallback");
++}
++inline void initialize(bool fluent) {
++    const auto path=qEnvironmentVariable("WORKBOX_QA_PINNED_CJK_FONT");
++    QFile file(path);
++    QCryptographicHash digest(QCryptographicHash::Sha256);
++    require(!path.isEmpty() && file.open(QIODevice::ReadOnly) && digest.addData(&file) &&
++            digest.result().toHex()==QByteArrayLiteral("faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9"),
++            "F01","Pinned actual Noto OTF byte digest");
++    file.close();
++    const auto beforeFont=QApplication::font();
++    const auto beforeRaw=QRawFont::fromFont(beforeFont);
++    std::cout << "FONT_DIAG before app_family=" << beforeFont.family().toStdString()
++              << " raw_family=" << beforeRaw.familyName().toStdString()
++              << " platform_cjk_families=" << QFontDatabase::families(QFontDatabase::SimplifiedChinese).size()
++              << " mixed_sample_missing=" << missing(beforeRaw,sample()) << std::endl;
++    const QRawFont raw(path,12.0);
++    require(raw.isValid() && raw.familyName()==QStringLiteral("Noto Sans SC") && missing(raw,sample())==0,
++            "F02","Actual pinned Noto raw face covers representative real UI text");
++    const int fontId=QFontDatabase::addApplicationFont(path);
++    require(fontId>=0 && QFontDatabase::applicationFontFamilies(fontId).contains(QStringLiteral("Noto Sans SC")),
++            "F03","Actual font registered for this process only");
++    const auto family=QStringLiteral("Noto Sans SC");
++    QFontDatabase::addApplicationFallbackFontFamily(QChar::Script_Han,family);
++    QFontDatabase::addApplicationFallbackFontFamily(QChar::Script_Common,family);
++    if(fluent) {
++        for(const auto& name:{QStringLiteral("FluentQt UI Text"),QStringLiteral("FluentQt UI Heading"),QStringLiteral("FluentQt UI Display")})
++            QFont::insertSubstitution(name,family);
++    }
++    QApplication::setFont(QFont(family,9));
++    const auto actual=QRawFont::fromFont(QApplication::font());
++    require(actual.isValid() && actual.familyName()==family && missing(actual,sample())==0,
++            "F04","Ordinary widget app font resolves to full Noto face");
++    require(QFontDatabase::applicationFallbackFontFamilies(QChar::Script_Han).contains(family),
++            "F05","Qt 6.8 Han fallback registration");
++    layoutCheck("app-mixed",QApplication::font(),sample());
++    if(fluent) {
++        QFont semantic(QStringLiteral("FluentQt UI Text"));semantic.setPixelSize(14);
++        require(QRawFont::fromFont(semantic).familyName()==QStringLiteral("FluentQt UI Text"),
++                "F08","Original Fluent semantic Inter face retained");
++        layoutCheck("fluent-mixed",semantic,sample());
++    }
++}
++} // namespace workbox::qafont
+--- /dev/null
++++ b/desktop-cpp/src/qa_scroll_diagnostics.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++#include <QListView>
++#include <QScrollBar>
++#include <QAbstractItemView>
++#include <QFontInfo>
++#include <QFontMetrics>
++#include <QWidget>
++#include <iostream>
++#include <string>
++namespace workbox::qascroll {
++inline std::string rect(const QRect& r) {
++    return std::to_string(r.x())+","+std::to_string(r.y())+","+std::to_string(r.width())+","+std::to_string(r.height());
++}
++inline void observe(const char* stage,QWidget& window,QListView& lane,const QModelIndex& above,const QModelIndex& below,const QRect& oldAbove,const QRect& oldMoved) {
++    const auto currentAbove=above.isValid()?lane.visualRect(above):QRect{};
++    const auto currentBelow=below.isValid()?lane.visualRect(below):QRect{};
++    const auto font=lane.font();
++    const auto side=window.findChild<QWidget*>(QStringLiteral("projectDetailsPane"));
++    std::cout << "SCROLL_DIAG " << stage
++              << " window=" << rect(window.rect()) << " lane=" << rect(lane.geometry())
++              << " viewport=" << rect(lane.viewport()->geometry()) << " scroll=" << lane.verticalScrollBar()->value()
++              << " max=" << lane.verticalScrollBar()->maximum()
++              << " above_row=" << above.row() << " below_row=" << below.row()
++              << " above_valid=" << above.isValid() << " below_valid=" << below.isValid()
++              << " above_old=" << rect(oldAbove) << " above_now=" << rect(currentAbove)
++              << " moved_old=" << rect(oldMoved) << " below_now=" << rect(currentBelow)
++              << " side=" << (side?rect(side->geometry()):"absent")
++              << " font=" << QFontInfo(font).family().toStdString() << " height=" << QFontMetrics(font).height()
++              << " han_advance=" << QFontMetrics(font).horizontalAdvance(QStringLiteral("项目设备")) << std::endl;
++}
++} // namespace workbox::qascroll
+--- /dev/null
++++ b/desktop-cpp/tests/qa_driver_edits.py
+@@ -0,0 +1,35 @@
++"""Strict additive source transforms in isolated build source only; no expected values changed."""
++from pathlib import Path
++import sys,hashlib
++def insert(text,before,after):
++ if text.count(before)!=1:raise SystemExit('Expected one pinned diagnostic anchor')
++ return text.replace(before,after)
++def scroll_edits(text):
++ start=text.index('void testLaneCompaction(')
++ end=text.index('\nvoid testOriginalLaneGroups',start)
++ part=text[start:end]
++ for before,after in [
++ ('    const auto movedRect = pending.visualRect(moved);','''    const auto movedRect = pending.visualRect(moved);
++    const auto traceLane = [&](const char* name) {
++        if (scrolled) workbox::qascroll::observe(name,*window,pending,above,below,aboveRect,movedRect);
++    };
++    traceLane("before-select");'''),
++ ('    control<QComboBox>(*window, QStringLiteral("设置选中项目的状态")).setCurrentIndex(2);','''    traceLane("after-select");
++    control<QComboBox>(*window, QStringLiteral("设置选中项目的状态")).setCurrentIndex(2);
++    traceLane("after-target");'''),
++ ('    QTest::mouseClick(apply, Qt::LeftButton);\n    QTest::qWait(180);','''    QTest::mouseClick(apply, Qt::LeftButton);
++    traceLane("after-apply-immediate");
++    QTest::qWait(180);
++    traceLane("after-apply-settled");''')]:
++  part=insert(part,before,after)
++ return text[:start]+part+text[end:]
++def original_driver(source,out):
++ raw=source.read_text(encoding='utf-8')
++ if hashlib.sha256(raw.encode()).hexdigest()!='02ee67eac828f4373f912fc397ac2562c6cd97f5d84d959b994b4aafc26d7d0f':raise SystemExit('Unknown original window test')
++ raw=insert(raw,'#include <QApplication>','#include "qa_chinese_font.hpp"\n#include "qa_scroll_diagnostics.hpp"\n#include <QApplication>')
++ raw=insert(raw,'    QApplication app(argc, argv);\n    try {','    QApplication app(argc, argv);\n    try {\n        workbox::qafont::initialize(false);')
++ out.write_text(scroll_edits(raw),encoding='utf-8')
++if __name__=='__main__':
++ source,out=(Path(x) for x in sys.argv[1:])
++ if source.resolve()==out.resolve():raise SystemExit('Refusing to replace original test')
++ original_driver(source,out)
