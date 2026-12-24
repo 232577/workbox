@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from workbox.projects.database import Database
 
 
-def create_fixture(path: Path, extra_projects: int = 0) -> None:
+def create_fixture(path: Path, extra_projects: int = 0) -> Database:
     with path.open("xb"):
         pass
     db = Database(path)
@@ -68,6 +68,7 @@ def create_fixture(path: Path, extra_projects: int = 0) -> None:
         connection.execute("""INSERT INTO delivery_events(project_id,project_name,batch_name,kind,zip_id,archive_path)
             VALUES (4,'匿名测试已交件','Sample 测试批次','manual-zip',1,'fixture-archive.zip')""")
 
+    return db
 
 def verify_round_trip(source: Path) -> None:
     """Compare native restart checkpoints with the existing Python status workflow."""
@@ -649,7 +650,7 @@ def exercise_export_codes(executable: Path, folder: Path) -> None:
     from workbox.projects.project_batches import read_project_batch_index
     from workbox.projects.task_schema import SCHEMA
     src = folder / 'export-code-parity.db'
-    create_fixture(src)
+    database = create_fixture(src)
     with closing(sqlite3.connect(src)) as db, db:
         db.row_factory = sqlite3.Row
         create_receipt_table(db)
@@ -672,10 +673,13 @@ def exercise_export_codes(executable: Path, folder: Path) -> None:
                        (rid,str(rid),raw,state,members,stamp))
         db.execute("INSERT INTO task_group_messages(group_id,receipt_id,raw_text,fingerprint,received_at,sequence,history_message_id) VALUES (11,20,'link','f',?,1,1)",(moment,))
         db.commit()
-        db.execute('BEGIN')
-        index = read_project_batch_index(db)['by_project']
+    before_oracle = sha256(src.read_bytes()).digest()
+    with database.connect() as reader:
+        reader.execute('BEGIN')
+        index = read_project_batch_index(reader)['by_project']
         expected = ['|'.join(m['code'] for m in index[i]) for i in (1,2,8)]
         assert expected == ['B20261210-1|R20261210-22|G20261210-11','B20261210-1','R未知-26']
+    assert sha256(src.read_bytes()).digest() == before_oracle
     before = sha256(src.read_bytes()).digest()
     subprocess.run([str(executable),'--export-batch-contract',str(src),*expected], check=True)
     assert sha256(src.read_bytes()).digest() == before
