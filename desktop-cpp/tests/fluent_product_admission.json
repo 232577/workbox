@@ -1,21 +1,18 @@
 {
   "state": "BOUND_REVIEWED",
-  "marker": "test: verify #146 actual ordinary FluentQt product (offscreen)",
-  "stage": "product",
+  "marker": "test: verify #146 actual ordinary Fluent DataGrid slice (offscreen)",
+  "stage": "datagrid",
   "platform": "offscreen",
-  "expected_parent": "eeb384beaa4d4e7a27a6be29a75a26551f8c1a5c",
+  "expected_parent": "0d877f00b60ed27fc4c509b6b7fccd3f6bc3e032",
   "expected_actual_base": "5c4e2897bcbcc919e767a0b2a877a17052826f89",
   "allowed_event_base": [
     "5c4e2897bcbcc919e767a0b2a877a17052826f89",
     "c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8"
   ],
   "expected_changed_paths": [
-    ".github/workflows/cpp-prototype.yml",
-    "desktop-cpp/tests/fluent_product_admission.json",
-    "desktop-cpp/tests/fluent_product_compact_probe.cpp",
-    "desktop-cpp/tests/fluent_product_hosted_gate.py"
+    "desktop-cpp/tests/fluent_product_admission.json"
   ],
-  "reviewed_workload_sha256": "0dfaafc87076a9d3f0ae2dcc0e54137aaac550676239dd4dfd1a5ae559eb6d73",
+  "reviewed_workload_sha256": "fb79578fc6f953386af86f44389f13d5cecb5d79ca9350b0b851d6a9d665dbe9",
   "expected_runner_sha256": "7821a2059304b7fe20877d64ef84e044bc6fcde031c9c41d467371ad138b59d4",
   "expected_workflow_sha256": "facc09069f19145a72bac6b7e761658fa9ce11e9f20eef86b43f6b870d94f666",
   "baseline_ctest_names": [
