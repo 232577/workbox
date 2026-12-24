@@ -28,6 +28,11 @@ bool attachBoardWordFilePicker(QWidget&,BoardWordFileProvider);
 std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& source,
                                               PrototypeLayout layout = PrototypeLayout::projectList,
                                               BoardWordFileProvider wordFiles = {});
+#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
+class RegisteredWorkspaceWin;
+std::unique_ptr<QWidget> createRegisteredWinReadOnlyWorkspaceWindow(
+    RegisteredWorkspaceWin& owner,PrototypeLayout layout=PrototypeLayout::boardFirst);
+#endif
 // Fixture windows follow committed snapshots without permitting local edits.
 std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source);
 bool refreshImportTrialWindow(QWidget& window, std::int64_t expectedProject);
