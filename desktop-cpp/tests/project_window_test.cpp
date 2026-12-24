@@ -3,14 +3,17 @@
 #include "project_store.hpp"
 #include "startup_preference.hpp"
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDateEdit>
 #include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QItemSelectionModel>
@@ -23,6 +26,7 @@
 #include <QMenu>
 #include <QPair>
 #include <QPersistentModelIndex>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -42,6 +46,7 @@
 
 #include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 
@@ -112,6 +117,78 @@ void testStartupIntegration(const std::filesystem::path& source)
     check(table && table->model()->rowCount() > 0, "Startup settings displaced the projects board.");
 }
 
+// Capture the original QWidget rendering and observed view state, only when
+// the existing anonymous proof path is explicitly supplied by the test driver.
+void saveUiBaseline(QWidget& window, const QString& path, const QString& state,
+                    const std::filesystem::path& source,
+                    std::initializer_list<QAbstractItemView*> views)
+{
+    QFile fixture(source);
+    QCryptographicHash fixtureDigest(QCryptographicHash::Sha256);
+    check(fixture.open(QIODevice::ReadOnly) && fixtureDigest.addData(&fixture),
+          "Unable to hash the anonymous fixture.");
+    const auto frozen = qEnvironmentVariable("WORKBOX_CPP_UI_BASELINE_OUT");
+    if (!frozen.isEmpty() && state == QStringLiteral("board-wide")) {
+        const QDir output(frozen);
+        check(QFileInfo(path).absolutePath() == output.absolutePath() &&
+                  fixture.copy(output.filePath(QStringLiteral("input-fixture.db"))),
+              "Unable to freeze the original anonymous input bytes.");
+    }
+    const auto pixmap = window.grab();
+    check(!pixmap.isNull() && pixmap.save(path, "PNG"), "Unable to save the original Qt render.");
+    QJsonArray viewportStates;
+    for (auto* view : views) {
+        QJsonObject snapshot{
+            {QStringLiteral("accessible_name"), view->accessibleName()},
+            {QStringLiteral("visible"), view->isVisible()},
+            {QStringLiteral("rows"), view->model()->rowCount()},
+            {QStringLiteral("scroll"), view->verticalScrollBar()->value()},
+            {QStringLiteral("viewport_width"), view->viewport()->width()},
+            {QStringLiteral("viewport_height"), view->viewport()->height()},
+        };
+        QJsonArray selection;
+        for (const auto& index : view->selectionModel()->selectedRows())
+            selection.append(index.data().toString());
+        snapshot.insert(QStringLiteral("selected_titles"), selection);
+        QJsonValue anchor(QJsonValue::Null);
+        if (view->isVisible()) {
+            for (int row = 0; row < view->model()->rowCount(); ++row) {
+                const auto index = view->model()->index(row, 0, view->rootIndex());
+                const auto rect = view->visualRect(index);
+                if (!index.flags().testFlag(Qt::ItemIsSelectable) ||
+                    !rect.intersects(view->viewport()->rect())) continue;
+                anchor = QJsonObject{
+                    {QStringLiteral("visual_row"), row},
+                    {QStringLiteral("fixture_title"), index.data().toString()},
+                    {QStringLiteral("top_from_viewport"), rect.top()},
+                };
+                break;
+            }
+        }
+        snapshot.insert(QStringLiteral("first_selectable_visible"), anchor);
+        viewportStates.append(snapshot);
+    }
+    const auto bytes = QJsonDocument(QJsonObject{
+        {QStringLiteral("scope"), QStringLiteral("anonymous-test-QWidget-grab")},
+        {QStringLiteral("state"), state},
+        {QStringLiteral("fixture_sha256"), QString::fromLatin1(fixtureDigest.result().toHex())},
+        {QStringLiteral("platform"), QGuiApplication::platformName()},
+        {QStringLiteral("qt"), QString::fromLatin1(qVersion())},
+        {QStringLiteral("font_family"), window.font().family()},
+        {QStringLiteral("logical_width"), window.width()},
+        {QStringLiteral("logical_height"), window.height()},
+        {QStringLiteral("image_width"), pixmap.width()},
+        {QStringLiteral("image_height"), pixmap.height()},
+        {QStringLiteral("pixmap_device_pixel_ratio"), pixmap.devicePixelRatio()},
+        {QStringLiteral("logical_dpi_x"), window.logicalDpiX()},
+        {QStringLiteral("logical_dpi_y"), window.logicalDpiY()},
+        {QStringLiteral("viewports"), viewportStates},
+    }).toJson(QJsonDocument::Indented);
+    QSaveFile metadata(path + QStringLiteral(".json"));
+    check(metadata.open(QIODevice::WriteOnly) && metadata.write(bytes) == bytes.size() && metadata.commit(),
+          "Unable to save the Qt render metadata.");
+}
+
 void testBoardFirst(const std::filesystem::path& source)
 {
     using namespace workbox::prototype;
@@ -149,11 +226,11 @@ void testBoardFirst(const std::filesystem::path& source)
     waitForCards();
     check(left.width() >= 300 && ready.width() >= 300 && done.width() >= 300, "Three columns must fill the wide board.");
     const auto proof = qEnvironmentVariable("WORKBOX_CPP_BOARD_SCREENSHOT_PREFIX");
-    if (!proof.isEmpty()) check(window->grab().save(proof + QStringLiteral("-1200.png")), "Cannot capture the wide board.");
+    if (!proof.isEmpty()) saveUiBaseline(*window, proof + QStringLiteral("-1200.png"), QStringLiteral("board-wide"), source, {&left, &ready, &done});
     window->resize(910, 650);
     waitForCards();
     QCoreApplication::processEvents();
-    if (!proof.isEmpty()) check(window->grab().save(proof + QStringLiteral("-910.png")), "Cannot capture the 910 px board.");
+    if (!proof.isEmpty()) saveUiBaseline(*window, proof + QStringLiteral("-910.png"), QStringLiteral("board-mid"), source, {&left, &ready, &done});
     const auto height = left.viewport()->height();
     const auto y = left.viewport()->mapTo(window.get(), QPoint()).y();
     std::cout << "910x650 board viewport: top=" << y << " height=" << height << std::endl;
@@ -169,7 +246,7 @@ void testBoardFirst(const std::filesystem::path& source)
     waitForCards();
     check(window->width() == 660 && left.width() >= 146 && ready.width() >= 146 && done.width() >= 146,
           "Three board columns must remain usable at 660 px.");
-    if (!proof.isEmpty()) check(window->grab().save(proof + QStringLiteral("-660.png")), "Cannot capture the compact board.");
+    if (!proof.isEmpty()) saveUiBaseline(*window, proof + QStringLiteral("-660.png"), QStringLiteral("board-compact"), source, {&left, &ready, &done});
     window->resize(1200, 780);
     waitForCards();
     const auto firstReady = ready.model()->index(1, 0);
@@ -193,7 +270,7 @@ void testBoardFirst(const std::filesystem::path& source)
         hasDetail(QStringLiteral("备注  <b>fixture note</b>")),
         "Read registered details as plain text and use the Shanghai day for a legacy UTC timestamp.");
     if (!proof.isEmpty()) {
-        check(window->grab().save(proof + QStringLiteral("-details.png")), "Cannot capture details.");
+        saveUiBaseline(*window, proof + QStringLiteral("-details.png"), QStringLiteral("board-selected-details"), source, {&left, &ready, &done});
     }
     const auto firstDone = done.model()->index(0, 0);
     QTest::mouseClick(done.viewport(), Qt::LeftButton, Qt::NoModifier, done.visualRect(firstDone).center());
@@ -443,7 +520,7 @@ void testWindow(const std::filesystem::path& source)
     QApplication::processEvents();
     const auto screenshotPath = qEnvironmentVariable("WORKBOX_CPP_TEST_SCREENSHOT");
     if (!screenshotPath.isEmpty()) {
-        check(window->grab().save(screenshotPath), "Unable to save the native Qt screenshot.");
+        saveUiBaseline(*window, screenshotPath, QStringLiteral("list-after-batch-state-change"), source, {&table});
     }
 
     filter.setCurrentIndex(1);

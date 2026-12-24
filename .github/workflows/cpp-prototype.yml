@@ -24,6 +24,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Inspect the capture-marker head, its frozen parent and synthetic merge
+          # in this existing checkout, not a second repository/network fetch.
+          fetch-depth: ${{ github.event.action == 'synchronize' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && 3 || 1 }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
@@ -48,8 +51,128 @@ jobs:
         run: cmake -S desktop-cpp -B .local/cpp-ci -A x64 -DCMAKE_TRY_COMPILE_CONFIGURATION=Release "-DCMAKE_PREFIX_PATH=$env:WORKBOX_QT_ROOT"
       - name: Build native executable and tests
         run: cmake --build .local/cpp-ci --config Release --parallel 1
+      - name: Enable the original anonymous Qt UI captures
+        id: original_ui_baseline
+        if: ${{ github.event.action == 'synchronize' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 }}
+        env:
+          UI_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          UI_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        shell: pwsh
+        run: |
+          # Exact explicit one-use commit marker; do not arm ordinary commits,
+          # reopen events or reruns. Only the reviewed two-file patch qualifies.
+          $head = $env:UI_EVENT_HEAD
+          $base = $env:UI_EVENT_BASE
+          if ($head -cnotmatch '^[a-f0-9]{40}$' -or $base -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid PR event identity' }
+          $title = git show -s --format=%s $head
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the checked-out PR head' }
+          if ($title -cne 'test: capture #146 original anonymous Qt R0 UI') { return }
+          if ($env:RUNNER_OS -cne 'Windows') { throw 'Expected hosted Windows' }
+          $original = '42b91e95f439263c70aca90f38d3f14ca0a8a895'
+          if ($base -cne '5c4e2897bcbcc919e767a0b2a877a17052826f89') { throw 'Original baseline base has moved' }
+          $headParents = git rev-list --parents -n 1 $head
+          if ($LASTEXITCODE -ne 0 -or $headParents -cne "$head $original") { throw 'Capture head is not the single direct successor of frozen source' }
+          $mergeParents = git rev-list --parents -n 1 HEAD
+          $mergeSha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $mergeParents -cne "$mergeSha $base $head") { throw 'Hosted checkout is not the expected base/head merge' }
+          $changes = @(git diff --name-only $original $head --)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 2 -or
+              '.github/workflows/cpp-prototype.yml' -cnotin $changes -or
+              'desktop-cpp/tests/project_window_test.cpp' -cnotin $changes) {
+            throw 'The capture head must modify exactly the two reviewed test paths'
+          }
+          $exactTestBlob = git rev-parse 'HEAD:desktop-cpp/tests/project_window_test.cpp'
+          if ($LASTEXITCODE -ne 0 -or $exactTestBlob -cne '5922f59882a370259c131810d1372ebc4d435f05') {
+            throw 'Unreviewed Qt capture fixture'
+          }
+          $expected = [ordered]@{
+            'desktop-cpp/src' = 'a889e87d89dfbea33cd23c10a8030abf83404c17'
+            'desktop-cpp/CMakeLists.txt' = '29152eec7461bd238e75dfa73319cd5d058d8a01'
+            'desktop-cpp/tests/create_fixture.py' = 'f331aca61a7fa20a4343d518368eabb73017203f'
+            'workbox' = 'c2e118fd37184bd00069e9ab416f694a453e2515'
+            'requirements-lock.txt' = 'd7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
+          }
+          foreach ($item in $expected.GetEnumerator()) {
+            $actual = git rev-parse "HEAD:$($item.Key)"
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $item.Value) { throw "Baseline source mismatch: $($item.Key)" }
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'workbox-cpp-ui-baseline'
+          if (Test-Path -LiteralPath $out) { throw 'Stale UI baseline directory' }
+          [void](New-Item -Path $out -ItemType Directory)
+          "WORKBOX_CPP_UI_BASELINE_OUT=$out" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "WORKBOX_CPP_BOARD_SCREENSHOT_PREFIX=$(Join-Path $out 'board')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "WORKBOX_CPP_TEST_SCREENSHOT=$(Join-Path $out 'list.png')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Run the data and Qt regression tests
         run: ctest --test-dir .local/cpp-ci -C Release --verbose
+      - name: Verify the original anonymous Qt UI captures
+        if: ${{ steps.original_ui_baseline.outputs.admitted == 'true' }}
+        shell: pwsh
+        run: |
+          $out = $env:WORKBOX_CPP_UI_BASELINE_OUT
+          if (!$out) { throw 'UI capture step not admitted' }
+          $labels = [ordered]@{
+            'board-1200.png' = 'board-wide'
+            'board-910.png' = 'board-mid'
+            'board-660.png' = 'board-compact'
+            'board-details.png' = 'board-selected-details'
+            'list.png' = 'list-after-batch-state-change'
+          }
+          $only = @('input-fixture.db') + @($labels.Keys | ForEach-Object { $_; "$_.json" })
+          $fixtureSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $out 'input-fixture.db')).Hash.ToLowerInvariant()
+          if (@(Get-ChildItem -LiteralPath $out -Force | Where-Object { $_.PSIsContainer -or $_.Name -cnotin $only }).Count -ne 0) {
+            throw 'Unexpected output in UI artifact'
+          }
+          $shots = foreach ($item in $labels.GetEnumerator()) {
+            $png = Join-Path $out $item.Key
+            $sidecar = "$png.json"
+            $proof = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+            if ($proof.state -cne $item.Value -or $proof.scope -cne 'anonymous-test-QWidget-grab' -or
+                $proof.platform -cne 'offscreen' -or $proof.qt -cne '6.8.3' -or $proof.fixture_sha256 -cne $fixtureSha -or
+                $proof.pixmap_device_pixel_ratio -le 0 -or $proof.logical_dpi_x -le 0 -or $proof.logical_dpi_y -le 0 -or
+                @($proof.viewports | Where-Object { $_.visible -and $null -ne $_.first_selectable_visible }).Count -eq 0) {
+              throw "Invalid Qt metadata: $($item.Key)"
+            }
+            $bytes = [IO.File]::ReadAllBytes($png)
+            if ($bytes.Length -lt 24 -or [Convert]::ToHexString([byte[]]($bytes[0..15])) -cne '89504E470D0A1A0A0000000D49484452' -or
+                [Convert]::ToUInt32([Convert]::ToHexString([byte[]]($bytes[16..19])),16) -ne $proof.image_width -or
+                [Convert]::ToUInt32([Convert]::ToHexString([byte[]]($bytes[20..23])),16) -ne $proof.image_height) {
+              throw "PNG IHDR and Qt metadata mismatch: $($item.Key)"
+            }
+            [ordered]@{
+              png = $item.Key
+              png_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $png).Hash.ToLowerInvariant()
+              sidecar_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sidecar).Hash.ToLowerInvariant()
+              fixture_sha256 = $proof.fixture_sha256
+            }
+          }
+          if (@($shots | ForEach-Object { $_['fixture_sha256'] } | Select-Object -Unique).Count -ne 1) { throw 'Nonidentical fixture across screenshots' }
+          [ordered]@{
+            schema = 1
+            source_baseline = '42b91e95f439263c70aca90f38d3f14ca0a8a895'
+            hosted_merge = (git rev-parse HEAD)
+            admitted_head = (git rev-parse 'HEAD^2')
+            admitted_base = (git rev-parse 'HEAD^1')
+            marker = 'test: capture #146 original anonymous Qt R0 UI'
+            prototype_source_tree = (git rev-parse 'HEAD:desktop-cpp/src')
+            test_source_blob = (git rev-parse 'HEAD:desktop-cpp/tests/project_window_test.cpp')
+            qt_test_exe_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath '.local/cpp-ci/Release/project_window_test.exe').Hash.ToLowerInvariant()
+            windows_version = [System.Environment]::OSVersion.VersionString
+            runner_image = $env:ImageVersion
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            frozen_anonymous_fixture = 'input-fixture.db'
+            frozen_anonymous_fixture_sha256 = $fixtureSha
+            captures = @($shots)
+          } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding utf8
+      - name: Save the original anonymous Qt UI captures
+        if: ${{ steps.original_ui_baseline.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-cpp-original-qt-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-cpp-ui-baseline/
+          if-no-files-found: error
+          retention-days: 7
       - name: Replay native delivery requests against isolated PostgreSQL
         shell: pwsh
         run: |
