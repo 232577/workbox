@@ -16,6 +16,11 @@
 #include <QDateTime>
 #include <QDateEdit>
 #include <QDialog>
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+#include <QScopedValueRollback>
+#include <QPointer>
+namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noexcept; }
+#endif
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QFontMetrics>
@@ -1094,6 +1099,86 @@ public:
         return !nativeSiteBoard_ && siteBoardTrial_ && setSiteBoardScope(std::move(scope)) && reload();
     }
 
+    #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    bool isAnonymousWordBoard(const std::filesystem::path& source) const
+    {
+        return importTrial_ && siteBoardTrial_ && !nativeSiteBoard_ && !delivery_ &&
+            source==source_ && source.filename()=="fixture.sqlite" &&
+            source.parent_path().filename().string().starts_with("cpp-intake-fixture-");
+    }
+
+    bool closeAnonymousWordDialogs(const std::filesystem::path& source)
+    {
+        if(!isAnonymousWordBoard(source))return false;
+        // Stack-owned read-only dialogs may be running a nested event loop.
+        // End/hide them without deleting the object or triggering an unsaved
+        // edit prompt. Do not reset the project model from this helper.
+        std::vector<QPointer<QDialog>> dialogs;
+        for(auto* dialog:findChildren<QDialog*>())dialogs.emplace_back(dialog);
+        for(auto& guarded:dialogs) {
+            if(guarded&&(guarded->isVisible()||guarded->isModal()||
+                         guarded.data()==namePreviewDialog_||guarded.data()==QApplication::activeModalWidget())) {
+                guarded->setEnabled(false);
+                if(guarded)guarded->done(QDialog::Rejected);
+                if(guarded)guarded->hide();
+            }
+        }
+        return true;
+    }
+
+    AnonymousWordBoardSuspend suspendAnonymousWordBoard(const std::filesystem::path& source,SiteBoardScopeTrial restricted)
+    {
+        if(!isAnonymousWordBoard(source)||restricted.complete||!restricted.taskIds.empty())
+            return AnonymousWordBoardSuspend::invalid;
+        if(anonymousWordBoardRendering_)return AnonymousWordBoardSuspend::busyRendering;
+        // A failed/stale scope is still hidden rather than leaving old cards
+        // or registered material names visible. No source database is modified.
+        anonymousWordBoardSuspended_=true;
+        // Even a rejected/lower generation must actually clear the old view.
+        // It cannot regain visibility: subsequent adoption still requires the
+        // exact accepted scope and generation.
+        (void)setSiteBoardScope(std::move(restricted));
+        (void)closeAnonymousWordDialogs(source);
+        anonymousWordBoardMasked_.clear();
+        detailOpen_=false;
+        loadedMaterialsProject_.reset();
+        materialFiles_->clear();materialState_->clear();materialFiles_->hide();
+        render(ProjectListing{});
+        updateDetailsPaneVisibility();
+        return AnonymousWordBoardSuspend::cleared;
+    }
+
+    bool adoptAnonymousWordBoard(const std::filesystem::path& source,SiteBoardScopeTrial scope,
+                                 ProjectStore&& snapshot,const std::vector<std::int64_t>& maskedProjects)
+    {
+        if(!isAnonymousWordBoard(source)||anonymousWordBoardRendering_||
+            !scope.complete||scope.taskIds.empty()||!scope.sessionGeneration||
+            siteBoardTrial_->account!=scope.account||siteBoardTrial_->sessionGeneration!=scope.sessionGeneration||
+            (siteBoardTrial_->complete && siteBoardTrial_->taskIds!=scope.taskIds) ||
+            !snapshot.canEdit())return false;
+        if(!siteBoardTrial_->complete && !setSiteBoardScope(std::move(scope)))return false;
+        // Snapshot bytes/receipt and materials have already been read back on
+        // the worker. Move the existing store; do not open/copy/hash on this GUI path.
+        store_=std::move(snapshot);
+        anonymousWordBoardSuspended_=false;
+        anonymousWordBoardMasked_.clear();
+        anonymousWordBoardMasked_.insert(maskedProjects.begin(),maskedProjects.end());
+        loadedMaterialsProject_.reset();
+        // Fault test really causes SQLite SELECT preparation to fail on this
+        // moved, private memory store. It does not bypass reload or touch the
+        // source fixture; production library has no such hook.
+        if(anonymousWordBoardTestBreakReloadQuery())
+            store_.denyAnonymousBoardProjectReadForTest();
+        if(reload())return true;
+        anonymousWordBoardSuspended_=true;
+        (void)closeAnonymousWordDialogs(source);
+        anonymousWordBoardMasked_.clear();
+        materialFiles_->clear();materialState_->clear();materialFiles_->hide();
+        render(ProjectListing{});
+        return false;
+    }
+    #endif
+
     bool setSiteBoardScope(SiteBoardScopeTrial scope)
     {
         if (const auto next = scope.sessionGeneration) {
@@ -1860,6 +1945,15 @@ private:
 
     bool reload()
     {
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+        // No synchronous callback from modelReset may nest another reset.
+        // An adapter scope transition defers suspension until render returns.
+        if(anonymousWordBoardRendering_)return false;
+        if(anonymousWordBoardSuspended_) {
+            render(ProjectListing{});
+            return true;
+        }
+#endif
         const int selectedFilter = filter_->currentIndex();
         std::optional<Status> status;
         if (selectedFilter > 0) {
@@ -1880,7 +1974,11 @@ private:
             const auto* created = createdRange_ ? &*createdRange_ : nullptr;
             const auto completed = verifiedScope && !archive ? store_.websiteCompletedProjectIds(scope)
                                                              : std::vector<std::int64_t>{};
-            if (pendingDelivery_.empty() && unverifiedDelivery_.empty() && completed.empty()) {
+            if (pendingDelivery_.empty() && unverifiedDelivery_.empty() && completed.empty()
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+                && anonymousWordBoardMasked_.empty()
+#endif
+                ) {
                 render(store_.listProjects(search, status, archive, receipt, verifiedScope, created));
                 return true;
             }
@@ -1888,6 +1986,16 @@ private:
             // has not verified. Keep its display state (and status-filter counts)
             // pending until its own proof succeeds. Do not alter the snapshot.
             auto listing = store_.listProjects(search, std::nullopt, archive, receipt, verifiedScope, created);
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+            // A different committed-but-unacknowledged op may be in this
+            // fresh snapshot. Its card/materials are not presented by another
+            // receipt, nor via later ordinary search/filter reload.
+            std::erase_if(listing.projects,[&](const Project& p){
+                if(!anonymousWordBoardMasked_.contains(p.id))return false;
+                --listing.statusCounts[static_cast<std::size_t>(p.status)];
+                return true;
+            });
+#endif
             for (auto& project : listing.projects) {
                 if (std::binary_search(completed.begin(), completed.end(), project.id)) {
                     project.websiteCompleted = true;
@@ -1908,6 +2016,20 @@ private:
             render(std::move(listing));
             return true;
         } catch (const std::exception& error) {
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+            if(isAnonymousWordBoard(source_)) {
+                // A real SQLite failure during trial reload is a nonmodal
+                // presentation failure, not an accepted empty result. Lock out
+                // later ordinary search/filter until another verified adoption.
+                anonymousWordBoardSuspended_=true;
+                anonymousWordBoardMasked_.clear();
+                (void)closeAnonymousWordDialogs(source_);
+                loadedMaterialsProject_.reset();
+                materialFiles_->clear();materialState_->clear();materialFiles_->hide();
+                render(ProjectListing{});
+                return false;
+            }
+#endif
             if (siteBoardTrial_) render(ProjectListing{});
             showError(this, QStringLiteral("无法刷新项目清单"), error);
             return false;
@@ -1916,6 +2038,9 @@ private:
 
     void render(ProjectListing listing)
     {
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+        QScopedValueRollback<bool> rendering(anonymousWordBoardRendering_,true);
+#endif
         updateReceiptFilter(listing.receiptOptions);
         auto* selectionModel = table_->selectionModel();
         std::unordered_set<std::int64_t> selectedIds;
@@ -2163,6 +2288,9 @@ private:
                 const auto completed = siteBoardTrial_ ? store_.websiteCompletedProjectIds(scope)
                                                        : std::vector<std::int64_t>{};
                 for (const auto& hit : answer->candidates) {
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+                    if(anonymousWordBoardMasked_.contains(hit.id))continue;
+#endif
                     if (std::binary_search(completed.begin(), completed.end(), hit.id)) continue;
                     new QTreeWidgetItem(&results, {decode(hit.name), QString::number(hit.id),
                             hit.blocked ? QStringLiteral("不可并入") : QStringLiteral("待核对")});
@@ -2441,6 +2569,10 @@ private:
     QStackedWidget* projectViews_{};
     QWidget* detailsPane_{};
     bool boardFirst_{};
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    bool anonymousWordBoardSuspended_{},anonymousWordBoardRendering_{};
+    std::unordered_set<std::int64_t> anonymousWordBoardMasked_;
+#endif
     bool importTrial_{};
     bool nativeSiteBoard_{};
     workbox::original_site::ReadOnlySnapshotSession nativeRead_;
@@ -2533,6 +2665,28 @@ bool refreshSiteBoardScopeTrialWindow(QWidget& window, SiteBoardScopeTrial scope
     auto* prototype = dynamic_cast<PrototypeWindow*>(&window);
     return prototype && prototype->refreshSiteBoardScopeTrial(std::move(scope));
 }
+
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+AnonymousWordBoardSuspend suspendAnonymousWordBoardWindow(QWidget& window,const std::filesystem::path& source,
+    SiteBoardScopeTrial restricted)
+{
+    auto* board=dynamic_cast<PrototypeWindow*>(&window);
+    return board?board->suspendAnonymousWordBoard(source,std::move(restricted)):AnonymousWordBoardSuspend::invalid;
+}
+
+bool closeAnonymousWordBoardDialogs(QWidget& window,const std::filesystem::path& source)
+{
+    auto* board=dynamic_cast<PrototypeWindow*>(&window);
+    return board && board->closeAnonymousWordDialogs(source);
+}
+
+bool adoptAnonymousWordBoardSnapshot(QWidget& window,const std::filesystem::path& source,
+    SiteBoardScopeTrial scope,ProjectStore&& snapshot,const std::vector<std::int64_t>& maskedProjects)
+{
+    auto* board=dynamic_cast<PrototypeWindow*>(&window);
+    return board && board->adoptAnonymousWordBoard(source,std::move(scope),std::move(snapshot),maskedProjects);
+}
+#endif
 
 bool refreshVerifiedCompletionFixtureWindow(QWidget& window, const std::filesystem::path& snapshot, bool expectCompleted)
 {

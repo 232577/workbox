@@ -268,6 +268,25 @@ if(BUILD_TESTING)
             add_test(NAME cpp_anonymous_qt_word_drop COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_qt_word_drop.py" "$<TARGET_FILE:anonymous_qt_word_drop_test>")
             set_tests_properties(cpp_anonymous_qt_word_drop PROPERTIES TIMEOUT 120)
+
+            # Actual existing PrototypeWindow, with disposable fixture-only
+            # adapter, no change to WorkBoxCppPrototype's ordinary entry.
+            add_executable(anonymous_word_board_test tests/anonymous_word_board_test.cpp
+                src/anonymous_word_board.cpp src/anonymous_word_drop_widget.cpp src/project_store.cpp
+                src/durable_ordinary_intake.cpp src/zip_source_integrity.cpp src/prototype_window.cpp
+                src/delivery_queue.cpp src/tray_session.cpp src/startup_preference.cpp src/startup_settings_row.cpp)
+            target_include_directories(anonymous_word_board_test PRIVATE src)
+            target_compile_definitions(anonymous_word_board_test PRIVATE
+                WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE WORKBOX_ORDINARY_STAGE_TEST
+                WORKBOX_DURABLE_INTAKE_COPY_TEST WORKBOX_ANON_QT_DROP_TEST)
+            target_link_libraries(anonymous_word_board_test PRIVATE workbox_original_site_snapshot
+                Qt6::Widgets Qt6::Test Threads::Threads winsqlite3 bcrypt)
+            if(MSVC)
+                target_compile_options(anonymous_word_board_test PRIVATE /utf-8)
+            endif()
+            add_test(NAME cpp_anonymous_same_board_word_drop COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>")
+            set_tests_properties(cpp_anonymous_same_board_word_drop PROPERTIES TIMEOUT 150)
         endif()
         add_executable(collaboration_http_test tests/collaboration_http_test.cpp src/collaboration_http.cpp)
         target_include_directories(collaboration_http_test PRIVATE src)

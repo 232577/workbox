@@ -53,4 +53,14 @@ std::optional<VerifiedOrdinaryWord> retainAnonymousWordReceiptPayload(
     sqlite3*,const AnonymousIntakeChoice&,const OrdinaryStageRequest&,
     const DurableIntakeReceipt&,std::stop_token={});
 
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+// Exact receipt and original copied anchor of the very private snapshot
+// that will be presented. Caller provides its captured original fixture
+// path and held target proof. Only a private :memory: SQLite copy is accepted;
+// no mutation, production writer admission or second file open.
+bool verifyAnonymousWordReceiptSnapshot(sqlite3*,const std::filesystem::path& fixtureOrigin,
+    const AnonymousIntakeChoice&,const OrdinaryStageRequest&,const DurableIntakeReceipt&,
+    const OrdinarySourceFingerprint&);
+#endif
+
 } // namespace workbox::prototype

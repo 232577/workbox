@@ -39,6 +39,21 @@ struct SiteBoardScopeTrial {
 std::unique_ptr<QWidget> createSiteBoardScopeTrialWindow(const std::filesystem::path& source,
                                                          SiteBoardScopeTrial scope);
 bool refreshSiteBoardScopeTrialWindow(QWidget& window, SiteBoardScopeTrial scope);
+
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+// Anonymous same-window intake only. The harness validates the fixture,
+// complete trusted packet and receipt before supplying this worker-owned
+// snapshot. The current production main has no caller. Suspension empties the
+// actual board even on later search/filter events, rather than relying on the
+// ordinary board's local-project fallback for incomplete site scope.
+class ProjectStore;
+enum class AnonymousWordBoardSuspend { cleared, busyRendering, invalid };
+AnonymousWordBoardSuspend suspendAnonymousWordBoardWindow(
+    QWidget&,const std::filesystem::path&,SiteBoardScopeTrial restrictedScope);
+bool closeAnonymousWordBoardDialogs(QWidget&,const std::filesystem::path&);
+bool adoptAnonymousWordBoardSnapshot(QWidget&,const std::filesystem::path&,SiteBoardScopeTrial,
+                                     ProjectStore&& snapshot,const std::vector<std::int64_t>& maskedProjects);
+#endif
 bool refreshVerifiedCompletionFixtureWindow(QWidget& window, const std::filesystem::path& snapshot, bool expectCompleted = true);
 class StartupStore;
 std::unique_ptr<QWidget> createStartupTrialWindow(const std::filesystem::path& source,

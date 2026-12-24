@@ -1,0 +1,519 @@
+#define NOMINMAX
+#include <windows.h>
+#include <winsqlite/winsqlite3.h>
+#include "anonymous_word_board.hpp"
+#include <QApplication>
+#include <QAbstractItemModel>
+#include <QDialog>
+#include <QPlainTextEdit>
+#include <QTableView>
+#include <fstream>
+#include <iterator>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QElapsedTimer>
+#include <QFrame>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListView>
+#include <QListWidget>
+#include <QMimeData>
+#include <QPushButton>
+#include <QSemaphore>
+#include <QSettings>
+#include <QTest>
+#include <QTimer>
+#include <QTreeWidget>
+#include <QUrl>
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+
+using namespace workbox::prototype;
+using P=AnonymousDropPhase;
+namespace fs=std::filesystem;
+#define CHECK(x) do{if(!(x))throw std::runtime_error(#x);}while(0)
+static std::atomic_bool holdCopy=false,enteredCopy=false,loseReadback=false;
+static QSemaphore resumeCopy;
+static QSemaphore resumeSnapshot;
+static std::atomic_bool holdSnapshot=false,enteredSnapshot=false,denyReloadQuery=false;
+static std::atomic_int snapshotCalls=0,conflictMode=0,conflictApplied=0;
+namespace workbox::prototype {
+bool ordinaryStageTestFalseRenameReceipt() noexcept{return false;}
+bool anonymousQtDropTestLoseReadback() noexcept{return loseReadback.exchange(false);}
+bool anonymousWordBoardTestBreakReloadQuery() noexcept{return denyReloadQuery.exchange(false);}
+void anonymousWordBoardTestSnapshotRead(std::stop_token) noexcept{
+    ++snapshotCalls;
+    if(holdSnapshot.exchange(false)){
+        enteredSnapshot=true;
+        // Real private SQLite copy already exists. Intentionally hold even
+        // when stopped to prove scope refresh is coalesced, and close is not join.
+        (void)resumeSnapshot.tryAcquire(1,40000);
+    }
+}
+void anonymousWordBoardTestBeforeSnapshot(std::int64_t project) noexcept{
+    const auto mode=conflictMode.exchange(0);
+    if(!mode)return;
+    if(project!=7){conflictApplied=-1;return;}
+    sqlite3* db=nullptr;
+    if(sqlite3_open_v2("fixture.sqlite",&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_PRIVATECACHE,nullptr)!=SQLITE_OK){
+        if(db)sqlite3_close(db);conflictApplied=-1;return;
+    }
+    // Real same-name, same-size corrupted registry facts, after the actual
+    // held target bytes/identity have been checked. ID fault intentionally
+    // disables the fixture's FK guard on this connection only, then test
+    // restores it before final integrity checks.
+    const char* sql=mode==1?"PRAGMA foreign_keys=ON; UPDATE work_files SET path=path||'.forged' WHERE project_id=7":
+        mode==2?"PRAGMA foreign_keys=ON; UPDATE work_files SET sha256=lower(hex(zeroblob(32))) WHERE project_id=7":
+                "PRAGMA foreign_keys=OFF; UPDATE work_files SET id=id+100 WHERE project_id=7";
+    const bool ok=sqlite3_exec(db,sql,nullptr,nullptr,nullptr)==SQLITE_OK&&sqlite3_changes(db)==1;
+    sqlite3_close(db);conflictApplied=ok?mode:-1;
+}
+bool ordinaryStageTestCopyProgress() noexcept{
+    if(!holdCopy.exchange(false))return true;
+    enteredCopy.store(true);
+    return resumeCopy.tryAcquire(1,20000);
+}
+}
+struct Db {
+    sqlite3* db{};
+    Db(){CHECK(sqlite3_open_v2("fixture.sqlite",&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_PRIVATECACHE,nullptr)==SQLITE_OK);}
+    ~Db(){sqlite3_close(db);}
+    void sql(const char* s){CHECK(sqlite3_exec(db,s,nullptr,nullptr,nullptr)==SQLITE_OK);}
+    int scalar(const char* s){
+        sqlite3_stmt* raw=nullptr;CHECK(sqlite3_prepare_v2(db,s,-1,&raw,nullptr)==SQLITE_OK);
+        std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> q(raw,sqlite3_finalize);
+        CHECK(sqlite3_step(q.get())==SQLITE_ROW);return sqlite3_column_int(q.get(),0);
+    }
+};
+template<class F> void until(F&& condition,int max=12000){
+    QElapsedTimer timer;timer.start();
+    while(!condition()&&timer.elapsed()<max)QTest::qWait(10);
+    CHECK(condition());
+}
+QUrl url(const fs::path& path){return QUrl::fromLocalFile(QString::fromStdWString(path.wstring()));}
+bool drop(QListView& lane,const QList<QUrl>& sources){
+    // Actual Qt viewport entry, not a direct call to the controller's
+    // receive(), nor an Explorer mouse/OS shell registration claim.
+    QMimeData mime;mime.setUrls(sources);
+    const auto actions=Qt::CopyAction|Qt::MoveAction;
+    QDragEnterEvent enter(QPoint(8,8),actions,&mime,Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(lane.viewport(),&enter);
+    QDragMoveEvent move(QPoint(8,8),actions,&mime,Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(lane.viewport(),&move);
+    QDropEvent event(QPointF(8,8),actions,&mime,Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(lane.viewport(),&event);
+    if(event.isAccepted())CHECK(enter.isAccepted()&&move.isAccepted()&&event.dropAction()==Qt::CopyAction);
+    return event.isAccepted();
+}
+QList<QListView*> lanes(QWidget& window) {
+    QList<QListView*> out;
+    for(auto* frame:window.findChildren<QFrame*>(QStringLiteral("workspaceBoardLane"))){
+        auto* view=frame->findChild<QListView*>();CHECK(view);
+        out.push_back(view);
+    }
+    std::sort(out.begin(),out.end(),[](auto* a,auto* b){return a->mapToGlobal(QPoint()).x()<b->mapToGlobal(QPoint()).x();});
+    CHECK(out.size()==3);
+    return out;
+}
+QStringList cards(QListView& lane){
+    QStringList out;
+    for(int row=0;row<lane.model()->rowCount();++row){
+        const auto index=lane.model()->index(row,0);
+        if(index.flags()&Qt::ItemIsSelectable)out.push_back(index.data(Qt::DisplayRole).toString());
+    }
+    return out;
+}
+FILETIME mtime(const fs::path& path) {
+    HANDLE h=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    CHECK(h!=INVALID_HANDLE_VALUE);
+    FILETIME out{};const bool ok=GetFileTime(h,nullptr,nullptr,&out)!=0;CloseHandle(h);CHECK(ok);return out;
+}
+void restoreMtime(const fs::path& path,FILETIME time){
+    HANDLE h=CreateFileW(path.c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    CHECK(h!=INVALID_HANDLE_VALUE);
+    const bool ok=SetFileTime(h,nullptr,nullptr,&time)!=0;CloseHandle(h);CHECK(ok);
+}
+std::string bytes(const fs::path& path){
+    std::ifstream stream(path,std::ios::binary);CHECK(stream);
+    return {std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};
+}
+int count(const QList<QListView*>& views){
+    int total=0;for(auto* v:views)total+=static_cast<int>(cards(*v).size());return total;
+}
+QModelIndex card(QListView& lane,const QString& title){
+    for(int row=0;row<lane.model()->rowCount();++row){
+        const auto index=lane.model()->index(row,0);
+        if((index.flags()&Qt::ItemIsSelectable)&&index.data().toString()==title)return index;
+    }
+    return {};
+}
+void openCard(QListView& lane,const QString& title){
+    const auto index=card(lane,title);CHECK(index.isValid());
+    lane.scrollTo(index);QTest::qWait(20);
+    const auto rect=lane.visualRect(index);CHECK(rect.isValid());
+    QTest::mouseDClick(lane.viewport(),Qt::LeftButton,Qt::NoModifier,rect.center());
+}
+void choose(QListWidget& list,int id){
+    const auto suffix=QStringLiteral("[项目 %1]").arg(id);
+    for(int i=0;i<list.count();++i){
+        if(list.item(i)->text().endsWith(suffix)){list.setCurrentRow(i);return;}
+    }
+    CHECK(false);
+}
+AnonymousIntakeChoice choice(int id,const char* account,const char* title,int generation=1,int serial=7){
+    return {id,account,"task-"+std::to_string(id),title,"r1",generation,serial,1,1};
+}
+AnonymousDropScope material(int generation,int serial) {
+    return {true,{choice(1,"fixture-material","长材料",generation,serial),
+        choice(2,"fixture-material","同名材料",generation,serial),
+        choice(3,"fixture-material","同名材料",generation,serial),
+        choice(5,"fixture-material","换号材料",generation,serial),
+        choice(6,"fixture-material","待查回执",generation,serial),
+        choice(7,"fixture-material","未收件",generation,serial)}};
+}
+AnonymousDropScope other(int generation,int serial) {
+    return {true,{choice(4,"fixture-other","外部项目",generation,serial),
+                  choice(8,"fixture-other","同名材料",generation,serial)}};
+}
+int main(int argc,char** argv) try {
+    QApplication app(argc,argv);
+    const auto root=fs::current_path();
+    CHECK(root.filename().wstring().starts_with(L"cpp-intake-fixture-"));
+    // Actual prototype settings must be isolated before its constructor.
+    const QString settingsDir=QString::fromStdWString((root/"settings").wstring());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,settingsDir);
+    QSettings::setPath(QSettings::IniFormat,QSettings::SystemScope,settingsDir);
+    QCoreApplication::setApplicationName("AnonymousWordBoardFixture");
+    QCoreApplication::setOrganizationName("AnonymousWorkBoxFixture");
+    std::optional<AnonymousDropScope> trusted=AnonymousDropScope{true,{
+        choice(1,"fixture-material","长材料"),choice(2,"fixture-material","同名材料"),
+        choice(3,"fixture-material","同名材料"),choice(5,"fixture-material","换号材料"),
+        choice(6,"fixture-material","待查回执"),choice(7,"fixture-material","未收件")}};
+    AnonymousDropWorkers workers;
+    auto provider=[&]{return trusted;};
+    auto board=AnonymousWordBoard::create(root,provider,workers);CHECK(board);
+    auto* window=&board->window();window->resize(1250,800);window->show();
+    CHECK(!board->scopeReady()&&count(lanes(*window))==0);
+    until([&]{return board->scopeReady();});
+    const auto views=lanes(*window);auto* pending=views.at(0);auto* ready=views.at(1);auto* delivered=views.at(2);
+    const auto* initialModel=pending->model();const auto* readyModel=ready->model();
+    CHECK(count(views)==6&&cards(*pending).size()==6&&cards(*ready).empty()&&cards(*delivered).empty());
+    CHECK(cards(*pending).contains(QStringLiteral("长材料"))&&!cards(*pending).contains(QStringLiteral("外部项目")));
+    auto& panel=board->intakePanel();
+    auto* list=panel.findChild<QListWidget*>("intakeCandidates");
+    auto* confirm=panel.findChild<QPushButton*>("intakeConfirm");
+    auto* cancel=panel.findChild<QPushButton*>("intakeCancel");
+    auto* documents=window->findChild<QTreeWidget*>("registeredMaterials");
+    CHECK(list&&confirm&&cancel&&documents);
+    Db db;
+    const auto incoming=root/"incoming";
+    const auto source=incoming/L"长材料(1).docx",same=incoming/L"同名材料.docx";
+    CHECK(fs::file_size(source)>2*65536);
+    CHECK(!drop(*pending,{url(incoming/"unsupported.zip")}));
+    CHECK(drop(*pending,{url(incoming/"folder.docx")}));until([&]{return panel.phase()==P::refused;});
+    CHECK(!drop(*pending,{QUrl("https://example.invalid/a.docx")}));
+    CHECK(!drop(*pending,{url(source),url(same)}));
+    CHECK(db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops")==0);
+    openCard(*pending,QStringLiteral("长材料"));
+    until([&]{return window->findChild<QWidget*>("projectDetailsPane")->isVisible();});
+    CHECK(documents->topLevelItemCount()==0);
+    const auto topBefore=pending->mapTo(window,QPoint()).y();
+    const auto heightBefore=pending->height();
+    // Same-scope ordinary refresh has already copied the actual old database.
+    // Its worker stays held while a real Word copy commits and is ACKed.
+    // No extra refresh during copy may accidentally cancel the stale reader.
+    holdSnapshot=true;enteredSnapshot=false;board->refreshTrustedScope();
+    until([&]{return enteredSnapshot.load();});
+    CHECK(board->scopeReady()&&count(views)==6&&cards(*ready).empty()&&workers.activeCount()==1);
+    CHECK(drop(*pending,{url(source)}));
+    until([&]{return panel.phase()==P::choosing;});
+    CHECK(list->count()==1&&confirm->isEnabled()&&list->item(0)->text().endsWith("[项目 1]"));
+    holdCopy=true;enteredCopy=false;
+    int pulses=0;QTimer timer;timer.setInterval(5);QObject::connect(&timer,&QTimer::timeout,[&]{++pulses;});
+    timer.start();QTest::mouseClick(confirm,Qt::LeftButton);
+    until([&]{return enteredCopy.load();});
+    CHECK(panel.phase()==P::writing);
+    const int before=pulses;QTest::qWait(90);
+    CHECK(pulses>before+2&&db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops WHERE phase='reserved'")==1);
+    CHECK(count(views)==6&&cards(*pending).contains(QStringLiteral("长材料"))&&cards(*ready).empty());
+    CHECK(pending->mapTo(window,QPoint()).y()==topBefore&&pending->height()==heightBefore);
+    resumeCopy.release();until([&]{return panel.phase()==P::completed;});timer.stop();
+    const auto first=panel.visibleReceipt();CHECK(first&&first->kind==IntakeReceiptKind::copied);
+    CHECK(&board->window()==window&&pending->model()==initialModel&&ready->model()==readyModel);
+    CHECK(count(views)==6&&cards(*pending).size()==5&&cards(*ready)==QStringList{QStringLiteral("长材料")});
+    CHECK(!cards(*pending).contains(QStringLiteral("长材料"))&&cards(*delivered).empty());
+    CHECK(pending->mapTo(window,QPoint()).y()==topBefore&&pending->height()==heightBefore);
+    // Existing right-pane model updates on the same selected project.
+    CHECK(documents->isVisible()&&documents->topLevelItemCount()==1);
+    CHECK(documents->topLevelItem(0)->text(0)==QStringLiteral("长材料(1).docx"));
+    CHECK(db.scalar("SELECT count(*) FROM work_files")==1&&db.scalar("SELECT count(*) FROM file_intake_events")==1);
+    // This actual old memory copy cannot regress the presentation after ACK.
+    // Snapshot hold ignores stop until explicitly released by the test.
+    until([&]{return workers.activeCount()==1;});resumeSnapshot.release();
+    until([&]{return workers.activeCount()==0;});QTest::qWait(30);
+    CHECK(panel.visibleReceipt()&&panel.visibleReceipt()->intakeEventId==first->intakeEventId);
+    CHECK(cards(*ready)==QStringList{QStringLiteral("长材料")}&&!cards(*pending).contains(QStringLiteral("长材料"))&&count(views)==6);
+    CHECK(documents->isVisible()&&documents->topLevelItemCount()==1&&documents->topLevelItem(0)->text(0)==QStringLiteral("长材料(1).docx"));
+    CHECK(db.scalar("SELECT count(*) FROM work_files")==1&&db.scalar("SELECT count(*) FROM file_intake_events")==1);
+    CHECK(drop(*ready,{url(source)}));until([&]{return panel.phase()==P::choosing;});
+    QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::completed;});
+    const auto duplicate=panel.visibleReceipt();
+    CHECK(duplicate&&duplicate->kind==IntakeReceiptKind::duplicate&&duplicate->workFileId==first->workFileId&&
+        duplicate->intakeEventId!=first->intakeEventId);
+    CHECK(cards(*ready).size()==1&&count(views)==6&&documents->topLevelItemCount()==1);
+    CHECK(db.scalar("SELECT count(*) FROM work_files")==1&&db.scalar("SELECT count(*) FROM file_intake_events")==2);
+    // Drop position is not an authorization: drop onto the ready lane, then
+    // cancel explicit same-name resolution. No project is created or moved.
+    CHECK(drop(*ready,{url(same)}));until([&]{return panel.phase()==P::choosing;});
+    CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+    CHECK(!list->item(0)->text().contains("[项目 8]")&&!list->item(1)->text().contains("[项目 8]"));
+    QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);
+    CHECK(db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops")==2&&count(views)==6);
+    CHECK(drop(*ready,{url(same)}));until([&]{return panel.phase()==P::choosing;});choose(*list,3);
+    QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::completed;});
+    CHECK(cards(*pending).count(QStringLiteral("同名材料"))==1&&cards(*ready).count(QStringLiteral("同名材料"))==1);
+    CHECK(db.scalar("SELECT count(*) FROM work_files WHERE project_id=3")==1&&db.scalar("SELECT count(*) FROM work_files WHERE project_id=2")==0);
+    // The selected file's own row is unchanged; a *different* task in the
+    // complete trusted scope changes revision while the picker is open.
+    // Revalidate the full scope before reserving or copying, not only after.
+    CHECK(drop(*pending,{url(incoming/L"未收件.docx")}));until([&]{return panel.phase()==P::choosing;});
+    const auto beforeStale=db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops");
+    db.sql("UPDATE original_site_bindings SET revision='r2' WHERE project_id=2");
+    QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::refused;});
+    CHECK(!panel.visibleReceipt()&&count(views)==6&&db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops")==beforeStale);
+    CHECK(db.scalar("SELECT count(*) FROM work_files WHERE project_id=7")==0);
+    db.sql("UPDATE original_site_bindings SET revision='r1' WHERE project_id=2");
+    // Real commit, but failed readback: no fake board movement/ack. The exact
+    // original request recovers its prior receipt without a second event.
+    const auto lost=incoming/L"待查回执.docx";
+    loseReadback=true;CHECK(drop(*pending,{url(lost)}));until([&]{return panel.phase()==P::choosing;});
+    QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::pending;});
+    CHECK(!panel.visibleReceipt()&&cards(*pending).contains(QStringLiteral("待查回执"))&&
+        db.scalar("SELECT count(*) FROM work_files WHERE project_id=6")==1);
+    const auto lastEvent=db.scalar("SELECT max(id) FROM file_intake_events");
+    const auto callsBeforeRefresh=snapshotCalls.load();
+    board->refreshTrustedScope();QTest::qWait(50);
+    CHECK(panel.phase()==P::pending&&board->scopeReady()&&snapshotCalls.load()==callsBeforeRefresh);
+    CHECK(cards(*pending).contains(QStringLiteral("待查回执"))&&!cards(*ready).contains(QStringLiteral("待查回执")));
+    // A different project's claimed same filename/size metadata is forged
+    // after the real held payload verification, but before board snapshot.
+    const auto uncertain=incoming/L"未收件.docx";
+    const auto uncertainProof=fingerprintOrdinaryWord(uncertain);CHECK(uncertainProof);
+    conflictMode=1;conflictApplied=0;CHECK(drop(*pending,{url(uncertain)}));
+    until([&]{return panel.phase()==P::choosing;});
+    QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::pending;});
+    CHECK(conflictApplied==1&&!panel.visibleReceipt()&&cards(*pending).contains(QStringLiteral("未收件")));
+    CHECK(db.scalar("SELECT count(*) FROM work_files WHERE project_id=7 AND path LIKE '%.forged'")==1);
+    db.sql("UPDATE work_files SET path=substr(path,1,length(path)-7) WHERE project_id=7");
+    const auto otherEvent=db.scalar("SELECT max(id) FROM file_intake_events");
+    CHECK(otherEvent!=lastEvent);
+    // Recover first op while another real commit is still pending. No new
+    // event; other pending material MUST NOT become a ready card through it.
+    CHECK(drop(*pending,{url(lost)}));until([&]{return panel.phase()==P::choosing;});
+    QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::completed;});
+    CHECK(panel.visibleReceipt()&&panel.visibleReceipt()->state==DurableIntakeState::replayed_receipt&&
+        panel.visibleReceipt()->intakeEventId==lastEvent&&cards(*ready).contains(QStringLiteral("待查回执")));
+    CHECK(db.scalar("SELECT max(id) FROM file_intake_events")==otherEvent&&count(views)==5);
+    CHECK(!cards(*pending).contains(QStringLiteral("未收件"))&&!cards(*ready).contains(QStringLiteral("未收件")));
+    // Two more real binding faults: same filename/length but wrong hash, then
+    // wrong file id. They occur in the copied snapshot, not before held-open.
+    auto retryUncertain=[&]{
+        CHECK(drop(*pending,{url(uncertain)}));until([&]{return panel.phase()==P::choosing;});
+        QTest::mouseClick(confirm,Qt::LeftButton);
+    };
+    conflictMode=2;conflictApplied=0;retryUncertain();until([&]{return panel.phase()==P::pending;});
+    CHECK(conflictApplied==2&&!panel.visibleReceipt()&&count(views)==5);
+    const std::string restoreHash="UPDATE work_files SET sha256='"+uncertainProof->sha256+"' WHERE project_id=7";
+    db.sql(restoreHash.c_str());
+    conflictMode=3;conflictApplied=0;retryUncertain();until([&]{return panel.phase()==P::pending;});
+    CHECK(conflictApplied==3&&!panel.visibleReceipt()&&count(views)==5);
+    db.sql("UPDATE work_files SET id=id-100 WHERE project_id=7");
+    CHECK(db.scalar("SELECT max(id) FROM file_intake_events")==otherEvent);
+    // Actual store moved, but presentation rejected. Clearing/changing the
+    // existing search/filter must never reveal the unacknowledged snapshot.
+    int unexpectedModals=0;QTimer modalWatch;modalWatch.setInterval(5);
+    QObject::connect(&modalWatch,&QTimer::timeout,[&]{
+        if(auto* dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget())){
+            ++unexpectedModals;dlg->done(QDialog::Rejected);
+        }
+    });
+    modalWatch.start();denyReloadQuery=true;retryUncertain();until([&]{return panel.phase()==P::pending;});
+    modalWatch.stop();CHECK(unexpectedModals==0);
+    CHECK(!panel.visibleReceipt()&&board->scopeReady()&&count(views)==0);
+    QLineEdit* search=nullptr;
+    for(auto* field:window->findChildren<QLineEdit*>())
+        if(field->accessibleName()==QStringLiteral("搜索项目")){search=field;break;}
+    CHECK(search);
+    search->setText(QStringLiteral("未收件"));QTest::qWait(200);CHECK(count(views)==0&&documents->topLevelItemCount()==0);
+    search->clear();QTest::qWait(200);CHECK(count(views)==0);
+    // Model reset during actual adoption introduces a late ADS after the
+    // worker's held proof. Final same lease verification must reject ACK;
+    // original bytes and the injected named stream are left intact.
+    auto* table=window->findChild<QTableView*>();CHECK(table&&table->model());
+    const auto target=root/"work"/"WB-7"/L"未收件.docx";
+    const auto oldTargetTime=mtime(target);
+    const auto ads=target.wstring()+L":lateBoard";
+    bool injectAds=true,adsCreated=false;
+    const auto adsConnection=QObject::connect(table->model(),&QAbstractItemModel::modelReset,window,[&]{
+        if(!injectAds||table->model()->rowCount()==0)return;
+        injectAds=false;
+        HANDLE stream=CreateFileW(ads.c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                                 nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(stream==INVALID_HANDLE_VALUE)return;
+        DWORD wrote=0;const char data[]="late-after-board";
+        adsCreated=WriteFile(stream,data,sizeof(data)-1,&wrote,nullptr)&&wrote==sizeof(data)-1;
+        CloseHandle(stream);
+    });
+    retryUncertain();until([&]{return panel.phase()==P::pending;});
+    QObject::disconnect(adsConnection);
+    CHECK(adsCreated&&!panel.visibleReceipt()&&count(views)==0&&db.scalar("SELECT max(id) FROM file_intake_events")==otherEvent);
+    {std::ifstream stream(fs::path(ads),std::ios::binary);
+     CHECK(stream&&std::string(std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>())=="late-after-board");}
+    CHECK(fs::file_size(target)==static_cast<std::uintmax_t>(uncertainProof->bytes)&&bytes(target)==bytes(uncertain));
+    until([&]{return workers.activeCount()==0;});QTest::qWait(30);
+    CHECK(DeleteFileW(ads.c_str()));restoreMtime(target,oldTargetTime);
+    retryUncertain();until([&]{return panel.phase()==P::completed;});
+    CHECK(panel.visibleReceipt()&&panel.visibleReceipt()->intakeEventId==otherEvent&&count(views)==6&&
+        cards(*ready).contains(QStringLiteral("未收件"))&&db.scalar("SELECT max(id) FROM file_intake_events")==otherEvent);
+    // Actual copy paused, current trusted identity and independent fixture
+    // marker change. Empty the old model immediately, then new scope only.
+    CHECK(drop(*pending,{url(incoming/L"换号材料.docx")}));until([&]{return panel.phase()==P::choosing;});
+    holdCopy=true;enteredCopy=false;QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return enteredCopy.load();});
+    board->refreshTrustedScope();CHECK(board->scopeReady()&&panel.phase()==P::writing);
+    // Actual read-only project-details dialog enters its nested modal loop
+    // while a different project's real copy is held. The account switch must
+    // immediately close that old-title/notes dialog, not only clear the lanes.
+    openCard(*ready,QStringLiteral("长材料"));
+    auto* detailsAction=window->findChild<QPushButton*>("projectDetailsAction");CHECK(detailsAction&&detailsAction->isVisible());
+    bool modalSeen=false,modalClosed=false,oldUiCleared=false,switchOk=false;
+    QTimer::singleShot(30,window,[&]{
+        auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        auto* notes=dialog?dialog->findChild<QPlainTextEdit*>("projectDetailsNotes"):nullptr;
+        modalSeen=dialog&&notes&&notes->isReadOnly()&&notes->toPlainText()=="anonymous old account notes";
+        try {
+            db.sql("UPDATE wb_cpp_intake_fixture_scope SET account='fixture-other',generation=2,serial=8");
+            trusted=other(2,8);board->refreshTrustedScope();
+            oldUiCleared=!board->scopeReady()&&count(views)==0&&documents->topLevelItemCount()==0&&!panel.visibleReceipt();
+            modalClosed=dialog&&!dialog->isVisible();
+            switchOk=true;
+        } catch(...) {}
+        if(dialog&&dialog->isVisible())dialog->done(QDialog::Rejected); // failure cannot wedge the test modal
+    });
+    QTest::mouseClick(detailsAction,Qt::LeftButton);
+    CHECK(modalSeen&&modalClosed&&oldUiCleared&&switchOk);
+    until([&]{return board->scopeReady();});
+    CHECK(count(views)==2&&cards(*pending).contains(QStringLiteral("外部项目"))&&cards(*ready).empty());
+    resumeCopy.release();until([&]{return panel.phase()==P::pending;});
+    CHECK(!panel.visibleReceipt()&&count(views)==2&&db.scalar("SELECT count(*) FROM work_files WHERE project_id=5")==0);
+    // Hold a real ProjectStore snapshot copy, supersede it with several newer
+    // complete scope observations. At most current + latest request, never
+    // launch a pile of cancelled workers, never restore an older scope.
+    until([&]{return workers.activeCount()==0;});
+    const auto callsBefore=snapshotCalls.load();
+    holdSnapshot=true;enteredSnapshot=false;
+    db.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=9");trusted=other(2,9);board->refreshTrustedScope();
+    until([&]{return enteredSnapshot.load();});
+    for(int serial=10;serial<=14;++serial) {
+        const std::string update="UPDATE wb_cpp_intake_fixture_scope SET serial="+std::to_string(serial);
+        db.sql(update.c_str());trusted=other(2,serial);board->refreshTrustedScope();
+        CHECK(!board->scopeReady()&&count(views)==0&&workers.activeCount()==1);
+    }
+    CHECK(snapshotCalls.load()==callsBefore+1);
+    resumeSnapshot.release();until([&]{return board->scopeReady();});
+    CHECK(count(views)==2&&snapshotCalls.load()==callsBefore+2);
+    until([&]{return workers.activeCount()==0;});
+    // Revocation during another real private snapshot. The held worker cannot
+    // restore the just-revoked board, and an old generation cannot relogin.
+    holdSnapshot=true;enteredSnapshot=false;board->refreshTrustedScope();
+    until([&]{return enteredSnapshot.load();});
+    trusted.reset();board->refreshTrustedScope();
+    CHECK(count(views)==0&&!board->scopeReady()&&!drop(*pending,{url(source)}));
+    resumeSnapshot.release();until([&]{return workers.activeCount()==0;});
+    CHECK(count(views)==0&&!board->scopeReady());
+    trusted=other(2,14);board->refreshTrustedScope();CHECK(count(views)==0&&!board->scopeReady());
+    db.sql("UPDATE wb_cpp_intake_fixture_scope SET generation=3,serial=15");
+    trusted=other(3,15);std::swap(trusted->tasks.at(0).projectId,trusted->tasks.at(1).projectId);
+    board->refreshTrustedScope();until([&]{return workers.activeCount()==0;});
+    CHECK(count(views)==0&&!board->scopeReady()&&!drop(*pending,{url(source)}));
+    // Force a genuine synchronous modelReset callback to change authority
+    // DURING scope snapshot adoption. No recursive model reset/old scope
+    // restoration. Only the newest generation can subsequently be installed.
+    int depth=0,maxDepth=0;bool reentryArmed=true,reentered=false,reentryOk=false;
+    const auto beginReset=QObject::connect(table->model(),&QAbstractItemModel::modelAboutToBeReset,window,[&]{
+        ++depth;maxDepth=std::max(maxDepth,depth);
+    });
+    const auto endReset=QObject::connect(table->model(),&QAbstractItemModel::modelReset,window,[&]{
+        if(reentryArmed&&table->model()->rowCount()>0){
+            reentryArmed=false;reentered=true;
+            try{
+                db.sql("UPDATE wb_cpp_intake_fixture_scope SET generation=5,serial=17");
+                trusted=other(5,17);board->refreshTrustedScope();
+                reentryOk=!board->scopeReady()&&!window->isVisible();
+            }catch(...){}
+        }
+        --depth;
+    });
+    db.sql("UPDATE wb_cpp_intake_fixture_scope SET generation=4,serial=16");
+    trusted=other(4,16);board->refreshTrustedScope();until([&]{return reentered&&board->scopeReady()&&window->isVisible();});
+    QObject::disconnect(beginReset);QObject::disconnect(endReset);
+    CHECK(reentryOk&&depth==0&&maxDepth==1&&count(views)==2);
+    until([&]{return workers.activeCount()==0;});
+    // Separate direct-reentry path. Existing search timer invokes normal
+    // PrototypeWindow::reload, not adapter install. Scope changes inside that
+    // modelReset; native hook explicitly reports busyRendering. It must hide
+    // and disable before returning, then actually clear before new worker runs.
+    bool searchResetArmed=true,ordinaryResetSeen=false,ordinaryHidden=false;
+    depth=0;maxDepth=0;
+    const auto ordinaryBegin=QObject::connect(table->model(),&QAbstractItemModel::modelAboutToBeReset,window,[&]{
+        ++depth;maxDepth=std::max(maxDepth,depth);
+    });
+    const auto ordinaryEnd=QObject::connect(table->model(),&QAbstractItemModel::modelReset,window,[&]{
+        if(searchResetArmed&&table->model()->rowCount()==1) {
+            searchResetArmed=false;ordinaryResetSeen=true;
+            try{
+                db.sql("UPDATE wb_cpp_intake_fixture_scope SET account='fixture-material',generation=6,serial=18");
+                trusted=material(6,18);board->refreshTrustedScope();
+                ordinaryHidden=!board->scopeReady()&&!window->isVisible()&&!window->isEnabled();
+            }catch(...){}
+        }
+        --depth;
+    });
+    holdSnapshot=true;enteredSnapshot=false;
+    search->setText(QStringLiteral("外部项目")); // real existing search timer
+    until([&]{return ordinaryResetSeen&&enteredSnapshot.load();});
+    CHECK(ordinaryHidden&&depth==0&&maxDepth==1&&!board->scopeReady());
+    CHECK(count(views)==0&&documents->topLevelItemCount()==0&&!panel.visibleReceipt());
+    CHECK(!drop(*pending,{url(source)}));search->clear();QTest::qWait(200);CHECK(count(views)==0);
+    resumeSnapshot.release();until([&]{return board->scopeReady();});
+    QObject::disconnect(ordinaryBegin);QObject::disconnect(ordinaryEnd);
+    CHECK(depth==0&&maxDepth==1&&window->isEnabled()&&window->isVisible()&&count(views)==5);
+    CHECK(cards(*ready).contains(QStringLiteral("长材料"))&&!cards(*pending).contains(QStringLiteral("外部项目")));
+    CHECK(!cards(*pending).contains(QStringLiteral("换号材料"))&&!cards(*ready).contains(QStringLiteral("换号材料")));
+    // The original generic board may retain local rows. New snapshot cannot
+    // expose the local/archived fallback even when search is changed.
+    db.sql("INSERT INTO projects(id,message_id,batch_id,name) VALUES(9,1,1,'anonymous-local-not-authorized')");
+    db.sql("UPDATE wb_cpp_intake_fixture_scope SET account='fixture-other',generation=7,serial=19");
+    trusted=other(7,19);board->refreshTrustedScope();until([&]{return workers.activeCount()==0;});
+    CHECK(count(views)==0&&!board->scopeReady()&&!panel.visibleReceipt());
+    search->setText("anonymous-local");QTest::qWait(200);
+    CHECK(count(views)==0&&documents->topLevelItemCount()==0);
+    CHECK(db.scalar("SELECT count(*) FROM file_intake_events")==5&&db.scalar("SELECT count(*) FROM work_files")==4);
+    CHECK(db.scalar("SELECT count(*) FROM delivery_events")==0&&db.scalar("SELECT count(*) FROM original_site_deliveries")==0);
+    CHECK(db.scalar("SELECT count(*) FROM projects")==9); // 8 original + 1 deliberate local-leak fault
+    // The wrapper can be destroyed while an actual private snapshot is held.
+    // No GUI close waits for it; explicit app-level drain after release.
+    holdSnapshot=true;enteredSnapshot=false;
+    db.sql("UPDATE wb_cpp_intake_fixture_scope SET generation=8,serial=20");
+    trusted=other(8,20);board->refreshTrustedScope();until([&]{return enteredSnapshot.load();});
+    QElapsedTimer closeTime;closeTime.start();board.reset();
+    CHECK(closeTime.elapsed()<5000&&workers.activeCount()>0);
+    resumeSnapshot.release();workers.drain();
+    std::cout<<"same actual native board viewport: copy, duplicate, explicit ambiguity, lost receipt, scope revoke/swap and local exclusion passed\n";
+    return 0;
+} catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

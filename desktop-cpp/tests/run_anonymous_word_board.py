@@ -1,0 +1,95 @@
+"""Only the same actual native board in a disposable exact-schema fixture."""
+import contextlib
+import hashlib
+import os
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from zipfile import ZipFile, ZIP_STORED
+
+HERE=pathlib.Path(__file__).resolve().parent
+# Review directory can point at the exact same frozen fixture SQL without
+# copying the source tree. The committed native runner uses only HERE.
+SCHEMAS=HERE if (HERE/"native_intake_python_5c4e2897.sql").is_file() else HERE.parents[2]/"desktop-cpp/tests"
+if not __debug__:
+    raise RuntimeError("Optimized Python would skip fixture assertions")
+if len(sys.argv)!=2:
+    raise SystemExit("Usage: run_anonymous_word_board.py <native-exe> OR --fixture-only")
+exe=None if sys.argv[1]=="--fixture-only" else pathlib.Path(sys.argv[1]).resolve(strict=True)
+with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.cwd()) as folder:
+    root=pathlib.Path(folder).resolve()
+    incoming=root/"incoming";incoming.mkdir()
+    work=root/"work";work.mkdir()
+    (root/"settings").mkdir()
+    (incoming/"folder.docx").mkdir()
+    (incoming/"unsupported.zip").write_bytes(b"unsupported")
+    titles={1:"长材料",2:"同名材料",3:"同名材料",4:"外部项目",5:"换号材料",6:"待查回执",7:"未收件",8:"同名材料"}
+    sources={}
+    for title in dict.fromkeys(titles.values()):
+        src=incoming/(("长材料(1)" if title=="长材料" else title)+".docx")
+        text="Anonymous Word material "*(12000 if title in ("长材料","换号材料") else 10)
+        with ZipFile(src,"w",ZIP_STORED) as doc:
+            doc.writestr("[Content_Types].xml",'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>''')
+            doc.writestr("_rels/.rels",'''<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>''')
+            doc.writestr("word/document.xml",f'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>''')
+        sources[src.name]=(hashlib.sha256(src.read_bytes()).hexdigest(),src.stat().st_size,src.stat().st_mtime_ns)
+    dbfile=root/"fixture.sqlite"
+    schema=("native_intake_python_5c4e2897.sql","native_intake_fixture_journal.sql")
+    with contextlib.closing(sqlite3.connect(dbfile)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for filename in schema:
+            db.executescript((SCHEMAS/filename).read_text(encoding="utf-8"))
+        db.execute("INSERT INTO batches(id,name) VALUES(1,'anonymous native same board')")
+        db.execute("INSERT INTO messages(id,batch_id,raw_text) VALUES(1,1,'anonymous native same board')")
+        for n,title in titles.items():
+            directory=work/f"WB-{n}";directory.mkdir()
+            db.execute("INSERT INTO projects(id,message_id,batch_id,name) VALUES(?,1,1,?)",(n,title))
+            db.execute("INSERT INTO project_workspaces VALUES(?,?,?,1)",(n,str(directory),str(work)))
+            db.execute("""INSERT INTO original_site_bindings(account_username,task_id,project_id,title,revision,stage)
+                VALUES(?,?,?,?,'r1','待制作')""",("fixture-other" if n in (4,8) else "fixture-material",f"task-{n}",n,title))
+        db.execute("INSERT INTO project_details(project_id,notes) VALUES(1,'anonymous old account notes')")
+        db.execute("INSERT INTO wb_cpp_intake_fixture_scope VALUES(1,'anonymous-copy-redrop-v2',?,'fixture-material',1,7,1)",(str(root),))
+        db.commit()
+        assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    if exe is None:
+        print("native same-board exact-schema fixture creation only, not Qt execution")
+    else:
+        env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"
+        subprocess.run([str(exe)],cwd=root,env=env,check=True,timeout=135)
+        with contextlib.closing(sqlite3.connect(dbfile)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            files=db.execute("SELECT id,project_id,filename,size,sha256,source_path,path,mtime_ns FROM work_files ORDER BY id").fetchall()
+            assert [f[:3] for f in files]==[(1,1,"长材料(1).docx"),(2,3,"同名材料.docx"),(3,6,"待查回执.docx"),(4,7,"未收件.docx")]
+            for _,pid,name,size,sha,original,target,mtime in files:
+                src=incoming/name;dst=work/f"WB-{pid}"/name
+                assert str(src)==original and str(dst)==target
+                assert src.read_bytes()==dst.read_bytes()
+                assert sources[name]==(sha,size,mtime)
+                assert dst.stat().st_mtime_ns==mtime
+            assert db.execute("SELECT status,project_id,work_file_id,manual FROM file_intake_events ORDER BY id").fetchall()==[
+                ("copied",1,1,1),("duplicate",1,1,1),("copied",3,2,1),("copied",6,3,1),("copied",7,4,1)]
+            assert db.execute("SELECT project_id,kind,phase,file_id,event_id FROM wb_cpp_ordinary_intake_ops WHERE phase='committed' ORDER BY event_id").fetchall()==[
+                (1,"copied","committed",1,1),(1,"duplicate","committed",1,2),(3,"copied","committed",2,3),(6,"copied","committed",3,4),(7,"copied","committed",4,5)]
+            assert db.execute("SELECT project_id,phase FROM wb_cpp_ordinary_intake_ops WHERE phase!='committed'").fetchall()==[(5,"reserved")]
+            assert db.execute("SELECT id FROM projects WHERE status='待交付' ORDER BY id").fetchall()==[(1,),(3,),(6,),(7,)]
+            assert db.execute("SELECT count(*) FROM projects").fetchone()==(9,) # one explicit read-isolation fault
+            assert db.execute("SELECT account,generation,serial FROM wb_cpp_intake_fixture_scope").fetchall()==[("fixture-other",8,20)]
+            for table in ("delivery_events","original_site_deliveries","document_version_commits","zips"):
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone()==(0,)
+            for n in (2,4,5,8):assert not list((work/f"WB-{n}").iterdir())
+            assert not list(work.rglob("~$workbox-intake-*.partial"))
+        for filename,proof in sources.items():
+            source=incoming/filename
+            assert (hashlib.sha256(source.read_bytes()).hexdigest(),source.stat().st_size,source.stat().st_mtime_ns)==proof
+        print("actual native board + durable SQL/physical material fixture verified; zero site delivery writes")

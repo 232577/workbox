@@ -159,21 +159,14 @@ std::string evidenceKey(const OrdinaryStageIntent& i)
 // The marker is a fixture-only authorization gate, not a production ACL.
 // Refuse other DBs even if they happen to have compatible business tables.
 // Root and exact workspace registration must match inside each write transaction.
-bool fresh(sqlite3* db, const AnonymousIntakeChoice& c, const OrdinaryStageRequest& r, const Paths& p)
+// Scope/registration facts shared by the writer's existing real-path
+// gate and the anonymous test-only readback of a private SQLite copy.
+// No snapshot source can authorize intakeImpl or any mutation.
+bool registeredFixtureFacts(sqlite3* db,const AnonymousIntakeChoice& c,const OrdinaryStageRequest& r,
+    const Paths& p,const fs::path& root)
 {
-    if (sqlite3_get_autocommit(db)) return false;
-    fs::path root;
-    {
-        Query q(db, R"sql(SELECT root FROM wb_cpp_intake_fixture_scope
-            WHERE singleton=1 AND kind='anonymous-copy-redrop-v2' AND account=? COLLATE BINARY
-              AND generation=? AND serial=? AND complete=1)sql");
-        if (!q.bind(c.account,c.sessionGeneration,c.observationSerial).row()) return false;
-        root=fromUtf8(q.text(0));
-    }
-    const char* dbPath=sqlite3_db_filename(db,"main");
-    if (!dbPath || !root.is_absolute() || root!=root.lexically_normal() ||
+    if (!root.is_absolute() || root!=root.lexically_normal() ||
         !utf8(root.filename()).starts_with("cpp-intake-fixture-") ||
-        fromUtf8(dbPath)!=root/"fixture.sqlite" ||
         (r.source.parent_path()!=root/"incoming" && r.source.parent_path()!=root/"incoming-redrop" &&
          r.source.parent_path()!=root/"incoming-conflict") ||
         r.directory!=root/"work"/fromUtf8("WB-"+std::to_string(c.projectId))) return false;
@@ -220,6 +213,21 @@ WHERE p.id=? AND p.name=? COLLATE BINARY AND w.path=? COLLATE BINARY AND w.group
   AND NOT EXISTS(SELECT 1 FROM workflow_settings WHERE key='working_copy_release_enabled' AND value!='false')
 )sql");
     return q.bind(c.projectId,c.title,p.workspace,utf8(root/"work"),c.account,c.task,c.revision,c.remoteRound).row();
+}
+bool fresh(sqlite3* db, const AnonymousIntakeChoice& c, const OrdinaryStageRequest& r, const Paths& p)
+{
+    if (sqlite3_get_autocommit(db)) return false;
+    fs::path root;
+    {
+        Query q(db, R"sql(SELECT root FROM wb_cpp_intake_fixture_scope
+            WHERE singleton=1 AND kind='anonymous-copy-redrop-v2' AND account=? COLLATE BINARY
+              AND generation=? AND serial=? AND complete=1)sql");
+        if (!q.bind(c.account,c.sessionGeneration,c.observationSerial).row()) return false;
+        root=fromUtf8(q.text(0));
+    }
+    const char* dbPath=sqlite3_db_filename(db,"main");
+    if (!dbPath || fromUtf8(dbPath)!=root/"fixture.sqlite")return false;
+    return registeredFixtureFacts(db,c,r,p,root);
 }
 constexpr auto basis="explicit existing project (anonymous native fixture)";
 
@@ -616,4 +624,61 @@ std::optional<VerifiedOrdinaryWord> retainAnonymousWordReceiptPayload(
         return std::optional<VerifiedOrdinaryWord>{std::move(held)};
     }catch(...){return std::nullopt;}
 }
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+bool verifyAnonymousWordReceiptSnapshot(sqlite3* db,const fs::path& fixtureOrigin,
+    const AnonymousIntakeChoice& c,const OrdinaryStageRequest& input,const DurableIntakeReceipt& expected,
+    const OrdinarySourceFingerprint& proof) try {
+    if(!db||!sqlite3_get_autocommit(db)||
+       (expected.state!=State::committed&&expected.state!=State::replayed_receipt)||
+       expected.kind==IntakeReceiptKind::none)return false;
+    const auto* filename=sqlite3_db_filename(db,"main");
+    if(!filename||*filename||sqlite3_db_readonly(db,"main")!=0)return false; // private :memory: copy only
+    for(auto* q=sqlite3_next_stmt(db,nullptr);q;q=sqlite3_next_stmt(db,q))
+        if(sqlite3_stmt_busy(q))return false;
+    { Query version(db,"PRAGMA user_version"), fk(db,"PRAGMA foreign_keys"), databases(db,"PRAGMA database_list");
+      if(!version.row()||version.number(0)!=1||!fk.row()||fk.number(0)!=1||
+         !databases.row()||databases.text(1)!="main"||databases.row())return false; }
+    OrdinaryStageRequest r=input;r.source.make_preferred();r.directory.make_preferred();
+    if(!suitable(c,r)||!r.approvedSource)return false;
+    const auto p=paths(c,r);
+    Transaction snapshot(db,false);
+    fs::path root;
+    { Query marker(db,R"sql(SELECT root FROM wb_cpp_intake_fixture_scope
+         WHERE singleton=1 AND kind='anonymous-copy-redrop-v2' AND account=? COLLATE BINARY
+           AND generation=? AND serial=? AND complete=1)sql");
+      if(!marker.bind(c.account,c.sessionGeneration,c.observationSerial).row())return false;
+      root=fromUtf8(marker.text(0));if(marker.row())return false; }
+    if(fixtureOrigin!=root/"fixture.sqlite"||!registeredFixtureFacts(db,c,r,p,root))return false;
+    const auto actual=readReceipt(db,c,r,p,State::replayed_receipt);
+    const auto slot=selectSlot(db,c,r,p);
+    if(actual.state!=State::replayed_receipt||actual.kind!=expected.kind||
+       actual.workFileId!=expected.workFileId||actual.intakeEventId!=expected.intakeEventId||
+       !slot||!slot->duplicate||slot->fileId!=expected.workFileId||
+       proof.bytes!=r.bytes||proof.sha256!=r.sha256||proof.mtimeNs!=slot->mtimeNs||
+       identityKey(proof.identity)!=slot->payloadId||identityKey(proof.directoryIdentity)!=slot->directoryId)
+        return false;
+    // This specific op's immutable evidence, not only its copied anchor.
+    // A duplicate is an independent event referencing the exact copied file.
+    Query evidence(db,"SELECT evidence,mtime_ns FROM wb_cpp_ordinary_intake_ops WHERE op_id=?");
+    if(!evidence.bind(r.operationId).row())return false;
+    const auto encoded=evidence.text(0);
+    if(evidence.number(1)!=proof.mtimeNs||evidence.row())return false;
+    const auto& source=*r.approvedSource;
+    if(actual.kind==IntakeReceiptKind::copied) {
+        const auto fields=decodeFields(encoded,10);
+        if(encoded!=slot->originalEvidence||!fields||
+           (*fields)[4]!=identityKey(source.identity)||source.mtimeNs!=proof.mtimeNs)return false;
+    } else if(actual.kind==IntakeReceiptKind::duplicate) {
+        const auto fields=decodeFields(encoded,12);
+        if(!fields||(*fields)[0]!="duplicate"||(*fields)[1]!=r.operationId||
+           (*fields)[2]!=slot->anchorOp||(*fields)[3]!=p.source||(*fields)[4]!=p.final||
+           (*fields)[5]!=identityKey(source.identity)||(*fields)[6]!=slot->directoryId||
+           (*fields)[7]!=slot->payloadId||(*fields)[8]!=std::to_string(r.bytes)||
+           (*fields)[9]!=r.sha256||(*fields)[10]!=std::to_string(source.mtimeNs)||
+           (*fields)[11]!=std::to_string(proof.mtimeNs))return false;
+    } else return false;
+    snapshot.commit();
+    return true;
+} catch(...) {return false;}
+#endif
 } // namespace workbox::prototype

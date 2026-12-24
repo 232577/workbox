@@ -1,6 +1,9 @@
 #pragma once
 
 #include "zip_source_integrity.hpp"
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+#include "durable_ordinary_intake.hpp"
+#endif
 
 #include <array>
 #include <cstdint>
@@ -246,6 +249,13 @@ public:
         const FrozenProjectExportSelection& selection, const SiteBoardScope& current) const;
     explicit ProjectStore(const std::filesystem::path& source);
     bool canEdit() const noexcept { return editable_; }
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    bool verifiesAnonymousWordReceipt(const AnonymousIntakeChoice&,const OrdinaryStageRequest&,
+        const DurableIntakeReceipt&,const OrdinarySourceFingerprint&) const;
+    // Failure injection only: deny actual SQLite reads of projects in the
+    // private fixture copy; no source writes. Causes real reload exception.
+    void denyAnonymousBoardProjectReadForTest();
+#endif
     ProjectDetails readProjectDetails(std::int64_t id) const;
     void updateProjectDetails(std::int64_t id, const ProjectDetails& details);
     // Persisted Python completion evidence only. No local delivery or site write.
@@ -346,6 +356,9 @@ private:
         void operator()(sqlite3* connection) const noexcept;
     };
     std::unique_ptr<sqlite3, CloseDatabase> connection_;
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    std::filesystem::path anonymousFixtureOrigin_;
+#endif
     bool editable_ = false;
     bool originalSiteBatchColumns_ = false;
     std::unordered_map<std::int64_t, OriginalSiteBinding> originalSiteBindings_;

@@ -27,6 +27,12 @@ namespace workbox::prototype {
 #ifdef WORKBOX_ANON_QT_DROP_TEST
 bool anonymousQtDropTestLoseReadback() noexcept;
 #endif
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+// Actual fixture-only mutation seam between held-target and memory-snapshot
+// readback. Test creates real conflicting SQLite registration facts.
+void anonymousWordBoardTestBeforeSnapshot(std::int64_t project) noexcept;
+void anonymousWordBoardTestSnapshotRead(std::stop_token) noexcept;
+#endif
 namespace {
 namespace fs=std::filesystem;
 
@@ -143,7 +149,9 @@ bool sameReview(const Review& a,const Review& b) {
         a.candidates.size()==b.candidates.size() &&
         std::equal(a.candidates.begin(),a.candidates.end(),b.candidates.begin(),sameChoice);
 }
-Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& source,std::stop_token stop) try {
+bool completeBoardSnapshot(const ProjectStore&,const AnonymousDropScope&);
+Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& source,
+              std::stop_token stop,bool requireCompleteBoard=false) try {
     if(stop.stop_requested()) return {};
     { Db marker(root,false); if(!marker.marker(root,s)) return {}; }
     // Read only basic attributes here. The actual fingerprint and receipt
@@ -158,6 +166,7 @@ Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& s
     const auto names=spellings(source); std::vector<std::string_view> views;
     for(const auto& n:names)views.push_back(n);
     ProjectStore store(root/"fixture.sqlite");
+    if(requireCompleteBoard && !completeBoardSnapshot(store,s))return {};
     auto projected=store.projectIntakeReview(packet.scope,
         static_cast<std::uint64_t>(s.tasks.front().sessionGeneration),packet.observed,views);
     if (!projected || stop.stop_requested()) return {};
@@ -180,8 +189,52 @@ Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& s
         result.source=fingerprintOrdinaryWord(source,stop);
         if(!result.source || stop.stop_requested())return {};
     }
+    if(requireCompleteBoard && !validAnonymousWordFixture(root,s))return {};
     return result;
 } catch(...) { return {}; }
+
+// Validate every card against the *same* worker-owned SQLite snapshot. The
+// legacy board intentionally includes local/unbound projects in some scopes;
+// they are not safe to expose as an authenticated-only intake board.
+bool completeBoardSnapshot(const ProjectStore& snapshot,const AnonymousDropScope& s) {
+    const PacketViews packet(s);
+    std::set<std::int64_t> proven;
+    std::vector<std::string_view> names;
+    const auto verify=[&](){
+        const auto projection=snapshot.projectIntakeReview(packet.scope,
+            s.tasks.front().sessionGeneration,packet.observed,names);
+        if(!projection || projection->bindings.size()!=projection->visible.size())return false;
+        for(std::size_t index=0;index<projection->bindings.size();++index) {
+            const auto& b=projection->bindings[index];
+            if(b.id!=projection->visible[index])return false;
+            const auto match=std::find_if(s.tasks.begin(),s.tasks.end(),[&](const auto& t){return t.projectId==b.id.projectId;});
+            if(match==s.tasks.end())return false;
+            const AnonymousIntakeChoice actual{b.id.projectId,b.account,b.task,b.title,b.revision,
+                s.tasks.front().sessionGeneration,s.tasks.front().observationSerial,b.remoteRound,b.id.localReworkRound};
+            if(!sameChoice(*match,actual))return false;
+            proven.insert(b.id.projectId);
+        }
+        return true;
+    };
+    for(const auto& t:s.tasks) {
+        if(std::find(names.begin(),names.end(),t.title)==names.end())names.push_back(t.title);
+        if(names.size()==16){if(!verify())return false;names.clear();}
+    }
+    if(!names.empty()&&!verify())return false;
+    if(proven.size()!=s.tasks.size())return false;
+    const auto rows=snapshot.listProjects({},std::nullopt,false,std::nullopt,&packet.scope);
+    if(rows.projects.size()!=s.tasks.size() ||
+       !snapshot.listProjects({},std::nullopt,true,std::nullopt,&packet.scope).projects.empty())return false;
+    std::set<std::int64_t> seen;
+    for(const auto& row:rows.projects){
+        const auto found=std::find_if(s.tasks.begin(),s.tasks.end(),[&](const auto& c){return c.projectId==row.id;});
+        const auto& binding=row.originalSiteBinding;
+        if(found==s.tasks.end() || !seen.insert(row.id).second || row.name!=found->title ||
+           !binding || binding->accountUsername!=found->account || binding->taskId!=found->task ||
+           binding->workspaceRegistered!=true)return false;
+    }
+    return true;
+}
 
 struct Work {
     DurableIntakeReceipt receipt{};
@@ -191,9 +244,10 @@ struct Work {
     // Hold actual registered target through board validation and completion
     // delivery; do not retain a default-stream lease in the UI indefinitely.
     std::shared_ptr<VerifiedOrdinaryWord> heldPayload;
+    std::unique_ptr<ProjectStore> verifiedBoard;
 };
 void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,const AnonymousIntakeChoice& selected,
-               std::stop_token stop)
+               std::stop_token stop,bool requireCompleteBoard)
 {
     if(!result.request || (result.receipt.state!=DurableIntakeState::committed &&
         result.receipt.state!=DurableIntakeState::replayed_receipt))return;
@@ -212,14 +266,25 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
     result.payloadVerified=result.heldPayload->matches(*proof);
     if(!result.payloadVerified || stop.stop_requested())return;
     { Db marker(root,false); if(!marker.marker(root,s))return; }
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    if(requireCompleteBoard)anonymousWordBoardTestBeforeSnapshot(selected.projectId);
+#endif
     const PacketViews packet(s);
-    ProjectStore board(root/"fixture.sqlite");
-    const auto rows=board.listProjects({},std::nullopt,false,std::nullopt,&packet.scope);
+    auto board=requireCompleteBoard?readAnonymousWordBoardSnapshot(root,s,stop):
+        std::make_unique<ProjectStore>(root/"fixture.sqlite");
+    if(!board)return;
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    if(requireCompleteBoard && !board->verifiesAnonymousWordReceipt(
+        selected,*result.request,result.receipt,*proof))return;
+#else
+    if(requireCompleteBoard)return; // no same-board fixture hook in old independent target
+#endif
+    const auto rows=board->listProjects({},std::nullopt,false,std::nullopt,&packet.scope);
     const auto found=std::find_if(rows.projects.begin(),rows.projects.end(),[&](const auto& p){
         return p.id==selected.projectId && p.status==Status::ready;
     });
     if(found==rows.projects.end())return;
-    const auto materials=board.listRegisteredMaterials(selected.projectId);
+    const auto materials=board->listRegisteredMaterials(selected.projectId);
     result.materialCount=materials.files.size();
     result.boardReadBack=!materials.incomplete && !materials.unavailable &&
         materials.files.size()==1 && !materials.files.front().zipArchive &&
@@ -227,13 +292,14 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
         materials.files.front().bytes==result.request->bytes;
     result.payloadVerified=result.heldPayload->matches(*proof);
     result.boardReadBack=result.boardReadBack && result.payloadVerified && !stop.stop_requested();
+    if(result.boardReadBack)result.verifiedBoard=std::move(board);
 }
 
 Work receive(const fs::path& root,const AnonymousDropScope& s,const fs::path& src,
-             const AnonymousIntakeChoice& selected,const Review& approved,const std::string& op,std::stop_token stop) {
+             const AnonymousIntakeChoice& selected,const Review& approved,const std::string& op,std::stop_token stop,bool requireCompleteBoard) {
     Work result;
     try {
-        const auto fresh=review(root,s,src,stop);
+        const auto fresh=review(root,s,src,stop,requireCompleteBoard);
         if(stop.stop_requested())return result;
         if(!sameReview(approved,fresh) || !std::any_of(fresh.candidates.begin(),fresh.candidates.end(),
             [&](const auto& c){return sameChoice(c,selected);})) {
@@ -253,17 +319,17 @@ Work receive(const fs::path& root,const AnonymousDropScope& s,const fs::path& sr
         if(result.receipt.state==DurableIntakeState::committed && anonymousQtDropTestLoseReadback())
             return result;
 #endif
-        readBoard(result,root,s,selected,stop);
+        readBoard(result,root,s,selected,stop,requireCompleteBoard);
     } catch(...) {}
     return result;
 }
 Work queryExisting(const fs::path& root,const AnonymousDropWorkers::Pending& old,
-                   const fs::path& source,const Review& approved,std::stop_token stop)
+                   const fs::path& source,const Review& approved,std::stop_token stop,bool requireCompleteBoard)
 {
     Work result;result.request=old.request;
     try {
         if(stop.stop_requested())return result;
-        const auto fresh=review(root,old.scope,source,stop);
+        const auto fresh=review(root,old.scope,source,stop,requireCompleteBoard);
         if(stop.stop_requested())return result;
         if(source!=old.request.source || approved.source!=old.request.approvedSource || !sameReview(approved,fresh)) {
             result.reviewChanged=true;return result;
@@ -273,11 +339,28 @@ Work queryExisting(const fs::path& root,const AnonymousDropWorkers::Pending& old
             if(stop.stop_requested()||!db.marker(root,old.scope))return result;
             result.receipt=lookupAnonymousRegisteredWord(db.db,old.selected,old.request);
         }
-        readBoard(result,root,old.scope,old.selected,stop);
+        readBoard(result,root,old.scope,old.selected,stop,requireCompleteBoard);
     } catch(...) {}
     return result;
 }
 }
+
+bool sameAnonymousDropScope(const AnonymousDropScope& a,const AnonymousDropScope& b){return samePacket(a,b);}
+bool validAnonymousDropScope(const AnonymousDropScope& s){return validPacket(s);}
+bool validAnonymousWordFixture(const fs::path& root,const AnonymousDropScope& s) try {
+    const Db db(root,false);return db.marker(root,s);
+} catch(...) {return false;}
+std::unique_ptr<ProjectStore> readAnonymousWordBoardSnapshot(
+    const fs::path& root,const AnonymousDropScope& s,std::stop_token stop) try {
+    if(stop.stop_requested()||!validAnonymousWordFixture(root,s))return {};
+    auto snapshot=std::make_unique<ProjectStore>(root/"fixture.sqlite");
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    anonymousWordBoardTestSnapshotRead(stop);
+#endif
+    if(stop.stop_requested()||!completeBoardSnapshot(*snapshot,s)||
+       !validAnonymousWordFixture(root,s)||stop.stop_requested())return {};
+    return snapshot;
+} catch(...) {return {};}
 
 AnonymousDropWorkers::~AnonymousDropWorkers(){drain();}
 bool AnonymousDropWorkers::hasActive(std::int64_t projectId) const noexcept {
@@ -329,8 +412,10 @@ void AnonymousDropWorkers::drain()
     active_.clear();
 }
 
-AnonymousWordDropWidget::AnonymousWordDropWidget(fs::path root,ScopeProvider provider,AnonymousDropWorkers& workers,QWidget* parent)
-    : QWidget(parent),root_(std::move(root)),provider_(std::move(provider)),workers_(workers) {
+AnonymousWordDropWidget::AnonymousWordDropWidget(fs::path root,ScopeProvider provider,AnonymousDropWorkers& workers,
+    QWidget* parent,BoardAdopter boardAdopter,BoardInvalidator boardInvalidator)
+    : QWidget(parent),root_(std::move(root)),provider_(std::move(provider)),boardAdopter_(std::move(boardAdopter)),
+      boardInvalidator_(std::move(boardInvalidator)),workers_(workers) {
     root_.make_preferred();
     setAcceptDrops(true);
     auto* layout=new QVBoxLayout(this);
@@ -384,12 +469,17 @@ std::optional<fs::path> AnonymousWordDropWidget::sourceForMime(const QMimeData* 
         return std::nullopt;
     return p;
 }
+bool AnonymousWordDropWidget::acceptsDrop(const QMimeData* mime,Qt::DropActions actions) const {
+    return !busy() && currentScope().has_value() && sourceForMime(mime,actions).has_value();
+}
 void AnonymousWordDropWidget::dragEnterEvent(QDragEnterEvent* event) {
-    if(!busy() && sourceForMime(event->mimeData(),event->possibleActions())) {
+    if(acceptsDrop(event->mimeData(),event->possibleActions())) {
         event->setDropAction(Qt::CopyAction);event->accept();
     } else event->ignore();
 }
-void AnonymousWordDropWidget::dropEvent(QDropEvent* event) {
+void AnonymousWordDropWidget::dropEvent(QDropEvent* event) {receiveDrop(*event);}
+void AnonymousWordDropWidget::receiveDrop(QDropEvent& incoming) {
+    auto* event=&incoming;
     if (busy()) { event->ignore(); return; }
     const auto src=sourceForMime(event->mimeData(),event->possibleActions()); const auto s=currentScope();
     visibleReceipt_.reset(); approvedSource_.reset(); proposedScope_.reset(); candidates_.clear();
@@ -401,8 +491,9 @@ void AnonymousWordDropWidget::dropEvent(QDropEvent* event) {
     source_=*src; proposedScope_=*s; candidates_.clear();candidateList_->clear();
     const auto stop=std::make_shared<std::stop_source>();stop_=stop;
     auto result=std::make_shared<Review>();
-    auto* thread=workers_.create([root=root_,scope=*s,source=*src,stop,result]{
-        try{*result=review(root,scope,source,stop->get_token());}catch(...){}
+    const bool requireCompleteBoard=static_cast<bool>(boardAdopter_);
+    auto* thread=workers_.create([root=root_,scope=*s,source=*src,stop,result,requireCompleteBoard]{
+        try{*result=review(root,scope,source,stop->get_token(),requireCompleteBoard);}catch(...){}
     },stop);
     if(!thread){stop_.reset();setPhase(AnonymousDropPhase::refused,QStringLiteral("后台任务不可用"));return;}
     connect(thread,&QThread::finished,this,[this,result,scope=*s,stop]{
@@ -452,15 +543,17 @@ void AnonymousWordDropWidget::selectCurrent() {
     auto stop=std::make_shared<std::stop_source>();stop_=stop;
     auto result=std::make_shared<Work>();
     auto* owner=&workers_;
-    auto* thread=workers_.create([root=root_,scope=*now,source,choice,approval,op,stop,result,old,owner]{
+    const bool requireCompleteBoard=static_cast<bool>(boardAdopter_);
+    auto* thread=workers_.create([root=root_,scope=*now,source,choice,approval,op,stop,result,old,owner,requireCompleteBoard]{
         try{
-            *result=old?queryExisting(root,*old,source,approval,stop->get_token()):receive(root,scope,source,choice,approval,op,stop->get_token());
+            *result=old?queryExisting(root,*old,source,approval,stop->get_token(),requireCompleteBoard):
+                receive(root,scope,source,choice,approval,op,stop->get_token(),requireCompleteBoard);
             if(result->request && result->receipt.state!=DurableIntakeState::refused)
                 owner->remember({scope,choice,*result->request,result->receipt});
         }catch(...){}
     },stop,choice.projectId);
     if(!thread){stop_.reset();setPhase(AnonymousDropPhase::refused,QStringLiteral("后台任务不可用"));return;}
-    connect(thread,&QThread::finished,this,[this,result,scope=*now,stop,op,checking]{
+    connect(thread,&QThread::finished,this,[this,result,scope=*now,choice,stop,op,checking]{
         stop_.reset(); visibleReceipt_.reset();
         const auto now=currentScope();
         if(!now || !samePacket(*now,scope)) {
@@ -469,6 +562,31 @@ void AnonymousWordDropWidget::selectCurrent() {
         const auto& r=result->receipt;
         if((r.state==DurableIntakeState::committed || r.state==DurableIntakeState::replayed_receipt) &&
             result->boardReadBack && r.kind!=IntakeReceiptKind::none) {
+            // A registered receipt is not enough for a real-board success.
+            // The adopter receives the exact already-validated worker snapshot,
+            // on the GUI thread, with the target lease still held. No new
+            // database copy/hash or file writes on the GUI thread.
+            if(boardAdopter_) {
+                try {
+                    const auto proof=result->heldPayload?result->heldPayload->fingerprint():std::nullopt;
+                    if(!result->verifiedBoard || !result->request || !proof ||
+                       !result->heldPayload->matches(*proof) ||
+                       !boardAdopter_(scope,choice,*result->request,r,std::move(*result->verifiedBoard),
+                                      *result->heldPayload,*proof) ||
+                       !result->heldPayload->matches(*proof)) {
+                        if(boardInvalidator_)boardInvalidator_(scope);
+                        setPhase(AnonymousDropPhase::pending,QStringLiteral("收件已登记，原看板尚未核对；请勿重复提交"));return;
+                    }
+                } catch(...) {
+                    if(boardInvalidator_) {try{boardInvalidator_(scope);}catch(...){}}
+                    setPhase(AnonymousDropPhase::pending,QStringLiteral("收件已登记，原看板尚未核对；请勿重复提交"));return;
+                }
+            }
+            const auto after=currentScope();
+            if(!after||!samePacket(*after,scope)){
+                if(boardInvalidator_) {try{boardInvalidator_(scope);}catch(...){}}
+                setPhase(AnonymousDropPhase::pending,QStringLiteral("任务范围已变化，请刷新核对收件结果"));return;
+            }
             visibleReceipt_=r;
             workers_.acknowledge(op);
             const auto kind=checking?QStringLiteral("原收件回执已核对"):

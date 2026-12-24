@@ -468,7 +468,29 @@ void ProjectStore::CloseDatabase::operator()(sqlite3* connection) const noexcept
     sqlite3_close(connection);
 }
 
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+bool ProjectStore::verifiesAnonymousWordReceipt(const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& request,
+    const DurableIntakeReceipt& receipt,const OrdinarySourceFingerprint& proof) const {
+    return verifyAnonymousWordReceiptSnapshot(connection_.get(),anonymousFixtureOrigin_,choice,request,receipt,proof);
+}
+void ProjectStore::denyAnonymousBoardProjectReadForTest() {
+    auto* db=connection_.get();
+    const auto* name=sqlite3_db_filename(db,"main");
+    if(!name||*name||anonymousFixtureOrigin_.filename()!="fixture.sqlite"||
+       !anonymousFixtureOrigin_.parent_path().filename().string().starts_with("cpp-intake-fixture-"))
+        throw std::runtime_error("fixture-only memory read failure");
+    const auto deny=[](void*,int action,const char* object,const char*,const char*,const char*)->int {
+        return action==SQLITE_READ&&object&&std::string_view(object)=="projects"?SQLITE_DENY:SQLITE_OK;
+    };
+    if(sqlite3_set_authorizer(db,deny,nullptr)!=SQLITE_OK)
+        throw std::runtime_error("fixture SQLite authorizer setup failed");
+}
+#endif
+
 ProjectStore::ProjectStore(const std::filesystem::path& source) {
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+    anonymousFixtureOrigin_=source;
+#endif
     if (!std::filesystem::is_regular_file(source)) {
         throw std::invalid_argument("请选择一个已有的匿名 WorkBox 数据库副本。");
     }

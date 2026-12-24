@@ -17,6 +17,7 @@ class QDragEnterEvent;
 class QDropEvent;
 class QMimeData;
 class QThread;
+namespace workbox::prototype { class ProjectStore; }
 
 namespace workbox::prototype {
 
@@ -27,6 +28,17 @@ struct AnonymousDropScope {
     bool complete{};
     std::vector<AnonymousIntakeChoice> tasks;
 };
+
+// Anonymous fixture boundary, not a production identity provider. The full
+// scope is supplied independently by the host, never derived from the DB.
+// Load and validate the whole private board snapshot on a worker. Deliberately
+// conservative: every active visible card must match the complete packet and
+// no out-of-packet local or archived project may leak through this trial.
+bool sameAnonymousDropScope(const AnonymousDropScope&,const AnonymousDropScope&);
+bool validAnonymousDropScope(const AnonymousDropScope&);
+bool validAnonymousWordFixture(const std::filesystem::path&,const AnonymousDropScope&);
+std::unique_ptr<ProjectStore> readAnonymousWordBoardSnapshot(
+    const std::filesystem::path&,const AnonymousDropScope&,std::stop_token stop={});
 
 // Host-level owner of running QThreads and unacknowledged operation outcomes.
 // Construct after QApplication and keep it alive beyond any drop widgets.
@@ -83,9 +95,18 @@ enum class AnonymousDropPhase {
 class AnonymousWordDropWidget final : public QWidget {
 public:
     using ScopeProvider=std::function<std::optional<AnonymousDropScope>()>;
-    AnonymousWordDropWidget(std::filesystem::path fixtureRoot,ScopeProvider,AnonymousDropWorkers&,QWidget* parent=nullptr);
+    using BoardAdopter=std::function<bool(const AnonymousDropScope&,const AnonymousIntakeChoice&,
+        const OrdinaryStageRequest&,const DurableIntakeReceipt&,ProjectStore&&,
+        const VerifiedOrdinaryWord&,const OrdinarySourceFingerprint&)>;
+    using BoardInvalidator=std::function<void(const AnonymousDropScope&)>;
+    AnonymousWordDropWidget(std::filesystem::path fixtureRoot,ScopeProvider,AnonymousDropWorkers&,
+        QWidget* parent=nullptr,BoardAdopter boardAdopter={},BoardInvalidator boardInvalidator={});
     ~AnonymousWordDropWidget() override;
     void refreshTrustedScope();
+    // A board viewport may call the very same drop path. The position is not
+    // evidence of ownership; only the explicit subsequently confirmed ID is.
+    bool acceptsDrop(const QMimeData*,Qt::DropActions) const;
+    void receiveDrop(QDropEvent&);
 
     AnonymousDropPhase phase() const noexcept { return phase_; }
     std::optional<DurableIntakeReceipt> visibleReceipt() const { return visibleReceipt_; }
@@ -104,6 +125,8 @@ private:
 
     std::filesystem::path root_,source_;
     ScopeProvider provider_;
+    BoardAdopter boardAdopter_;
+    BoardInvalidator boardInvalidator_;
     AnonymousDropWorkers& workers_;
     std::optional<AnonymousDropScope> proposedScope_;
     std::vector<AnonymousIntakeChoice> candidates_;
