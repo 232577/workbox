@@ -163,4 +163,15 @@ private:
 std::optional<OrdinarySourceFingerprint> fingerprintOrdinaryWord(
     std::filesystem::path file, std::stop_token stop = {});
 
+// Narrow anonymous flat-directory preflight. Enumerate the *held* local NTFS
+// directory, not a path traversal. Exactly one normal .docx, no other entries.
+// This proves only current directory membership/identity, not file bytes or
+// write authority. The ordinary file lease still validates the actual payload.
+struct SingleFolderWord {
+    std::filesystem::path path;
+    OrdinaryFileIdentity directoryIdentity;
+};
+std::optional<SingleFolderWord> inspectSingleFolderWord(
+    std::filesystem::path directory,std::stop_token stop={});
+
 }  // namespace workbox::prototype

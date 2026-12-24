@@ -4,6 +4,7 @@ import hashlib
 import os
 import pathlib
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,9 +17,11 @@ SCHEMAS=HERE if (HERE/"native_intake_python_5c4e2897.sql").is_file() else HERE.p
 if not __debug__:
     raise RuntimeError("Optimized Python would skip fixture assertions")
 picker_cycle=len(sys.argv)==3 and sys.argv[2]=="--picker-cycle"
-if len(sys.argv)!=2 and not picker_cycle:
+folder_cycle=len(sys.argv)==3 and sys.argv[2]=="--folder-cycle"
+folder_fixture_only=len(sys.argv)==2 and sys.argv[1]=="--folder-fixture-only"
+if len(sys.argv)!=2 and not (picker_cycle or folder_cycle):
     raise SystemExit("Usage: run_anonymous_word_board.py <native-exe> OR --fixture-only")
-exe=None if sys.argv[1]=="--fixture-only" else pathlib.Path(sys.argv[1]).resolve(strict=True)
+exe=None if sys.argv[1] in ("--fixture-only","--folder-fixture-only") else pathlib.Path(sys.argv[1]).resolve(strict=True)
 with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.cwd()) as folder:
     root=pathlib.Path(folder).resolve()
     incoming=root/"incoming";incoming.mkdir()
@@ -46,6 +49,34 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
     ack_source=incoming/"24回执序号.docx"
     ack_source.write_bytes((incoming/"外部项目.docx").read_bytes())
     sources[ack_source.name]=(hashlib.sha256(ack_source.read_bytes()).hexdigest(),ack_source.stat().st_size,ack_source.stat().st_mtime_ns)
+    folder_sources={}
+    if folder_cycle or folder_fixture_only:
+        folders=root/"incoming-folders";folders.mkdir()
+        cases={"同名材料":["同名材料.docx"],"长材料":["同名材料.docx"],
+               "换号材料":["换号材料.docx","second.docx"],
+               "待查回执":["待查回执.docx","unsupported.zip"],"未收件":["未收件.docx"],
+               "外部项目":["外部项目.docx"]}
+        for name,members in cases.items():
+            directory=folders/name;directory.mkdir()
+            for member in members:
+                source=incoming/(member if member!="second.docx" else "换号材料.docx")
+                dest=directory/member;dest.write_bytes(source.read_bytes())
+                folder_sources[dest]=(hashlib.sha256(dest.read_bytes()).hexdigest(),dest.stat().st_size,dest.stat().st_mtime_ns)
+        (folders/"未收件"/"nested").mkdir()
+        # Actual directory-level Windows junction, pointing only into this
+        # disposable fixture. The native scanner must refuse the root itself.
+        alternate=root/"alternate-input";alternate.mkdir()
+        alternate_word=alternate/"同名材料.docx"
+        alternate_word.write_bytes((incoming/"同名材料.docx").read_bytes())
+        folder_sources[alternate_word]=(hashlib.sha256(alternate_word.read_bytes()).hexdigest(),
+                                         alternate_word.stat().st_size,alternate_word.stat().st_mtime_ns)
+        link=folders/"链接目录"
+        if os.name=="nt":
+            subprocess.run(["cmd.exe","/d","/c","mklink","/J",str(link),str(alternate)],check=True)
+            assert link.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        else:
+            link.symlink_to(alternate,target_is_directory=True)
+            assert link.is_symlink()
     dbfile=root/"fixture.sqlite"
     schema=("native_intake_python_5c4e2897.sql","native_intake_fixture_journal.sql")
     with contextlib.closing(sqlite3.connect(dbfile)) as db:
@@ -65,28 +96,36 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
         db.commit()
         assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    if picker_cycle:
+    if picker_cycle or folder_cycle:
         if exe is None: raise SystemExit("picker cycle requires the native executable")
         env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"
-        subprocess.run([str(exe),"--picker-write"],cwd=root,env=env,check=True,timeout=40)
+        kind="folder" if folder_cycle else "picker"
+        subprocess.run([str(exe),f"--{kind}-write"],cwd=root,env=env,check=True,timeout=55 if folder_cycle else 40)
         before=hashlib.sha256(dbfile.read_bytes()).digest()
-        subprocess.run([str(exe),"--picker-reopen"],cwd=root,env=env,check=True,timeout=35)
+        subprocess.run([str(exe),f"--{kind}-reopen"],cwd=root,env=env,check=True,timeout=35)
         assert hashlib.sha256(dbfile.read_bytes()).digest()==before
         with contextlib.closing(sqlite3.connect(dbfile)) as db:
             assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             assert db.execute("SELECT project_id, work_file_id, status FROM file_intake_events").fetchall()==[(3,1,"copied")]
             assert db.execute("SELECT project_id,file_id,event_id,phase FROM wb_cpp_ordinary_intake_ops").fetchall()==[(3,1,1,"committed")]
+            source=folders/"同名材料"/"同名材料.docx" if folder_cycle else incoming/"同名材料.docx"
+            target=work/"WB-3"/"同名材料.docx"
+            assert db.execute("SELECT project_id,source_path,path FROM work_files").fetchall()==[(3,str(source),str(target))]
+            assert source.read_bytes()==target.read_bytes()
             for table in ("delivery_events","original_site_deliveries"):
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone()==(0,)
         for name,proof in sources.items():
             src=incoming/name
             assert (hashlib.sha256(src.read_bytes()).hexdigest(),src.stat().st_size,src.stat().st_mtime_ns)==proof
+        for src,proof in folder_sources.items():
+            assert (hashlib.sha256(src.read_bytes()).hexdigest(),src.stat().st_size,src.stat().st_mtime_ns)==proof
         assert not list(work.rglob("~$workbox-intake-*.partial"))
         assert [p.relative_to(work).as_posix() for p in work.rglob("*") if p.is_file()]==["WB-3/同名材料.docx"]
-        print("single-Word picker, two zero-write cancellations, explicit ID, bytes and independent process readback verified")
+        print(f"single-Word {kind}, zero-write refusals, explicit ID, bytes and independent process readback verified")
     elif exe is None:
-        print("native same-board exact-schema fixture creation only, not Qt execution")
+        print("native same-board "+("single-word folder " if folder_fixture_only else "")+
+              "exact-schema fixture creation only, not Qt execution")
     else:
         env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"
         subprocess.run([str(exe)],cwd=root,env=env,check=True,timeout=135)

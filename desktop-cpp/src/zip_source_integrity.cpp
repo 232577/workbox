@@ -815,4 +815,68 @@ std::optional<OrdinarySourceFingerprint> fingerprintOrdinaryWord(
     return lease.retain(std::move(path),stop)?lease.fingerprint():std::nullopt;
 }
 
+std::optional<SingleFolderWord> inspectSingleFolderWord(
+    std::filesystem::path directory,std::stop_token stop) try
+{
+#ifdef _WIN32
+    directory.make_preferred();
+    if(stop.stop_requested()||!localNtfsPath(directory)||!acceptablePart(directory.filename().native()))
+        return std::nullopt;
+    DirectoryChain parents;
+    if(!pinDirectories(directory,false,parents))return std::nullopt;
+    const File held{CreateFileW(directory.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    BY_HANDLE_FILE_INFORMATION meta{};
+    if(held.value==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(held.value,&meta)||
+       !(meta.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(meta.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+       !sameLocalName(held.value,directory))return std::nullopt;
+    const auto identity=readIdentity(held.value);
+    if(!identity||identity!=readIdentity(parents.back()->value))return std::nullopt;
+
+    // At most two conventional dot entries and one member. Handle-based NTFS
+    // enumeration never descends through a member or a reparse point. Bounded
+    // requests/records even on an unexpectedly huge or changing directory.
+    alignas(FILE_ID_BOTH_DIR_INFO) std::array<std::byte,4096> buffer{};
+    constexpr auto prefix=offsetof(FILE_ID_BOTH_DIR_INFO,FileName);
+    std::optional<std::filesystem::path> found;
+    unsigned records=0;
+    for(unsigned page=0;page<4&&!stop.stop_requested();++page){
+        if(!GetFileInformationByHandleEx(held.value,page==0?FileIdBothDirectoryRestartInfo:FileIdBothDirectoryInfo,
+                                        buffer.data(),static_cast<DWORD>(buffer.size()))){
+            if(GetLastError()!=ERROR_NO_MORE_FILES||!found||stop.stop_requested()||
+               !sameLocalName(held.value,directory)||readIdentity(held.value)!=identity)return std::nullopt;
+            return SingleFolderWord{*found,*identity};
+        }
+        std::size_t offset=0;
+        for(;;){
+            if(stop.stop_requested()||++records>3||offset>buffer.size()-prefix)return std::nullopt;
+            FILE_ID_BOTH_DIR_INFO entry{};
+            std::memcpy(&entry,buffer.data()+offset,prefix);
+            const auto size=static_cast<std::size_t>(entry.FileNameLength);
+            if(!size||size%sizeof(wchar_t)||size>255*sizeof(wchar_t)||
+               size>buffer.size()-offset-prefix)return std::nullopt;
+            std::wstring name(size/sizeof(wchar_t),L'\0');
+            std::memcpy(name.data(),buffer.data()+offset+prefix,size);
+            if(name!=L"."&&name!=L".."){
+                if(found||!acceptablePart(name)||name.starts_with(L"~$")||
+                   (entry.FileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE))||
+                   entry.EndOfFile.QuadPart<=0||entry.EndOfFile.QuadPart>20LL*1024*1024*1024)return std::nullopt;
+                const std::filesystem::path leaf(name);
+                if(CompareStringOrdinal(leaf.extension().c_str(),-1,L".docx",-1,TRUE)!=CSTR_EQUAL)
+                    return std::nullopt;
+                found=directory/leaf;
+            }
+            const auto next=static_cast<std::size_t>(entry.NextEntryOffset);
+            if(!next)break;
+            if(next<prefix+size||next%8||next>=buffer.size()-offset)return std::nullopt;
+            offset+=next;
+        }
+    }
+#else
+    (void)directory;(void)stop;
+#endif
+    return std::nullopt;
+} catch(...) {return std::nullopt;}
+
 }  // namespace workbox::prototype

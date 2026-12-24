@@ -169,9 +169,19 @@ bool registeredFixtureFacts(sqlite3* db,const AnonymousIntakeChoice& c,const Ord
 {
     if (!root.is_absolute() || root!=root.lexically_normal() ||
         !utf8(root.filename()).starts_with("cpp-intake-fixture-") ||
-        (r.source.parent_path()!=root/"incoming" && r.source.parent_path()!=root/"incoming-redrop" &&
-         r.source.parent_path()!=root/"incoming-conflict") ||
         r.directory!=root/"work"/fromUtf8("WB-"+std::to_string(c.projectId))) return false;
+    const auto parent=r.source.parent_path();
+    const bool ordinary=parent==root/"incoming"||parent==root/"incoming-redrop"||parent==root/"incoming-conflict";
+    if(!ordinary){
+        // Only a separately provisioned fixture folder, and only after the
+        // same checked review callback/fingerprint as the ordinary GUI route.
+        // No nested/raw explicitly-selected legacy intake bypass.
+        if(parent.parent_path()!=root/"incoming-folders"||!r.approvedSource||r.reviewFenceKey.empty()||
+           r.bytes>20LL*1024*1024*1024||
+           utf8(parent.filename())!=c.title||utf8(r.source.stem())!=c.title)return false;
+        const auto member=inspectSingleFolderWord(parent);
+        if(!member||member->path!=r.source||member->directoryIdentity!=r.approvedSource->directoryIdentity)return false;
+    }
     // Anonymous fixture registers only real, disjoint sibling project directories.
     // Reject aliases and any differently rooted registration, not just the selected row.
     {

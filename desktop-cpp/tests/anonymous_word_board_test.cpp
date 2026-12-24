@@ -235,7 +235,8 @@ int main(int argc,char** argv) try {
     until([&]{return board->scopeReady();});
     if(argc==2) {
         const auto mode=QString::fromLocal8Bit(argv[1]);
-        CHECK(mode=="--picker-write" || mode=="--picker-reopen");
+        const bool folderMode=mode=="--folder-write" || mode=="--folder-reopen";
+        CHECK(folderMode || mode=="--picker-write" || mode=="--picker-reopen");
         Db db;
         auto closed=createPrototypeWindow(root/"fixture.sqlite",PrototypeLayout::boardFirst);
         CHECK(!closed->findChild<QToolButton*>("boardWordFilePicker"));
@@ -253,8 +254,50 @@ int main(int argc,char** argv) try {
             CHECK(db.scalar("SELECT count(*) FROM projects")==10);
             CHECK(fs::is_empty(root/"work"/"WB-2") && fs::is_empty(root/"work"/"WB-3"));
         };
-        const auto source=root/"incoming"/L"同名材料.docx";
-        if(mode=="--picker-write") {
+        const auto folder=root/"incoming-folders"/L"同名材料";
+        const auto source=(folderMode?folder:root/"incoming")/L"同名材料.docx";
+        if(mode=="--folder-write"){
+            auto views=lanes(*window);
+            auto* lane=views[0];
+            CHECK(!drop(*lane,{url(source)})); // cannot bypass whole-folder review
+            const auto member=inspectSingleFolderWord(folder);
+            CHECK(member && member->path==source);
+            CHECK(!inspectSingleFolderWord(root/"incoming-folders"/L"链接目录"));
+            CHECK(!inspectSingleFolderWord(root/"incoming-folders"/L"换号材料"));
+            CHECK(!inspectSingleFolderWord(root/"incoming-folders"/L"未收件"));
+            // A caller using the older explicitly-selected durable API cannot
+            // bypass the folder review merely by naming the real nested file.
+            const auto evidence=fingerprintOrdinaryWord(source);
+            CHECK(evidence && evidence->directoryIdentity==member->directoryIdentity);
+            db.sql("PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL");
+            const OrdinaryStageRequest unreviewed{source,root/"work"/"WB-3",evidence->bytes,evidence->sha256,
+                std::string(32,'7'),evidence,{}};
+            const auto denied=intakeAnonymousRegisteredWord(db.db,choice(3,"fixture-material","同名材料"),unreviewed);
+            CHECK(denied.state==DurableIntakeState::refused);verifyEmpty();
+            for(const auto* name:{L"长材料",L"换号材料",L"待查回执",L"未收件",L"外部项目",L"链接目录"}){
+                CHECK(drop(*lane,{url(root/"incoming-folders"/name)}));
+                until([&]{return panel.phase()==P::refused;});
+                CHECK(!panel.visibleReceipt());verifyEmpty();
+            }
+            auto reviewFolder=[&]{
+                CHECK(drop(*lane,{url(folder)}));until([&]{return panel.phase()==P::choosing;});
+                CHECK(list->count()==2 && list->currentRow()==-1 && !confirm->isEnabled());
+                CHECK(!list->item(0)->text().contains("[项目 8]")&&!list->item(1)->text().contains("[项目 8]"));
+            };
+            reviewFolder();
+            QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);verifyEmpty();
+            reviewFolder();choose(*list,3);trusted.reset();
+            QTest::mouseClick(confirm,Qt::LeftButton);CHECK(panel.phase()==P::refused);verifyEmpty();
+            trusted=material(1,7);
+            reviewFolder();choose(*list,3);
+            {std::ofstream late(folder/"unexpected.txt");CHECK(late);late<<"late unsupported sibling";}
+            QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::refused;});
+            CHECK(fs::remove(folder/"unexpected.txt"));verifyEmpty();
+            reviewFolder();choose(*list,3);QTest::mouseClick(confirm,Qt::LeftButton);
+            until([&]{return panel.phase()==P::completed;});
+            const auto receipt=panel.visibleReceipt();
+            CHECK(receipt && receipt->kind==IntakeReceiptKind::copied && receipt->workFileId==1 && receipt->intakeEventId==1);
+        } else if(mode=="--picker-write") {
             auto dialog=[&] {
                 QTest::mouseClick(pick,Qt::LeftButton);
                 auto* file=window->findChild<QFileDialog*>("boardWordFileDialog");CHECK(file && file->isVisible());

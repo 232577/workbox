@@ -131,12 +131,12 @@ private:
     void cancel();
     bool busy() const noexcept;
     std::optional<std::filesystem::path> sourceForMime(const QMimeData*,Qt::DropActions) const;
-    std::optional<std::filesystem::path> sourceForUrl(const QUrl&) const;
+    std::optional<std::filesystem::path> sourceForUrl(const QUrl&,bool allowFolder=false) const;
     void beginReview(const std::filesystem::path&,const AnonymousDropScope&);
     std::optional<AnonymousDropScope> currentScope() const;
     void setPhase(AnonymousDropPhase,const QString&);
 
-    std::filesystem::path root_,source_;
+    std::filesystem::path root_,source_,approvedSourcePath_;
     ScopeProvider provider_;
     BoardAdopter boardAdopter_;
     BoardInvalidator boardInvalidator_;

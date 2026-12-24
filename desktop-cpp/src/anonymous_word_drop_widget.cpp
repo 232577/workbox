@@ -22,6 +22,7 @@
 #include <windows.h>
 #include <winsqlite/winsqlite3.h>
 #include <algorithm>
+#include <array>
 #include <set>
 #include <stdexcept>
 
@@ -185,15 +186,52 @@ std::string fileReviewKey(const AnonymousDropScope& scope,std::span<const std::s
     }
     return hash.result().toHex().toStdString();
 }
-AnonymousFileReviewCheck reviewCheck(AnonymousDropScope s,fs::path source,std::shared_ptr<OrdinalRiskCache> memo) {
-    return [s=std::move(s),source=std::move(source),memo=std::move(memo)](sqlite3* db,const AnonymousIntakeChoice& selected,const OrdinaryStageRequest& req){
+struct FileRoute {
+    IntakeReviewProjection projection;
+    std::string fenceKey;
+};
+bool sameBindings(const IntakeReviewProjection& a,const IntakeReviewProjection& b) {
+    return a.visible==b.visible&&a.bindings.size()==b.bindings.size()&&
+        std::equal(a.bindings.begin(),a.bindings.end(),b.bindings.begin(),[](const auto& x,const auto& y){
+            return x.id==y.id&&x.account==y.account&&x.task==y.task&&x.title==y.title&&
+                   x.revision==y.revision&&x.remoteRound==y.remoteRound;
+        });
+}
+// Independently prove the same exact candidate set using both the folder and
+// file names. No intersection/guessing away a conflict. Confirmation remains
+// mandatory; ProjectStore still governs historical, hidden and ordinal risk.
+template<class Resolve>
+std::optional<FileRoute> routeSource(const fs::path& root,const AnonymousDropScope& scope,
+                                    const fs::path& source,Resolve&& resolve){
+    const auto names=spellings(source);
+    std::vector<std::string_view> views;for(const auto& n:names)views.push_back(n);
+    auto file=resolve(views);
+    if(!file)return std::nullopt;
+    auto key=fileReviewKey(scope,views,*file);
+    if(source.parent_path().parent_path()==root/"incoming-folders"){
+        const auto folderName=utf8(source.parent_path().filename());
+        const std::array<std::string_view,1> directoryNames{folderName};
+        const auto folder=resolve(directoryNames);
+        if(!folder||folder->ordinalNeedsProof||file->ordinalNeedsProof||!sameBindings(*file,*folder)||
+           file->bindings.empty())return std::nullopt;
+        const auto directoryKey=fileReviewKey(scope,directoryNames,*folder);
+        const auto input=std::string("anonymous-single-word-folder-v1:")+key+directoryKey;
+        key=QCryptographicHash::hash(QByteArrayView(input.data(),static_cast<qsizetype>(input.size())),
+                                      QCryptographicHash::Sha256).toHex().toStdString();
+        file->needsDisambiguation=true;
+    }
+    return FileRoute{std::move(*file),std::move(key)};
+}
+AnonymousFileReviewCheck reviewCheck(fs::path root,AnonymousDropScope s,fs::path source,std::shared_ptr<OrdinalRiskCache> memo) {
+    return [root=std::move(root),s=std::move(s),source=std::move(source),memo=std::move(memo)](sqlite3* db,const AnonymousIntakeChoice& selected,const OrdinaryStageRequest& req){
         if(req.source!=source||req.reviewFenceKey.empty()||!validPacket(s))return false;
-        const PacketViews packet(s);const auto names=spellings(source);
-        std::vector<std::string_view> views;for(const auto& n:names)views.push_back(n);
-        const auto found=projectFileIntakeReviewInTransaction(db,packet.scope,
-            s.tasks.front().sessionGeneration,s.tasks.front().observationSerial,packet.observed,views,packet.fullBindings,memo.get());
-        if(!found||found->ordinalNeedsProof||fileReviewKey(s,views,*found)!=req.reviewFenceKey)return false;
-        return std::any_of(found->bindings.begin(),found->bindings.end(),[&](const auto& b){
+        const PacketViews packet(s);
+        const auto route=routeSource(root,s,source,[&](auto names){
+            return projectFileIntakeReviewInTransaction(db,packet.scope,s.tasks.front().sessionGeneration,
+                s.tasks.front().observationSerial,packet.observed,names,packet.fullBindings,memo.get());
+        });
+        if(!route||route->projection.ordinalNeedsProof||route->fenceKey!=req.reviewFenceKey)return false;
+        return std::any_of(route->projection.bindings.begin(),route->projection.bindings.end(),[&](const auto& b){
             return b.id.projectId==selected.projectId&&b.id.localReworkRound==selected.localRound&&
                 b.account==selected.account&&b.task==selected.task&&b.title==selected.title&&
                 b.revision==selected.revision&&b.remoteRound==selected.remoteRound&&
@@ -207,18 +245,29 @@ struct Review {
     std::optional<OrdinarySourceFingerprint> source;
     bool ordinalNeedsProof{};
     std::string fenceKey;
+    fs::path actualSource;
 };
 bool sameReview(const Review& a,const Review& b) {
     return a.valid && b.valid && !a.ordinalNeedsProof && !b.ordinalNeedsProof &&
         a.ambiguous==b.ambiguous && !a.fenceKey.empty() && a.fenceKey==b.fenceKey && a.source && a.source==b.source &&
-        a.candidates.size()==b.candidates.size() &&
+        !a.actualSource.empty()&&a.actualSource==b.actualSource&&a.candidates.size()==b.candidates.size() &&
         std::equal(a.candidates.begin(),a.candidates.end(),b.candidates.begin(),sameChoice);
 }
 bool completeBoardSnapshot(const ProjectStore&,const AnonymousDropScope&);
-Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& source,
+Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& input,
               std::stop_token stop,bool requireCompleteBoard=false,OrdinalRiskCache* memo=nullptr) try {
     if(stop.stop_requested()) return {};
     { Db marker(root,false); if(!marker.marker(root,s)) return {}; }
+    auto source=input;
+    std::optional<SingleFolderWord> member;
+    if(input.parent_path()==root/"incoming-folders"){
+        member=inspectSingleFolderWord(input,stop);
+        if(!member)return {};
+        source=member->path;
+        // The first folder slice accepts actual full-title spellings only.
+        // No inferred folder aliases or a generic/mismatched member name.
+        if(source.stem()!=input.filename())return {};
+    }
     // Read only basic attributes here. The actual fingerprint and receipt
     // path later pin/validate handles; neither directories nor reparse leaves
     // should even offer a Word picker.
@@ -228,17 +277,19 @@ Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& s
        (parent&FILE_ATTRIBUTE_REPARSE_POINT) || attrs==INVALID_FILE_ATTRIBUTES ||
        (attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) return {};
     const PacketViews packet(s);
-    const auto names=spellings(source); std::vector<std::string_view> views;
-    for(const auto& n:names)views.push_back(n);
     ProjectStore store(root/"fixture.sqlite");
     if(requireCompleteBoard && !completeBoardSnapshot(store,s))return {};
-    auto projected=store.projectFileIntakeReview(packet.scope,
-        static_cast<std::uint64_t>(s.tasks.front().sessionGeneration),packet.observed,views,packet.fullBindings,memo);
-    if (!projected || stop.stop_requested()) return {};
+    auto route=routeSource(root,s,source,[&](auto names){
+        return store.projectFileIntakeReview(packet.scope,static_cast<std::uint64_t>(s.tasks.front().sessionGeneration),
+            packet.observed,names,packet.fullBindings,memo);
+    });
+    if (!route || stop.stop_requested()) return {};
+    const auto* projected=&route->projection;
     Review result{true,projected->needsDisambiguation,{},{}};
     result.ordinalNeedsProof=projected->ordinalNeedsProof;
     if(result.ordinalNeedsProof)return result; // no candidate, hash, or write target
-    result.fenceKey=fileReviewKey(s,views,*projected);
+    result.fenceKey=route->fenceKey;
+    result.actualSource=source;
     if(projected->bindings.size()!=projected->visible.size())return {};
     for(std::size_t index=0;index<projected->visible.size();++index) {
         const auto& id=projected->visible[index];
@@ -250,12 +301,18 @@ Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& s
             s.tasks.front().sessionGeneration,s.tasks.front().observationSerial,binding.remoteRound,id.localReworkRound};
         auto found=std::find_if(s.tasks.begin(),s.tasks.end(),[&](const auto& c){return c.projectId==id.projectId;});
         if(found==s.tasks.end() || !sameChoice(*found,actual))return {};
+        if(member&&actual.title!=utf8(input.filename()))return {};
         if(actual.localRound==1 && actual.remoteRound==1) result.candidates.push_back(actual);
         else result.ambiguous=true;
     }
     if(!result.candidates.empty()) {
         result.source=fingerprintOrdinaryWord(source,stop);
         if(!result.source || stop.stop_requested())return {};
+        if(member){
+            const auto fresh=inspectSingleFolderWord(input,stop);
+            if(!fresh||fresh->path!=source||fresh->directoryIdentity!=member->directoryIdentity||
+               result.source->directoryIdentity!=member->directoryIdentity)return {};
+        }
     }
     if(requireCompleteBoard && !validAnonymousWordFixture(root,s))return {};
     return result;
@@ -351,11 +408,11 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
     auto board=requireCompleteBoard?readAnonymousWordBoardSnapshot(root,s,stop):
         std::make_unique<ProjectStore>(root/"fixture.sqlite");
     if(!board)return;
-    const auto names=spellings(result.request->source);std::vector<std::string_view> views;
-    for(const auto& name:names)views.push_back(name);
-    const auto fenced=board->projectFileIntakeReview(packet.scope,s.tasks.front().sessionGeneration,
-                                                     packet.observed,views,packet.fullBindings,memo.get());
-    if(!fenced||fenced->ordinalNeedsProof||fileReviewKey(s,views,*fenced)!=result.request->reviewFenceKey)return;
+    const auto route=routeSource(root,s,result.request->source,[&](auto names){
+        return board->projectFileIntakeReview(packet.scope,s.tasks.front().sessionGeneration,packet.observed,
+                                             names,packet.fullBindings,memo.get());
+    });
+    if(!route||route->projection.ordinalNeedsProof||route->fenceKey!=result.request->reviewFenceKey)return;
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
     if(requireCompleteBoard && !board->verifiesAnonymousWordReceipt(
         selected,*result.request,result.receipt,*proof))return;
@@ -385,7 +442,7 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
         result.boardReadBack=false;return;
     }
     const auto actual=lookupAnonymousRegisteredWord(ack->db,selected,*result.request,
-                                                     reviewCheck(s,result.request->source,memo));
+                                                     reviewCheck(root,s,result.request->source,memo));
     const auto after=dataVersion(ack->db);
     if(!before||after!=before||!sqlite3_get_autocommit(ack->db)||actual.connectionMustClose||
        actual.state!=DurableIntakeState::replayed_receipt||actual.kind!=result.receipt.kind||
@@ -409,13 +466,13 @@ Work receive(const fs::path& root,const AnonymousDropScope& s,const fs::path& sr
             [&](const auto& c){return sameChoice(c,selected);})) {
             result.reviewChanged=true; return result;
         }
-        OrdinaryStageRequest req{src,root/"work"/("WB-"+std::to_string(selected.projectId)),
+        OrdinaryStageRequest req{fresh.actualSource,root/"work"/("WB-"+std::to_string(selected.projectId)),
                                  approved.source->bytes,approved.source->sha256,op,approved.source,approved.fenceKey};
         {
             Db db(root,true);
             if(!db.marker(root,s)||stop.stop_requested())return result;
             result.request=req;
-            result.receipt=intakeAnonymousRegisteredWord(db.db,selected,req,stop,reviewCheck(s,src,memo));
+            result.receipt=intakeAnonymousRegisteredWord(db.db,selected,req,stop,reviewCheck(root,s,req.source,memo));
         }
 #ifdef WORKBOX_ANON_QT_DROP_TEST
         // Failure injection: actual durable commit succeeded, presentation
@@ -436,14 +493,14 @@ Work queryExisting(const fs::path& root,const AnonymousDropWorkers::Pending& old
         const auto memo=std::make_shared<OrdinalRiskCache>();
         const auto fresh=review(root,old.scope,source,stop,requireCompleteBoard,memo.get());
         if(stop.stop_requested())return result;
-        if(source!=old.request.source || approved.source!=old.request.approvedSource ||
+        if(fresh.actualSource!=old.request.source || approved.source!=old.request.approvedSource ||
            approved.fenceKey!=old.request.reviewFenceKey || !sameReview(approved,fresh)) {
             result.reviewChanged=true;return result;
         }
         {
             Db db(root,true);
             if(stop.stop_requested()||!db.marker(root,old.scope))return result;
-            result.receipt=lookupAnonymousRegisteredWord(db.db,old.selected,old.request,reviewCheck(old.scope,source,memo));
+            result.receipt=lookupAnonymousRegisteredWord(db.db,old.selected,old.request,reviewCheck(root,old.scope,old.request.source,memo));
         }
         readBoard(result,root,old.scope,old.selected,stop,requireCompleteBoard,memo);
     } catch(...) {}
@@ -543,8 +600,9 @@ AnonymousWordDropWidget::AnonymousWordDropWidget(fs::path root,ScopeProvider pro
     root_.make_preferred();
     setAcceptDrops(true);
     auto* layout=new QVBoxLayout(this);
-    layout->addWidget(new QLabel(QStringLiteral("拖入一份 Word，确认它所属的现有项目"),this));
+    layout->addWidget(new QLabel(QStringLiteral("拖入一份 Word 或匿名单 Word 文件夹，确认所属项目"),this));
     status_=new QLabel(this); status_->setObjectName("intakeStatus"); status_->setWordWrap(true);
+    status_->setTextFormat(Qt::PlainText);
     layout->addWidget(status_);
     candidateList_=new QListWidget(this);candidateList_->setObjectName("intakeCandidates");
     candidateList_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -582,12 +640,16 @@ std::optional<fs::path> AnonymousWordDropWidget::sourceForMime(const QMimeData* 
     if (!mime || !(actions&Qt::CopyAction) || !mime->hasUrls()) return std::nullopt;
     const auto urls=mime->urls();
     if(urls.size()!=1)return std::nullopt;
-    return sourceForUrl(urls.front());
+    return sourceForUrl(urls.front(),true);
 }
-std::optional<fs::path> AnonymousWordDropWidget::sourceForUrl(const QUrl& url) const {
+std::optional<fs::path> AnonymousWordDropWidget::sourceForUrl(const QUrl& url,bool allowFolder) const {
     if(!url.isLocalFile() || !url.host().isEmpty() || url.hasQuery() || url.hasFragment())return std::nullopt;
     fs::path p(url.toLocalFile().toStdWString());p.make_preferred();
-    if(!plainLocal(p) ||
+    if(!plainLocal(p))return std::nullopt;
+    // Only the dedicated anonymous folder source. No synchronous directory
+    // enumeration here; the worker proves type, member set and identities.
+    if(allowFolder&&p.parent_path()==root_/"incoming-folders")return p;
+    if(
        (p.parent_path()!=root_/"incoming" && p.parent_path()!=root_/"incoming-redrop" &&
         p.parent_path()!=root_/"incoming-conflict") ||
        p.filename().native().starts_with(L"~$") ||
@@ -610,7 +672,7 @@ void AnonymousWordDropWidget::receiveDrop(QDropEvent& incoming) {
     const auto src=sourceForMime(event->mimeData(),event->possibleActions()); const auto s=currentScope();
     if (!src || !s) {
         visibleReceipt_.reset();approvedSource_.reset();approvedReviewFence_.clear();proposedScope_.reset();candidates_.clear();
-        event->ignore();setPhase(AnonymousDropPhase::refused,QStringLiteral("未收件：仅支持当前范围的单份本地 Word"));
+        event->ignore();setPhase(AnonymousDropPhase::refused,QStringLiteral("未收件：仅支持当前范围的单份本地 Word 或匿名单文件夹"));
         return;
     }
     event->setDropAction(Qt::CopyAction);event->accept();
@@ -629,7 +691,7 @@ bool AnonymousWordDropWidget::reviewChosenFile(const QUrl& url,const AnonymousDr
     return true;
 }
 void AnonymousWordDropWidget::beginReview(const fs::path& source,const AnonymousDropScope& scope) {
-    visibleReceipt_.reset();approvedSource_.reset();approvedReviewFence_.clear();
+    visibleReceipt_.reset();approvedSource_.reset();approvedReviewFence_.clear();approvedSourcePath_.clear();
     source_=source;proposedScope_=scope;candidates_.clear();candidateList_->clear();
     const auto stop=std::make_shared<std::stop_source>();stop_=stop;
     auto result=std::make_shared<Review>();
@@ -648,16 +710,23 @@ void AnonymousWordDropWidget::beginReview(const fs::path& source,const Anonymous
             return;
         }
         if(!now || !samePacket(*now,scope) || !result->valid || result->candidates.empty()) {
-            setPhase(AnonymousDropPhase::refused,QStringLiteral("没有可确认的当前项目，请刷新任务后再试"));return;
+            const bool folder=source_.parent_path()==root_/"incoming-folders";
+            setPhase(AnonymousDropPhase::refused,folder?
+                QStringLiteral("未收件：仅支持含一份普通 Word 的平面文件夹，且目录与文件归属必须一致"):
+                QStringLiteral("没有可确认的当前项目，请刷新任务后再试"));return;
         }
         candidates_=result->candidates;
         approvedSource_=result->source;approvedAmbiguous_=result->ambiguous;approvedReviewFence_=result->fenceKey;
+        approvedSourcePath_=result->actualSource;
         candidateList_->clear();
         for(const auto& c:candidates_) candidateList_->addItem(
             QString::fromUtf8(c.title.c_str())+QStringLiteral("  [项目 %1]").arg(c.projectId));
         if(result->ambiguous || candidates_.size()!=1) candidateList_->setCurrentRow(-1);
         else candidateList_->setCurrentRow(0);
-        setPhase(AnonymousDropPhase::choosing,result->ambiguous?QStringLiteral("有歧义，请明确选择项目"):QStringLiteral("请确认所属已有项目"));
+        setPhase(AnonymousDropPhase::choosing,source_.parent_path()==root_/"incoming-folders"?
+            QStringLiteral("文件夹仅含一份 Word：%1，请明确选择所属项目")
+                .arg(QString::fromStdWString(result->actualSource.filename().wstring())):result->ambiguous?
+            QStringLiteral("有歧义，请明确选择项目"):QStringLiteral("请确认所属已有项目"));
     },Qt::QueuedConnection);
     setPhase(AnonymousDropPhase::reviewing,QStringLiteral("正在核对所属项目"));
     thread->start();
@@ -671,9 +740,9 @@ void AnonymousWordDropWidget::selectCurrent() {
         setPhase(AnonymousDropPhase::refused,QStringLiteral("登录或任务范围已变化，未收件"));return;
     }
     const auto choice=candidates_[row]; const auto source=source_;
-    if(!approvedSource_) {setPhase(AnonymousDropPhase::refused,QStringLiteral("源文件未核验，请重新拖放"));return;}
+    if(!approvedSource_||approvedSourcePath_.empty()) {setPhase(AnonymousDropPhase::refused,QStringLiteral("源文件未核验，请重新拖放"));return;}
     if(approvedReviewFence_.empty()){setPhase(AnonymousDropPhase::refused,QStringLiteral("未核验收件范围"));return;}
-    const Review approval{true,approvedAmbiguous_,candidates_,approvedSource_,false,approvedReviewFence_};
+    const Review approval{true,approvedAmbiguous_,candidates_,approvedSource_,false,approvedReviewFence_,approvedSourcePath_};
     if(workers_.hasActive(choice.projectId)) {
         setPhase(AnonymousDropPhase::pending,QStringLiteral("此项目仍有后台工作，未重复提交"));return;
     }
@@ -681,7 +750,7 @@ void AnonymousWordDropWidget::selectCurrent() {
     if(old && (!sameChoice(old->selected,choice) || !samePacket(old->scope,*now))) {
         setPhase(AnonymousDropPhase::pending,QStringLiteral("此项目有旧范围的待核对收件，请先恢复；未重复提交"));return;
     }
-    if(old && (old->request.source!=source || old->request.approvedSource!=approval.source ||
+    if(old && (old->request.source!=approval.actualSource || old->request.approvedSource!=approval.source ||
                old->request.reviewFenceKey!=approval.fenceKey)) {
         setPhase(AnonymousDropPhase::pending,QStringLiteral("本次拖入的文件与待核对原请求不同，未接收新文件"));return;
     }
