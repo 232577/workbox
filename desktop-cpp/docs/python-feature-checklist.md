@@ -47,7 +47,7 @@
 | --- | --- | --- | --- | --- |
 | IN01 | 悬浮球拖入消息文本与粘贴 | 识别名称、备注及附注；空白、格式错误、中断不得建错项目 | tests/test_annotated_intake.py、tests/test_text_intake_reuse.py | 待验收 |
 | IN02 | 重复消息、同名及别名处理 | 同一收件不重复建；匹配不唯一时要求核对 | tests/test_project_alias_matching.py、tests/test_text_intake_reuse.py | 待验收 |
-| IN03 | 选文件或拖文件收件 | 保持源文件不变；确认副本内容、定位唯一项目 | workbox/desktop/desktop_controller.py、workbox/storage/file_matcher.py | 待验收：只读归属投影已通过 Windows C++ SQLite 专项及原数据契约回归；实际文件拖放、选项确认、归档及原站写回尚未接入；原生 NTFS 普通文件安全暂存/发布已通过实际磁盘测试（非持久登记），拒绝未支持的 UNC/ADS，改名不确定不删除。 |
+| IN03 | 选文件或拖文件收件 | 保持源文件不变；确认副本内容、定位唯一项目 | workbox/desktop/desktop_controller.py、workbox/storage/file_matcher.py | 隔离：Windows C++ `cpp_anonymous_qt_word_drop` 原生匿名组件通过 Qt 拖放事件、人工选择/取消、后台复制、同字节去重、同名异内容拒绝、实体回执核验、双窗口并发与看板读回；四组收件/原数据库回归同时通过。仅单份本地 Word、匿名专用范围与合成 Qt 事件，并非 Explorer 鼠标或正式看板入口；普通入口、目录/ZIP、历史/重做、归档及原站写回尚待逐项对等验收。 |
 | IN04 | 拖入文件夹并收件 | 有边界地复制目标文件，拒绝不支持或不安全目录；保护原件 | tests/test_folder_intake.py | 待验收 |
 | IN05 | ZIP 收件、材料数和项目绑定 | 只读取可用元数据；多项目 ZIP 不擅自绑定，不解压执行 | workbox/storage/zip_content.py、workbox/storage/zip_manager.py | 待验收 |
 | IN06 | 收件批次、回执和进度 | 历史批次关联不覆盖原批次；分别显示批次总项数和各状态 | tests/test_project_batch_flow.py、tests/test_batch_delivery_progress.py | 隔离：批次总数、回执和分组，不含完整收件 |

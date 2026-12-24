@@ -1355,7 +1355,8 @@ std::optional<IntakeReviewProjection> ProjectStore::projectIntakeReview(
             AND (h.new_id IS NULL OR (h.account=o.account_username AND h.task_id=o.task_id
                                      AND typeof(h.round_number)='integer' AND h.round_number>=2))
             AND NOT EXISTS (SELECT 1 FROM original_site_reworks r WHERE r.account=o.account_username
-                             AND r.task_id=o.task_id AND r.round_number>COALESCE(h.round_number,1))
+                             AND r.task_id=o.task_id AND r.round_number>COALESCE(h.round_number,1)),
+            o.round
         FROM matched n JOIN projects p ON p.id=n.pid
         LEFT JOIN original_site_active_projects o ON o.active_project_id=p.id
         LEFT JOIN original_site_reworks h ON h.new_id=p.id
@@ -1377,7 +1378,12 @@ std::optional<IntakeReviewProjection> ProjectStore::projectIntakeReview(
             const auto entry=packet.find(query.text(3));
             if (entry==packet.end() || entry->second->title!=query.text(4) ||
                 entry->second->revision!=query.text(5)) continue;
-            out.visible.push_back({id,query.integer(6)});
+            const IntakeReviewId visible{id,query.integer(6)};
+            const auto remoteRound=query.integer(8);
+            if(remoteRound<1)return std::nullopt;
+            out.visible.push_back(visible);
+            out.bindings.push_back({visible,std::string(query.text(2)),std::string(query.text(3)),
+                                    std::string(query.text(4)),std::string(query.text(5)),remoteRound});
             recorded=query.integer(1)==1;
         }
         out.needsDisambiguation = total!=1 || out.visible.size()!=1 || !recorded;

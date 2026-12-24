@@ -1,0 +1,519 @@
+#include "anonymous_word_drop_widget.hpp"
+#include "project_store.hpp"
+#include <QCoreApplication>
+#include <QEvent>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QLabel>
+#include <QListWidget>
+#include <QMimeData>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QThread>
+#include <QUuid>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winsqlite/winsqlite3.h>
+#include <algorithm>
+#include <set>
+#include <stdexcept>
+
+namespace workbox::prototype {
+#ifdef WORKBOX_ANON_QT_DROP_TEST
+bool anonymousQtDropTestLoseReadback() noexcept;
+#endif
+namespace {
+namespace fs=std::filesystem;
+
+std::string utf8(const fs::path& p) {
+    const auto s=p.u8string(); return {reinterpret_cast<const char*>(s.data()),s.size()};
+}
+std::string utf8(const QString& s) { return s.toUtf8().toStdString(); }
+bool sameChoice(const AnonymousIntakeChoice& a,const AnonymousIntakeChoice& b) {
+    return a.projectId==b.projectId && a.account==b.account && a.task==b.task &&
+        a.title==b.title && a.revision==b.revision && a.sessionGeneration==b.sessionGeneration &&
+        a.observationSerial==b.observationSerial && a.remoteRound==b.remoteRound && a.localRound==b.localRound;
+}
+bool samePacket(const AnonymousDropScope& a,const AnonymousDropScope& b) {
+    return a.complete==b.complete && a.tasks.size()==b.tasks.size() &&
+        std::equal(a.tasks.begin(),a.tasks.end(),b.tasks.begin(),sameChoice);
+}
+bool validPacket(const AnonymousDropScope& s) {
+    if (!s.complete || s.tasks.empty() || s.tasks.size()>10000) return false;
+    const auto& first=s.tasks.front();
+    auto field=[](const std::string& x){return !x.empty() && x.size()<=4096 && x.find('\0')==x.npos;};
+    std::set<std::int64_t> ids; std::set<std::string> tasks;
+    for (const auto& t:s.tasks) {
+        if (t.projectId<1 || !field(t.account) || t.account!=first.account || !field(t.task) ||
+            !field(t.title) || !field(t.revision) || t.sessionGeneration<1 ||
+            t.sessionGeneration!=first.sessionGeneration || t.observationSerial<1 ||
+            t.observationSerial!=first.observationSerial || t.remoteRound<1 || t.localRound<1 ||
+            !ids.insert(t.projectId).second || !tasks.insert(t.task).second) return false;
+    }
+    return true;
+}
+struct PacketViews {
+    std::vector<std::string_view> ids;
+    std::vector<CopiedSiteTaskIdentity> observed;
+    SiteBoardScope scope{};
+    explicit PacketViews(const AnonymousDropScope& s) {
+        for (const auto& t:s.tasks) { ids.push_back(t.task); observed.push_back({t.account,t.task,t.title,t.revision}); }
+        scope={s.tasks.front().account,s.complete,ids,static_cast<std::uint64_t>(s.tasks.front().sessionGeneration)};
+    }
+};
+bool plainLocal(const fs::path& p) {
+    const auto raw=p.native();
+    if (raw.size()<3 || raw[1]!=L':' || raw[2]!=L'\\' || !p.is_absolute() ||
+        p!=p.lexically_normal() || raw.find(L':',2)!=raw.npos) return false;
+    const auto relative=p.relative_path();
+    return std::all_of(relative.begin(),relative.end(),[](const auto& part) {
+        return part!=L"." && part!=L".." && !part.native().empty() && part.native().back()!=L'.' && part.native().back()!=L' ';
+    });
+}
+bool fixtureTree(const fs::path& root) {
+    // The host owns this pre-provisioned anonymous root; never infer it from
+    // the dropped URL. This check is not a production ACL or authentication.
+    if (!plainLocal(root) || !utf8(root.filename()).starts_with("cpp-intake-fixture-") ||
+        GetDriveTypeW(root.root_path().c_str())!=DRIVE_FIXED) return false;
+    auto p=root.root_path();
+    for (const auto& part:root.relative_path()) {
+        p/=part;
+        const auto a=GetFileAttributesW(p.c_str());
+        if (a==INVALID_FILE_ATTRIBUTES || !(a&FILE_ATTRIBUTE_DIRECTORY) || (a&FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    }
+    const auto attrs=GetFileAttributesW((root/"fixture.sqlite").c_str());
+    return attrs!=INVALID_FILE_ATTRIBUTES && !(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+struct Db {
+    sqlite3* db{};
+    Db(const fs::path& root,bool write) {
+        if (!fixtureTree(root)) return;
+        const auto path=utf8(root/"fixture.sqlite");
+        const auto rc=sqlite3_open_v2(path.c_str(),&db,
+            (write?SQLITE_OPEN_READWRITE:SQLITE_OPEN_READONLY)|SQLITE_OPEN_PRIVATECACHE,nullptr);
+        if (rc!=SQLITE_OK) { if(db)sqlite3_close(db);db=nullptr;return; }
+        if (write && sqlite3_exec(db,"PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL",nullptr,nullptr,nullptr)!=SQLITE_OK) {
+            sqlite3_close(db);db=nullptr;
+        }
+    }
+    ~Db(){ if(db)sqlite3_close(db); }
+    Db(const Db&)=delete; Db& operator=(const Db&)=delete;
+    bool marker(const fs::path& root,const AnonymousDropScope& s) const {
+        if (!db||!validPacket(s)) return false;
+        sqlite3_stmt* raw=nullptr;
+        const auto rc=sqlite3_prepare_v2(db,R"sql(SELECT 1 FROM wb_cpp_intake_fixture_scope
+            WHERE singleton=1 AND kind='anonymous-copy-redrop-v2' AND complete=1
+              AND root=? COLLATE BINARY AND account=? COLLATE BINARY AND generation=? AND serial=?)sql",-1,&raw,nullptr);
+        std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> q(raw,sqlite3_finalize);
+        if (rc!=SQLITE_OK) return false;
+        const auto r=utf8(root); const auto& first=s.tasks.front();
+        if (sqlite3_bind_text(q.get(),1,r.c_str(),-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_bind_text(q.get(),2,first.account.c_str(),-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+            sqlite3_bind_int64(q.get(),3,first.sessionGeneration)!=SQLITE_OK ||
+            sqlite3_bind_int64(q.get(),4,first.observationSerial)!=SQLITE_OK) return false;
+        return sqlite3_step(q.get())==SQLITE_ROW && sqlite3_step(q.get())==SQLITE_DONE;
+    }
+};
+std::vector<std::string> spellings(const fs::path& source) {
+    const auto stem=QString::fromStdWString(source.stem().wstring());
+    std::vector<std::string> names{utf8(stem)};
+    // Recognize a bounded download-number suffix (including full-width forms).
+    // Keep the literal spelling as well; these are evidence for a picker only.
+    const QRegularExpression suffix(QStringLiteral(R"(^(.+?)\s*(?:\([0-9０-９]{1,8}\)|（[0-9０-９]{1,8}）)$)"));
+    const auto m=suffix.match(stem);
+    if (m.hasMatch()) {
+        auto shorter=utf8(m.captured(1).trimmed());
+        if (!shorter.empty() && shorter!=names.front()) names.push_back(std::move(shorter));
+    }
+    return names;
+}
+struct Review {
+    bool valid{},ambiguous{};
+    std::vector<AnonymousIntakeChoice> candidates;
+    std::optional<OrdinarySourceFingerprint> source;
+};
+bool sameReview(const Review& a,const Review& b) {
+    return a.valid && b.valid && a.ambiguous==b.ambiguous && a.source && a.source==b.source &&
+        a.candidates.size()==b.candidates.size() &&
+        std::equal(a.candidates.begin(),a.candidates.end(),b.candidates.begin(),sameChoice);
+}
+Review review(const fs::path& root,const AnonymousDropScope& s,const fs::path& source,std::stop_token stop) try {
+    if(stop.stop_requested()) return {};
+    { Db marker(root,false); if(!marker.marker(root,s)) return {}; }
+    // Read only basic attributes here. The actual fingerprint and receipt
+    // path later pin/validate handles; neither directories nor reparse leaves
+    // should even offer a Word picker.
+    const auto parent=GetFileAttributesW(source.parent_path().c_str());
+    const auto attrs=GetFileAttributesW(source.c_str());
+    if(parent==INVALID_FILE_ATTRIBUTES || !(parent&FILE_ATTRIBUTE_DIRECTORY) ||
+       (parent&FILE_ATTRIBUTE_REPARSE_POINT) || attrs==INVALID_FILE_ATTRIBUTES ||
+       (attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) return {};
+    const PacketViews packet(s);
+    const auto names=spellings(source); std::vector<std::string_view> views;
+    for(const auto& n:names)views.push_back(n);
+    ProjectStore store(root/"fixture.sqlite");
+    auto projected=store.projectIntakeReview(packet.scope,
+        static_cast<std::uint64_t>(s.tasks.front().sessionGeneration),packet.observed,views);
+    if (!projected || stop.stop_requested()) return {};
+    Review result{true,projected->needsDisambiguation,{},{}};
+    if(projected->bindings.size()!=projected->visible.size())return {};
+    for(std::size_t index=0;index<projected->visible.size();++index) {
+        const auto& id=projected->visible[index];
+        const auto& binding=projected->bindings[index];
+        if(binding.id!=id)return {};
+        // Use the same real SQLite statement's binding evidence, never the
+        // supplied packet's projectId -> title association on its own.
+        const AnonymousIntakeChoice actual{id.projectId,binding.account,binding.task,binding.title,binding.revision,
+            s.tasks.front().sessionGeneration,s.tasks.front().observationSerial,binding.remoteRound,id.localReworkRound};
+        auto found=std::find_if(s.tasks.begin(),s.tasks.end(),[&](const auto& c){return c.projectId==id.projectId;});
+        if(found==s.tasks.end() || !sameChoice(*found,actual))return {};
+        if(actual.localRound==1 && actual.remoteRound==1) result.candidates.push_back(actual);
+        else result.ambiguous=true;
+    }
+    if(!result.candidates.empty()) {
+        result.source=fingerprintOrdinaryWord(source,stop);
+        if(!result.source || stop.stop_requested())return {};
+    }
+    return result;
+} catch(...) { return {}; }
+
+struct Work {
+    DurableIntakeReceipt receipt{};
+    std::optional<OrdinaryStageRequest> request;
+    bool boardReadBack{},reviewChanged{},payloadVerified{};
+    std::size_t materialCount{};
+    // Hold actual registered target through board validation and completion
+    // delivery; do not retain a default-stream lease in the UI indefinitely.
+    std::shared_ptr<VerifiedOrdinaryWord> heldPayload;
+};
+void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,const AnonymousIntakeChoice& selected,
+               std::stop_token stop)
+{
+    if(!result.request || (result.receipt.state!=DurableIntakeState::committed &&
+        result.receipt.state!=DurableIntakeState::replayed_receipt))return;
+    {
+        // Metadata receipt alone is NOT proof of current physical delivery
+        // material. Retain and hash the actual original copied target before
+        // displaying/acknowledging it; the helper does no SQL writes.
+        Db db(root,true);
+        if(stop.stop_requested()||!db.marker(root,s))return;
+        auto lease=retainAnonymousWordReceiptPayload(db.db,selected,*result.request,result.receipt,stop);
+        if(!lease)return;
+        result.heldPayload=std::make_shared<VerifiedOrdinaryWord>(std::move(*lease));
+    }
+    const auto proof=result.heldPayload->fingerprint();
+    if(!proof)return;
+    result.payloadVerified=result.heldPayload->matches(*proof);
+    if(!result.payloadVerified || stop.stop_requested())return;
+    { Db marker(root,false); if(!marker.marker(root,s))return; }
+    const PacketViews packet(s);
+    ProjectStore board(root/"fixture.sqlite");
+    const auto rows=board.listProjects({},std::nullopt,false,std::nullopt,&packet.scope);
+    const auto found=std::find_if(rows.projects.begin(),rows.projects.end(),[&](const auto& p){
+        return p.id==selected.projectId && p.status==Status::ready;
+    });
+    if(found==rows.projects.end())return;
+    const auto materials=board.listRegisteredMaterials(selected.projectId);
+    result.materialCount=materials.files.size();
+    result.boardReadBack=!materials.incomplete && !materials.unavailable &&
+        materials.files.size()==1 && !materials.files.front().zipArchive &&
+        materials.files.front().filename==utf8(result.request->source.filename()) &&
+        materials.files.front().bytes==result.request->bytes;
+    result.payloadVerified=result.heldPayload->matches(*proof);
+    result.boardReadBack=result.boardReadBack && result.payloadVerified && !stop.stop_requested();
+}
+
+Work receive(const fs::path& root,const AnonymousDropScope& s,const fs::path& src,
+             const AnonymousIntakeChoice& selected,const Review& approved,const std::string& op,std::stop_token stop) {
+    Work result;
+    try {
+        const auto fresh=review(root,s,src,stop);
+        if(stop.stop_requested())return result;
+        if(!sameReview(approved,fresh) || !std::any_of(fresh.candidates.begin(),fresh.candidates.end(),
+            [&](const auto& c){return sameChoice(c,selected);})) {
+            result.reviewChanged=true; return result;
+        }
+        OrdinaryStageRequest req{src,root/"work"/("WB-"+std::to_string(selected.projectId)),
+                                 approved.source->bytes,approved.source->sha256,op,approved.source};
+        {
+            Db db(root,true);
+            if(!db.marker(root,s)||stop.stop_requested())return result;
+            result.request=req;
+            result.receipt=intakeAnonymousRegisteredWord(db.db,selected,req,stop);
+        }
+#ifdef WORKBOX_ANON_QT_DROP_TEST
+        // Failure injection: actual durable commit succeeded, presentation
+        // readback unavailable. Never manufacture a receipt for this test.
+        if(result.receipt.state==DurableIntakeState::committed && anonymousQtDropTestLoseReadback())
+            return result;
+#endif
+        readBoard(result,root,s,selected,stop);
+    } catch(...) {}
+    return result;
+}
+Work queryExisting(const fs::path& root,const AnonymousDropWorkers::Pending& old,
+                   const fs::path& source,const Review& approved,std::stop_token stop)
+{
+    Work result;result.request=old.request;
+    try {
+        if(stop.stop_requested())return result;
+        const auto fresh=review(root,old.scope,source,stop);
+        if(stop.stop_requested())return result;
+        if(source!=old.request.source || approved.source!=old.request.approvedSource || !sameReview(approved,fresh)) {
+            result.reviewChanged=true;return result;
+        }
+        {
+            Db db(root,true);
+            if(stop.stop_requested()||!db.marker(root,old.scope))return result;
+            result.receipt=lookupAnonymousRegisteredWord(db.db,old.selected,old.request);
+        }
+        readBoard(result,root,old.scope,old.selected,stop);
+    } catch(...) {}
+    return result;
+}
+}
+
+AnonymousDropWorkers::~AnonymousDropWorkers(){drain();}
+bool AnonymousDropWorkers::hasActive(std::int64_t projectId) const noexcept {
+    return projectId>0 && std::any_of(active_.begin(),active_.end(),[&](const auto& x){return x.projectId==projectId;});
+}
+QThread* AnonymousDropWorkers::create(std::function<void()> work,std::shared_ptr<std::stop_source> stop,std::int64_t projectId)
+{
+    if(draining_ || hasActive(projectId))return nullptr;
+    auto* thread=QThread::create(std::move(work));
+    thread->setParent(&owner_);
+    active_.push_back({thread,std::move(stop),projectId});
+    QObject::connect(thread,&QThread::finished,&owner_,[this,thread]{
+        std::erase_if(active_,[thread](const auto& item){return item.thread==thread;});
+        thread->deleteLater();
+    },Qt::QueuedConnection);
+    return thread;
+}
+void AnonymousDropWorkers::remember(Pending p)
+{
+    if(p.receipt.state==DurableIntakeState::refused)return;
+    std::lock_guard lock(mutex_);
+    auto match=std::find_if(unresolved_.begin(),unresolved_.end(),[&](const auto& old){
+        return old.request.operationId==p.request.operationId;
+    });
+    if(match==unresolved_.end())unresolved_.push_back(std::move(p));
+    else *match=std::move(p);
+}
+std::optional<AnonymousDropWorkers::Pending> AnonymousDropWorkers::pendingFor(std::int64_t id) const
+{
+    std::lock_guard lock(mutex_);
+    auto match=std::find_if(unresolved_.begin(),unresolved_.end(),[&](const auto& p){return p.selected.projectId==id;});
+    return match==unresolved_.end()?std::nullopt:std::optional<Pending>{*match};
+}
+void AnonymousDropWorkers::acknowledge(std::string_view op)
+{
+    std::lock_guard lock(mutex_);
+    std::erase_if(unresolved_,[&](const auto& p){return p.request.operationId==op;});
+}
+void AnonymousDropWorkers::drain()
+{
+    if(draining_)return;
+    draining_=true;
+    // Only host shutdown calls this, never worker cancellation or widget dtor.
+    for(const auto& item:active_)item.stop->request_stop();
+    for(const auto& item:active_)item.thread->wait();
+    // All background results now live in unresolved_ or durable journal.
+    // Finish queued owner cleanup after joining; QWidget observers may be gone.
+    QCoreApplication::sendPostedEvents(&owner_,QEvent::MetaCall);
+    active_.clear();
+}
+
+AnonymousWordDropWidget::AnonymousWordDropWidget(fs::path root,ScopeProvider provider,AnonymousDropWorkers& workers,QWidget* parent)
+    : QWidget(parent),root_(std::move(root)),provider_(std::move(provider)),workers_(workers) {
+    root_.make_preferred();
+    setAcceptDrops(true);
+    auto* layout=new QVBoxLayout(this);
+    layout->addWidget(new QLabel(QStringLiteral("拖入一份 Word，确认它所属的现有项目"),this));
+    status_=new QLabel(this); status_->setObjectName("intakeStatus"); status_->setWordWrap(true);
+    layout->addWidget(status_);
+    candidateList_=new QListWidget(this);candidateList_->setObjectName("intakeCandidates");
+    candidateList_->setSelectionMode(QAbstractItemView::SingleSelection);
+    layout->addWidget(candidateList_);
+    auto* actions=new QHBoxLayout;
+    confirm_=new QPushButton(QStringLiteral("确认收件"),this);confirm_->setObjectName("intakeConfirm");
+    cancel_=new QPushButton(QStringLiteral("取消"),this);cancel_->setObjectName("intakeCancel");
+    actions->addWidget(confirm_);actions->addWidget(cancel_);layout->addLayout(actions);
+    connect(confirm_,&QPushButton::clicked,this,[this]{selectCurrent();});
+    connect(cancel_,&QPushButton::clicked,this,[this]{cancel();});
+    connect(candidateList_,&QListWidget::currentRowChanged,this,[this](int row){
+        confirm_->setEnabled(phase_==AnonymousDropPhase::choosing && row>=0);
+    });
+    setPhase(AnonymousDropPhase::idle,QStringLiteral("等待拖入本地 Word 文件"));
+}
+AnonymousWordDropWidget::~AnonymousWordDropWidget() { if(stop_)stop_->request_stop(); }
+
+bool AnonymousWordDropWidget::busy() const noexcept {
+    return phase_==AnonymousDropPhase::reviewing || phase_==AnonymousDropPhase::choosing || phase_==AnonymousDropPhase::writing;
+}
+void AnonymousWordDropWidget::setPhase(AnonymousDropPhase p,const QString& text) {
+    phase_=p; status_->setText(text);
+    if(p!=AnonymousDropPhase::choosing)candidateList_->clear();
+    candidateList_->setEnabled(p==AnonymousDropPhase::choosing);
+    confirm_->setEnabled(p==AnonymousDropPhase::choosing && candidateList_->currentRow()>=0);
+    cancel_->setEnabled(busy());
+}
+std::optional<AnonymousDropScope> AnonymousWordDropWidget::currentScope() const try {
+    if(!provider_)return std::nullopt;
+    auto s=provider_(); if(!s||!validPacket(*s))return std::nullopt;
+    return s;
+} catch(...) { return std::nullopt; }
+
+std::optional<fs::path> AnonymousWordDropWidget::sourceForMime(const QMimeData* mime,Qt::DropActions actions) const {
+    if (!mime || !(actions&Qt::CopyAction) || !mime->hasUrls()) return std::nullopt;
+    const auto urls=mime->urls();
+    if(urls.size()!=1)return std::nullopt;
+    const auto& url=urls.front();
+    if(!url.isLocalFile() || !url.host().isEmpty() || url.hasQuery() || url.hasFragment())return std::nullopt;
+    fs::path p(url.toLocalFile().toStdWString());p.make_preferred();
+    if(!plainLocal(p) ||
+       (p.parent_path()!=root_/"incoming" && p.parent_path()!=root_/"incoming-redrop" &&
+        p.parent_path()!=root_/"incoming-conflict") ||
+       p.filename().native().starts_with(L"~$") ||
+       QString::fromStdWString(p.extension().wstring()).compare(QStringLiteral(".docx"),Qt::CaseInsensitive)!=0)
+        return std::nullopt;
+    return p;
+}
+void AnonymousWordDropWidget::dragEnterEvent(QDragEnterEvent* event) {
+    if(!busy() && sourceForMime(event->mimeData(),event->possibleActions())) {
+        event->setDropAction(Qt::CopyAction);event->accept();
+    } else event->ignore();
+}
+void AnonymousWordDropWidget::dropEvent(QDropEvent* event) {
+    if (busy()) { event->ignore(); return; }
+    const auto src=sourceForMime(event->mimeData(),event->possibleActions()); const auto s=currentScope();
+    visibleReceipt_.reset(); approvedSource_.reset(); proposedScope_.reset(); candidates_.clear();
+    if (!src || !s) {
+        event->ignore();setPhase(AnonymousDropPhase::refused,QStringLiteral("未收件：仅支持当前范围的单份本地 Word"));
+        return;
+    }
+    event->setDropAction(Qt::CopyAction);event->accept();
+    source_=*src; proposedScope_=*s; candidates_.clear();candidateList_->clear();
+    const auto stop=std::make_shared<std::stop_source>();stop_=stop;
+    auto result=std::make_shared<Review>();
+    auto* thread=workers_.create([root=root_,scope=*s,source=*src,stop,result]{
+        try{*result=review(root,scope,source,stop->get_token());}catch(...){}
+    },stop);
+    if(!thread){stop_.reset();setPhase(AnonymousDropPhase::refused,QStringLiteral("后台任务不可用"));return;}
+    connect(thread,&QThread::finished,this,[this,result,scope=*s,stop]{
+        stop_.reset();
+        if(stop->stop_requested()){setPhase(AnonymousDropPhase::cancelled,QStringLiteral("已取消，未收件"));return;}
+        const auto now=currentScope();
+        if(!now || !samePacket(*now,scope) || !result->valid || result->candidates.empty()) {
+            setPhase(AnonymousDropPhase::refused,QStringLiteral("没有可确认的当前项目，请刷新任务后再试"));return;
+        }
+        candidates_=result->candidates;
+        approvedSource_=result->source;approvedAmbiguous_=result->ambiguous;
+        candidateList_->clear();
+        for(const auto& c:candidates_) candidateList_->addItem(
+            QString::fromUtf8(c.title.c_str())+QStringLiteral("  [项目 %1]").arg(c.projectId));
+        if(result->ambiguous || candidates_.size()!=1) candidateList_->setCurrentRow(-1);
+        else candidateList_->setCurrentRow(0);
+        setPhase(AnonymousDropPhase::choosing,result->ambiguous?QStringLiteral("有歧义，请明确选择项目"):QStringLiteral("请确认所属已有项目"));
+    },Qt::QueuedConnection);
+    setPhase(AnonymousDropPhase::reviewing,QStringLiteral("正在核对所属项目"));
+    thread->start();
+}
+void AnonymousWordDropWidget::selectCurrent() {
+    if(phase_!=AnonymousDropPhase::choosing)return;
+    const auto row=candidateList_->currentRow();
+    if(row<0 || static_cast<std::size_t>(row)>=candidates_.size())return;
+    const auto now=currentScope();
+    if(!now || !proposedScope_ || !samePacket(*now,*proposedScope_)) {
+        setPhase(AnonymousDropPhase::refused,QStringLiteral("登录或任务范围已变化，未收件"));return;
+    }
+    const auto choice=candidates_[row]; const auto source=source_;
+    if(!approvedSource_) {setPhase(AnonymousDropPhase::refused,QStringLiteral("源文件未核验，请重新拖放"));return;}
+    const Review approval{true,approvedAmbiguous_,candidates_,approvedSource_};
+    if(workers_.hasActive(choice.projectId)) {
+        setPhase(AnonymousDropPhase::pending,QStringLiteral("此项目仍有后台工作，未重复提交"));return;
+    }
+    const auto old=workers_.pendingFor(choice.projectId);
+    if(old && (!sameChoice(old->selected,choice) || !samePacket(old->scope,*now))) {
+        setPhase(AnonymousDropPhase::pending,QStringLiteral("此项目有旧范围的待核对收件，请先恢复；未重复提交"));return;
+    }
+    if(old && (old->request.source!=source || old->request.approvedSource!=approval.source)) {
+        setPhase(AnonymousDropPhase::pending,QStringLiteral("本次拖入的文件与待核对原请求不同，未接收新文件"));return;
+    }
+    // Never mint a new opId for an unresolved project in this host lifetime.
+    // Only the same original request evidence asks for its old durable receipt.
+    const bool checking=old.has_value();
+    const auto op=checking?old->request.operationId:utf8(QUuid::createUuid().toString(QUuid::Id128).toLower());
+    auto stop=std::make_shared<std::stop_source>();stop_=stop;
+    auto result=std::make_shared<Work>();
+    auto* owner=&workers_;
+    auto* thread=workers_.create([root=root_,scope=*now,source,choice,approval,op,stop,result,old,owner]{
+        try{
+            *result=old?queryExisting(root,*old,source,approval,stop->get_token()):receive(root,scope,source,choice,approval,op,stop->get_token());
+            if(result->request && result->receipt.state!=DurableIntakeState::refused)
+                owner->remember({scope,choice,*result->request,result->receipt});
+        }catch(...){}
+    },stop,choice.projectId);
+    if(!thread){stop_.reset();setPhase(AnonymousDropPhase::refused,QStringLiteral("后台任务不可用"));return;}
+    connect(thread,&QThread::finished,this,[this,result,scope=*now,stop,op,checking]{
+        stop_.reset(); visibleReceipt_.reset();
+        const auto now=currentScope();
+        if(!now || !samePacket(*now,scope)) {
+            setPhase(AnonymousDropPhase::pending,QStringLiteral("任务范围已变化，请刷新核对收件结果"));return;
+        }
+        const auto& r=result->receipt;
+        if((r.state==DurableIntakeState::committed || r.state==DurableIntakeState::replayed_receipt) &&
+            result->boardReadBack && r.kind!=IntakeReceiptKind::none) {
+            visibleReceipt_=r;
+            workers_.acknowledge(op);
+            const auto kind=checking?QStringLiteral("原收件回执已核对"):
+                (r.kind==IntakeReceiptKind::duplicate?QStringLiteral("重复材料已识别"):QStringLiteral("收件成功"));
+            setPhase(AnonymousDropPhase::completed,kind+QStringLiteral(" · 待交付 · 材料 %1 · 文件 %2 · 收件记录 %3")
+                .arg(result->materialCount).arg(r.workFileId).arg(r.intakeEventId));
+        } else if(result->reviewChanged) {
+            setPhase(checking?AnonymousDropPhase::pending:AnonymousDropPhase::refused,
+                checking?QStringLiteral("本次文件证据已变化，未接收新文件，原回执仍待核对"):
+                         QStringLiteral("源文件或候选项目已变化，请重新拖放确认"));
+        } else if((r.state==DurableIntakeState::committed || r.state==DurableIntakeState::replayed_receipt) &&
+                  !result->payloadVerified) {
+            setPhase(AnonymousDropPhase::pending,QStringLiteral("登记回执存在，但本地材料字节待核对，请处理；未重复提交"));
+        } else if(checking || r.state==DurableIntakeState::pending || r.state==DurableIntakeState::committed ||
+                  r.state==DurableIntakeState::replayed_receipt) {
+            setPhase(AnonymousDropPhase::pending,QStringLiteral("收件结果待核对，请勿重复提交"));
+        } else {
+            setPhase(stop->stop_requested()?AnonymousDropPhase::cancelled:AnonymousDropPhase::refused,
+                     QStringLiteral("未确认收件"));
+        }
+    },Qt::QueuedConnection);
+    setPhase(AnonymousDropPhase::writing,checking?QStringLiteral("正在核对原收件，不重复提交"):
+            QStringLiteral("后台收件中，可继续操作界面"));
+    thread->start();
+}
+void AnonymousWordDropWidget::refreshTrustedScope()
+{
+    const auto now=currentScope();
+    if(!proposedScope_ || (now && samePacket(*now,*proposedScope_)))return;
+    visibleReceipt_.reset();candidates_.clear();candidateList_->clear();approvedSource_.reset();
+    if(phase_==AnonymousDropPhase::reviewing || phase_==AnonymousDropPhase::writing) {
+        if(stop_)stop_->request_stop();
+        cancel_->setEnabled(false);
+        status_->setText(QStringLiteral("任务范围已变化，等待后台实际结果"));
+    } else {
+        proposedScope_.reset();
+        setPhase(AnonymousDropPhase::refused,QStringLiteral("任务范围已变化，请重新选择"));
+    }
+}
+void AnonymousWordDropWidget::cancel() {
+    if(phase_==AnonymousDropPhase::choosing) {
+        candidates_.clear();candidateList_->clear();proposedScope_.reset();
+        setPhase(AnonymousDropPhase::cancelled,QStringLiteral("已取消选择，未收件"));
+    } else if(stop_) {
+        stop_->request_stop();cancel_->setEnabled(false);status_->setText(QStringLiteral("正在取消，等待后台结果"));
+    }
+}
+} // namespace workbox::prototype

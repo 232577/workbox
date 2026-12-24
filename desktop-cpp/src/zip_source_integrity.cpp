@@ -65,8 +65,8 @@ bool sameLocalName(HANDLE handle, const std::filesystem::path& path)
 }
 
 template<class OnChunk>
-bool visitHeldBytes(HANDLE handle, std::int64_t expectedSize, std::string_view expectedSha256,
-                    std::stop_token stop, OnChunk onChunk)
+bool digestHeldBytes(HANDLE handle, std::int64_t expectedSize,
+                    std::stop_token stop, OnChunk onChunk,std::array<UCHAR,32>& actual)
 {
     Algorithm algorithm;
     if (BCryptOpenAlgorithmProvider(&algorithm.value, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
@@ -90,8 +90,16 @@ bool visitHeldBytes(HANDLE handle, std::int64_t expectedSize, std::string_view e
         bytes += count;
     }
     if (stop.stop_requested() || bytes != expectedSize) return false;
-    std::array<UCHAR, 32> actual{};
-    if (BCryptFinishHash(digest.value, actual.data(), static_cast<ULONG>(actual.size()), 0) < 0) return false;
+    return BCryptFinishHash(digest.value, actual.data(), static_cast<ULONG>(actual.size()), 0) >= 0 &&
+           !stop.stop_requested();
+}
+
+template<class OnChunk>
+bool visitHeldBytes(HANDLE handle,std::int64_t expectedSize,std::string_view expectedSha256,
+                    std::stop_token stop,OnChunk onChunk)
+{
+    std::array<UCHAR,32> actual{};
+    if (expectedSha256.size()!=64 || !digestHeldBytes(handle,expectedSize,stop,onChunk,actual)) return false;
     constexpr std::string_view hex = "0123456789abcdef";
     for (std::size_t i = 0; i < actual.size(); ++i) {
         if (hex[actual[i] >> 4] != expectedSha256[i * 2] || hex[actual[i] & 15] != expectedSha256[i * 2 + 1])
@@ -500,6 +508,12 @@ OrdinaryStageResult OrdinaryFileStage::prepare(OrdinaryStageRequest req, Ordinar
     const auto sourceId = readIdentity(p->source.value);
     const auto directoryId = readIdentity(p->targetParents.back()->value);
     if (!mtimeNs || !sourceId || !directoryId) return StageResult::unsafe_source_or_directory;
+    if (req.approvedSource) {
+        const auto sourceDirectory=readIdentity(p->sourceParents.back()->value);
+        if(!sourceDirectory || *req.approvedSource!=OrdinarySourceFingerprint{
+                req.bytes,req.sha256,*sourceId,*mtimeNs,*sourceDirectory})
+            return StageResult::bad_evidence_or_read;
+    }
 
     const auto stageName = L"~$workbox-intake-" +
         std::wstring(req.operationId.begin(), req.operationId.end()) + L".partial";
@@ -667,6 +681,12 @@ OrdinaryStageResult OrdinaryExistingPair::retain(OrdinaryStageRequest r, Ordinar
     const auto srcTime=readMtimeNs(src),dstTime=readMtimeNs(dst);
     if (!srcId||!dstId||!dirId||srcId==dstId||dstId->volumeSerial!=dirId->volumeSerial||!srcTime||!dstTime)
         return StageResult::unsafe_source_or_directory;
+    if (r.approvedSource) {
+        const auto sourceDirectory=readIdentity(p->sourceParents.back()->value);
+        if(!sourceDirectory || *r.approvedSource!=OrdinarySourceFingerprint{
+                r.bytes,r.sha256,*srcId,*srcTime,*sourceDirectory})
+            return StageResult::bad_evidence_or_read;
+    }
     LARGE_INTEGER srcSize{},dstSize{};
     if (!GetFileSizeEx(src,&srcSize)||!GetFileSizeEx(dst,&dstSize)||
         srcSize.QuadPart!=r.bytes||dstSize.QuadPart!=r.bytes) return StageResult::bad_evidence_or_read;
@@ -717,5 +737,82 @@ bool OrdinaryExistingPair::matches(const OrdinaryPairEvidence& expected) const n
     return false;
 #endif
 } catch (...) { return false; }
+
+
+
+#ifdef _WIN32
+struct VerifiedOrdinaryWord::Impl {
+    DirectoryChain parents;
+    File file{INVALID_HANDLE_VALUE};
+    FsPath path;
+    OrdinarySourceFingerprint proof;
+};
+#else
+struct VerifiedOrdinaryWord::Impl {};
+#endif
+VerifiedOrdinaryWord::VerifiedOrdinaryWord() noexcept=default;
+VerifiedOrdinaryWord::~VerifiedOrdinaryWord()=default;
+VerifiedOrdinaryWord::VerifiedOrdinaryWord(VerifiedOrdinaryWord&&) noexcept=default;
+bool VerifiedOrdinaryWord::retain(std::filesystem::path path,std::stop_token stop)
+{
+    impl_.reset();
+#ifdef _WIN32
+    path.make_preferred();
+    if (stop.stop_requested() || !localNtfsPath(path) || !acceptablePart(path.filename().native()) ||
+        path.filename().native().starts_with(L"~$") ||
+        CompareStringOrdinal(path.extension().c_str(),-1,L".docx",-1,TRUE)!=CSTR_EQUAL) return false;
+    auto p=std::make_unique<Impl>();
+    if (!pinDirectories(path.parent_path(),false,p->parents)) return false;
+    p->file.value=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    const auto source=p->file.value;
+    if (!ordinaryRegular(source,path)) return false;
+    const auto id=readIdentity(source),parent=readIdentity(p->parents.back()->value);
+    const auto time=readMtimeNs(source);
+    LARGE_INTEGER length{};
+    if (!id || !parent || id->volumeSerial!=parent->volumeSerial || !time ||
+        !GetFileSizeEx(source,&length) || length.QuadPart<=0 ||
+        !onlyUnnamedStream(source,length.QuadPart)) return false;
+    std::array<UCHAR,32> digest{};
+    if (!digestHeldBytes(source,length.QuadPart,stop,[](const void*,DWORD){return true;},digest))return false;
+    constexpr std::string_view hex="0123456789abcdef";
+    std::string sha;sha.reserve(64);
+    for(auto byte:digest){sha+=hex[byte>>4];sha+=hex[byte&15];}
+    p->path=std::move(path);
+    p->proof={length.QuadPart,std::move(sha),*id,*time,*parent};
+    impl_=std::move(p);
+    if(!matches(impl_->proof)||stop.stop_requested()){impl_.reset();return false;}
+    return true;
+#else
+    (void)path;(void)stop;return false;
+#endif
+}
+std::optional<OrdinarySourceFingerprint> VerifiedOrdinaryWord::fingerprint() const
+{
+#ifdef _WIN32
+    if(impl_)return impl_->proof;
+#endif
+    return std::nullopt;
+}
+bool VerifiedOrdinaryWord::matches(const OrdinarySourceFingerprint& proof) const noexcept try
+{
+#ifdef _WIN32
+    if(!impl_ || !(impl_->proof==proof))return false;
+    const auto file=impl_->file.value,parent=impl_->parents.back()->value;
+    return ordinaryRegular(file,impl_->path) &&
+        readIdentity(file)==proof.identity && readMtimeNs(file)==proof.mtimeNs &&
+        sameLocalName(parent,impl_->path.parent_path()) && readIdentity(parent)==proof.directoryIdentity &&
+        onlyUnnamedStream(file,proof.bytes);
+#else
+    (void)proof;return false;
+#endif
+}catch(...){return false;}
+
+std::optional<OrdinarySourceFingerprint> fingerprintOrdinaryWord(
+    std::filesystem::path path,std::stop_token stop)
+{
+    VerifiedOrdinaryWord lease;
+    return lease.retain(std::move(path),stop)?lease.fingerprint():std::nullopt;
+}
 
 }  // namespace workbox::prototype

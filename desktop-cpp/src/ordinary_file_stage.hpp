@@ -11,6 +11,24 @@
 
 namespace workbox::prototype {
 
+// Prepared proof for a caller-owned persistent intent. File IDs are only
+// meaningful together with the volume serial; they may be reused after deletion.
+// They do NOT establish permission or justify deletion after an ambiguous DB commit.
+struct OrdinaryFileIdentity {
+    std::uint64_t volumeSerial{};
+    std::array<std::uint8_t, 16> fileId{};
+    bool operator==(const OrdinaryFileIdentity&) const = default;
+};
+// Full source evidence captured before a human confirms the selection.
+struct OrdinarySourceFingerprint {
+    std::int64_t bytes{};
+    std::string sha256;
+    OrdinaryFileIdentity identity;
+    std::int64_t mtimeNs{};
+    OrdinaryFileIdentity directoryIdentity;
+    bool operator==(const OrdinarySourceFingerprint&) const = default;
+};
+
 // Restrictive import backend, not an authorization decision or a DB transaction.
 // The caller supplies an existing private project directory and a fresh check of
 // its authenticated account/session, project, revision, editable round and path.
@@ -23,6 +41,7 @@ struct OrdinaryStageRequest {
     std::string sha256;
     // Fresh, durable operation ID supplied by the coordinator, exactly 32 lower-hex.
     std::string operationId;
+    std::optional<OrdinarySourceFingerprint> approvedSource;
 };
 using OrdinaryScopeCheck = std::function<bool(const OrdinaryStageRequest&)>;
 enum class OrdinaryStageResult {
@@ -30,14 +49,6 @@ enum class OrdinaryStageResult {
     streams_unsupported, bad_evidence_or_read, staging_io, publish_conflict_or_io, no_stage
 };
 
-// Prepared proof for a caller-owned persistent intent. File IDs are only
-// meaningful together with the volume serial; they may be reused after deletion.
-// They do NOT establish permission or justify deletion after an ambiguous DB commit.
-struct OrdinaryFileIdentity {
-    std::uint64_t volumeSerial{};
-    std::array<std::uint8_t, 16> fileId{};
-    bool operator==(const OrdinaryFileIdentity&) const = default;
-};
 struct OrdinaryStageIntent {
     std::string operationId;
     std::filesystem::path sourcePath, stagedPath, finalPath;
@@ -123,5 +134,31 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+
+// Read-only discovery for a local ordinary Word. The hash is not permission:
+// the durable coordinator will later open/verify exact bytes again under scope.
+
+// A held, read-only ordinary Word lease for receipt payload verification.
+// Fingerprint covers actual current bytes and both file and parent directory
+// NTFS identities. Never writes/removes this file or assigns it to a project.
+class VerifiedOrdinaryWord {
+public:
+    VerifiedOrdinaryWord() noexcept;
+    ~VerifiedOrdinaryWord();
+    VerifiedOrdinaryWord(VerifiedOrdinaryWord&&) noexcept;
+    VerifiedOrdinaryWord& operator=(VerifiedOrdinaryWord&&) = delete;
+    VerifiedOrdinaryWord(const VerifiedOrdinaryWord&) = delete;
+    VerifiedOrdinaryWord& operator=(const VerifiedOrdinaryWord&) = delete;
+    bool retain(std::filesystem::path,std::stop_token stop={});
+    std::optional<OrdinarySourceFingerprint> fingerprint() const;
+    bool matches(const OrdinarySourceFingerprint&) const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+std::optional<OrdinarySourceFingerprint> fingerprintOrdinaryWord(
+    std::filesystem::path file, std::stop_token stop = {});
 
 }  // namespace workbox::prototype

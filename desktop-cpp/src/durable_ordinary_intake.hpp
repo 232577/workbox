@@ -40,4 +40,17 @@ struct DurableIntakeReceipt {
 DurableIntakeReceipt intakeAnonymousRegisteredWord(
     sqlite3*, const AnonymousIntakeChoice&, const OrdinaryStageRequest&, std::stop_token = {});
 
+// Existing operation receipt only; no new reservation, stage, or duplicate
+// event. Refused or pending means this caller cannot establish a receipt.
+DurableIntakeReceipt lookupAnonymousRegisteredWord(
+    sqlite3*,const AnonymousIntakeChoice&,const OrdinaryStageRequest&);
+
+// Historical receipt metadata does not prove the existing material still
+// has the registered identity/bytes. Query the original copied anchor,
+// verify its actual held payload without a SQLite transaction around hashing,
+// then recheck exact receipt, scope, anchor and held metadata. No mutations.
+std::optional<VerifiedOrdinaryWord> retainAnonymousWordReceiptPayload(
+    sqlite3*,const AnonymousIntakeChoice&,const OrdinaryStageRequest&,
+    const DurableIntakeReceipt&,std::stop_token={});
+
 } // namespace workbox::prototype

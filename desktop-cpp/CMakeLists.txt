@@ -212,6 +212,23 @@ if(BUILD_TESTING)
                 --test "$<TARGET_FILE:project_store_test>" --verify-native-save)
     if(WORKBOX_CPP_BUILD_GUI)
         find_package(Qt6 6.8 REQUIRED COMPONENTS Test Network)
+        if(WIN32)
+            # Anonymous Qt harness only; don't link the widget into the current app.
+            # Same actual native implementations, with the existing COPY_TEST hook
+            # only in this executable to pause a real copy while testing GUI responsiveness.
+            add_executable(anonymous_qt_word_drop_test tests/anonymous_qt_word_drop_test.cpp
+                src/anonymous_word_drop_widget.cpp src/project_store.cpp src/durable_ordinary_intake.cpp src/zip_source_integrity.cpp)
+            target_include_directories(anonymous_qt_word_drop_test PRIVATE src)
+            target_compile_features(anonymous_qt_word_drop_test PRIVATE cxx_std_20)
+            target_compile_definitions(anonymous_qt_word_drop_test PRIVATE WORKBOX_ORDINARY_STAGE_TEST WORKBOX_DURABLE_INTAKE_COPY_TEST WORKBOX_ANON_QT_DROP_TEST)
+            target_link_libraries(anonymous_qt_word_drop_test PRIVATE Qt6::Widgets Qt6::Test Threads::Threads winsqlite3 bcrypt)
+            if(MSVC)
+                target_compile_options(anonymous_qt_word_drop_test PRIVATE /utf-8)
+            endif()
+            add_test(NAME cpp_anonymous_qt_word_drop COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_qt_word_drop.py" "$<TARGET_FILE:anonymous_qt_word_drop_test>")
+            set_tests_properties(cpp_anonymous_qt_word_drop PROPERTIES TIMEOUT 120)
+        endif()
         add_executable(collaboration_http_test tests/collaboration_http_test.cpp src/collaboration_http.cpp)
         target_include_directories(collaboration_http_test PRIVATE src)
         target_compile_features(collaboration_http_test PRIVATE cxx_std_20)

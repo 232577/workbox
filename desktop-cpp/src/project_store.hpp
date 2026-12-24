@@ -181,9 +181,16 @@ struct IntakeReviewId {
     std::int64_t projectId, localReworkRound;
     bool operator==(const IntakeReviewId&) const = default;
 };
+// Actual same-statement binding evidence for visible candidates only.
+struct IntakeReviewBinding {
+    IntakeReviewId id;
+    std::string account,task,title,revision;
+    std::int64_t remoteRound{};
+};
 struct IntakeReviewProjection {
     std::vector<IntakeReviewId> visible;
     bool needsDisambiguation{true};
+    std::vector<IntakeReviewBinding> bindings;
 };
 
 struct ProjectNamePreview {

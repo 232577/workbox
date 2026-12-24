@@ -101,6 +101,7 @@ bool suitable(const AnonymousIntakeChoice& c, const OrdinaryStageRequest& r)
         c.remoteRound==1 && c.localRound==1 && !c.account.empty() && !c.task.empty() &&
         !c.title.empty() && !c.revision.empty() && r.bytes>0 && ext==".docx" &&
         lowerHex(r.sha256,64) && lowerHex(r.operationId,32) &&
+        (!r.approvedSource || (r.approvedSource->bytes==r.bytes && r.approvedSource->sha256==r.sha256)) &&
         r.operationId != std::string(32,'0') &&
         r.source.is_absolute() && r.directory.is_absolute() &&
         r.source==r.source.lexically_normal() && r.directory==r.directory.lexically_normal();
@@ -128,6 +129,7 @@ std::string encode(std::initializer_list<std::string_view> fields)
     for (const auto v:fields) { s+=std::to_string(v.size()); s+=':'; s+=v; }
     return s;
 }
+std::string identityKey(const OrdinaryFileIdentity&);
 Paths paths(const AnonymousIntakeChoice& c, const OrdinaryStageRequest& r)
 {
     Paths p{utf8(r.source),utf8(r.directory),utf8(r.directory/r.source.filename()),
@@ -136,6 +138,8 @@ Paths paths(const AnonymousIntakeChoice& c, const OrdinaryStageRequest& r)
                   std::to_string(c.sessionGeneration),std::to_string(c.observationSerial),
                   std::to_string(c.remoteRound),std::to_string(c.localRound),
                   p.source,p.workspace,p.final,p.stage,std::to_string(r.bytes),r.sha256});
+    if(r.approvedSource) p.key+=encode({"approved-source-v2",identityKey(r.approvedSource->identity),
+                                      std::to_string(r.approvedSource->mtimeNs),identityKey(r.approvedSource->directoryIdentity)});
     return p;
 }
 std::string identityKey(const OrdinaryFileIdentity& id)
@@ -384,7 +388,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved')
         const auto pending=DurableIntakeReceipt{State::pending,0,0};
         auto requestMatches=[&](const OrdinaryStageRequest& staged) {
             return staged.source==r.source && staged.directory==r.directory &&
-                staged.operationId==r.operationId && staged.bytes==r.bytes && staged.sha256==r.sha256;
+                staged.operationId==r.operationId && staged.bytes==r.bytes && staged.sha256==r.sha256 &&
+                staged.approvedSource==r.approvedSource;
         };
         auto current=[&](const char* phase) {
             if (!fresh(db,choice,r,p) || existing(db,choice,r,p)!=Existing::samePending ||
@@ -543,5 +548,72 @@ DurableIntakeReceipt intakeAnonymousRegisteredWord(
     // A failed rollback must never allow this connection to continue normal work.
     if (!sqlite3_get_autocommit(db)) return {State::pending,0,0,true};
     return receipt;
+}
+
+DurableIntakeReceipt lookupAnonymousRegisteredWord(
+    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input)
+{
+    if(!db || !sqlite3_get_autocommit(db)) return {};
+    for(auto* q=sqlite3_next_stmt(db,nullptr);q;q=sqlite3_next_stmt(db,q))
+        if(sqlite3_stmt_busy(q)) return {};
+    try {
+        OrdinaryStageRequest r=input; r.source.make_preferred(); r.directory.make_preferred();
+        if(!suitable(choice,r)||!enabledDb(db))return {};
+        const auto p=paths(choice,r);
+        DurableIntakeReceipt receipt;
+        {
+            Transaction snapshot(db,false);
+            if(fresh(db,choice,r,p)) {
+                const auto stored=existing(db,choice,r,p);
+                if(stored==Existing::samePending)receipt={State::pending,0,0};
+                else if(stored==Existing::sameCommitted)receipt=readReceipt(db,choice,r,p,State::replayed_receipt);
+            }
+            snapshot.commit();
+        }
+        return receipt;
+    } catch(...) {
+        return {State::pending,0,0,!sqlite3_get_autocommit(db)};
+    }
+}
+
+std::optional<VerifiedOrdinaryWord> retainAnonymousWordReceiptPayload(
+    sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input,
+    const DurableIntakeReceipt& expected,std::stop_token stop)
+{
+    if(!db || !sqlite3_get_autocommit(db) || stop.stop_requested())return std::nullopt;
+    for(auto* q=sqlite3_next_stmt(db,nullptr);q;q=sqlite3_next_stmt(db,q))
+        if(sqlite3_stmt_busy(q))return std::nullopt;
+    try {
+        OrdinaryStageRequest r=input;r.source.make_preferred();r.directory.make_preferred();
+        if(!suitable(choice,r)||!enabledDb(db)||
+           (expected.state!=State::committed && expected.state!=State::replayed_receipt))return std::nullopt;
+        const auto p=paths(choice,r);
+        auto inspect=[&]()->std::optional<Slot>{
+            if(!fresh(db,choice,r,p))return std::nullopt;
+            const auto actual=readReceipt(db,choice,r,p,State::replayed_receipt);
+            if(actual.state!=State::replayed_receipt || actual.workFileId!=expected.workFileId ||
+                actual.intakeEventId!=expected.intakeEventId || actual.kind!=expected.kind)return std::nullopt;
+            return selectSlot(db,choice,r,p);
+        };
+        std::optional<Slot> prior;
+        {
+            Transaction snapshot(db,false);
+            prior=inspect();
+            snapshot.commit();
+        }
+        if(!prior || !prior->duplicate || stop.stop_requested())return std::nullopt;
+        VerifiedOrdinaryWord held;
+        if(!held.retain(r.directory/r.source.filename(),stop))return std::nullopt;
+        const auto proof=held.fingerprint();
+        if(!proof||proof->bytes!=r.bytes||proof->sha256!=r.sha256||proof->mtimeNs!=prior->mtimeNs||
+            identityKey(proof->identity)!=prior->payloadId||
+            identityKey(proof->directoryIdentity)!=prior->directoryId)return std::nullopt;
+        {
+            Transaction snapshot(db,false);
+            if(inspect()!=prior || !held.matches(*proof) || stop.stop_requested())return std::nullopt;
+            snapshot.commit();
+        }
+        return std::optional<VerifiedOrdinaryWord>{std::move(held)};
+    }catch(...){return std::nullopt;}
 }
 } // namespace workbox::prototype
