@@ -484,6 +484,9 @@ public:
     };
     std::function<void(const QModelIndex&)> openProject;
     std::function<void()> copySelection;
+    std::function<void()> selectVisibleProjects;
+    std::function<void(bool)> keyboardSelectionChanged;
+    bool pointerPreservesOtherLanes() const { return pointerModifiers_.testFlag(Qt::ControlModifier); }
     std::function<std::optional<InlineDelivery>(const QModelIndex&)> deliveryState;
     std::function<void(std::int64_t)> deliver;
 
@@ -524,6 +527,16 @@ protected:
         QListView::scrollContentsBy(dx, dy);
         scheduleDeliveryControls();
     }
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        pointerModifiers_ = event->modifiers();
+        QListView::mousePressEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        QListView::mouseReleaseEvent(event);
+        pointerModifiers_ = Qt::NoModifier;
+    }
     void mouseDoubleClickEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier &&
@@ -535,6 +548,11 @@ protected:
     }
     void keyPressEvent(QKeyEvent* event) override
     {
+        if (selectVisibleProjects && event->matches(QKeySequence::SelectAll)) {
+            selectVisibleProjects();
+            event->accept();
+            return;
+        }
         if (copySelection && event->matches(QKeySequence::Copy)) {
             copySelection();
             event->accept();
@@ -546,9 +564,15 @@ protected:
             event->accept();
             return;
         }
+        // Qt remains responsible for focus, arrows, Shift range and Space
+        // selection. Synchronize only a real native selection change.
+        const auto before = selectionModel() ? selectionModel()->selection() : QItemSelection{};
         QListView::keyPressEvent(event);
+        if (keyboardSelectionChanged && selectionModel() && before != selectionModel()->selection())
+            keyboardSelectionChanged(event->modifiers().testFlag(Qt::ControlModifier));
     }
 private:
+    Qt::KeyboardModifiers pointerModifiers_{};
     void refreshDeliveryControls()
     {
         if (!isVisible() || !model()) return;
@@ -1239,6 +1263,14 @@ public:
         // Keep the high-water mark after logout so an in-flight callback cannot restore it.
         if (namePreviewDialog_) namePreviewDialog_->reject();
         if(historyDialog_)historyDialog_->invalidate();
+        if (siteBoardTrial_ && (siteBoardTrial_->account != scope.account ||
+            siteBoardTrial_->sessionGeneration != scope.sessionGeneration ||
+            (siteBoardTrial_->complete && !scope.complete))) {
+            const QSignalBlocker block(table_->selectionModel());
+            table_->selectionModel()->clear();
+            detailOpen_ = false;
+            if (boardFirst_ && view_->currentIndex() != 0) detailsPane_->hide();
+        }
         siteBoardTrial_ = std::move(scope);
         return true;
     }
@@ -1792,9 +1824,28 @@ private:
                     detailOpen_ = true;
                     updateDetailsPaneVisibility();
                 };
+                workspaceLane->selectVisibleProjects = [this, lane, proxy] {
+                    selectBoardProjects(*lane, *proxy);
+                };
+                workspaceLane->keyboardSelectionChanged = [this, lane, proxy](bool preserveOtherLanes) {
+                    if (!searchTimer_.isActive()) syncLaneSelection(*lane, *proxy, lane->currentIndex(), preserveOtherLanes);
+                };
                 workspaceLane->copySelection = [this, lane, proxy] {
-                    const auto mapped = syncLaneSelection(*lane, *proxy, lane->currentIndex());
-                    copyProjectNames(mapped, true);
+                    if (searchTimer_.isActive()) return;
+                    // The table's canonical selection is already global. Do
+                    // not silently narrow it to the lane receiving Ctrl+C.
+                    // A changed native lane selection is reconciled first.
+                    std::vector<int> local, projected;
+                    for (const auto& index : lane->selectionModel()->selectedIndexes()) {
+                        const auto row = proxy->mapToSource(index);
+                        if (row.isValid()) local.push_back(row.row());
+                    }
+                    for (const auto& row : table_->selectionModel()->selectedRows())
+                        if (proxy->mapFromSource(row).isValid()) projected.push_back(row.row());
+                    std::sort(local.begin(), local.end());
+                    std::sort(projected.begin(), projected.end());
+                    if (local != projected) syncLaneSelection(*lane, *proxy, lane->currentIndex());
+                    copyProjectNames(table_->selectionModel()->selectedRows(), true);
                 };
                 if (keys[i] == Status::ready && delivery_) {
                     workspaceLane->deliveryState = [this, proxy](const QModelIndex& index)
@@ -1821,9 +1872,10 @@ private:
                 bar->setEnabled(maximum > minimum);
             });
             bar->setEnabled(false);
-            connect(lane, &QListView::clicked, this, [this, lane, proxy](const QModelIndex& visible) {
+            connect(lane, &QListView::clicked, this, [this, lane, proxy, workspaceLane](const QModelIndex& visible) {
                 if (boardFirst_) {
-                    if (proxy->mapToSource(visible).isValid()) syncLaneSelection(*lane, *proxy, visible);
+                    if (!searchTimer_.isActive() && proxy->mapToSource(visible).isValid())
+                        syncLaneSelection(*lane, *proxy, visible, workspaceLane->pointerPreservesOtherLanes());
                     return;
                 }
                 const auto source = proxy->mapToSource(visible);
@@ -1843,11 +1895,52 @@ private:
 #endif
     }
 
+    void selectBoardProjects(QListView& lane, const ProjectLaneModel& proxy)
+    {
+        if (!boardFirst_ || view_->currentIndex() != 1 || searchTimer_.isActive()) return;
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
+        if (anonymousWordBoardSuspended_ || anonymousWordBoardRendering_) return;
+#endif
+        if (detailOpen_) {
+            if (detailsProject_) {
+                bool belongs = false;
+                for (int row = 0; row < model_->rowCount(); ++row)
+                    if (model_->projectAt(row)->id == *detailsProject_) {
+                        belongs = proxy.mapFromSource(model_->index(row,0)).isValid();
+                        break;
+                    }
+                if (!belongs) return;
+            }
+            lane.selectAll();
+            syncLaneSelection(lane, proxy, lane.currentIndex());
+            return;
+        }
+        // ProjectModel is the current filtered scope, without batch headings.
+        // Selection is independent of materialization/scroll position.
+        QItemSelection rows;
+        if (model_->rowCount() > 0) rows.select(model_->index(0,0),model_->index(model_->rowCount()-1,0));
+        const auto focused = proxy.mapToSource(lane.currentIndex());
+        auto* selection = table_->selectionModel();
+        {
+            const QSignalBlocker block(selection);
+            selection->select(rows,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+            selection->setCurrentIndex(focused.isValid() ? focused : model_->index(0,0),QItemSelectionModel::NoUpdate);
+        }
+        updateDetails();
+    }
+
     QModelIndexList syncLaneSelection(QListView& lane, const ProjectLaneModel& proxy,
-                                      const QModelIndex& preferred)
+                                      const QModelIndex& preferred, bool preserveOtherLanes = false)
     {
         QModelIndexList mapped;
         QItemSelection rows;
+        if (preserveOtherLanes && !detailOpen_) {
+            for (const auto& selected : table_->selectionModel()->selectedRows())
+                if (!proxy.mapFromSource(selected).isValid()) {
+                    rows.select(selected,selected);
+                    mapped.append(selected);
+                }
+        }
         for (const auto& index : lane.selectionModel()->selectedIndexes()) {
             const auto source = proxy.mapToSource(index);
             if (!source.isValid()) continue;
@@ -2525,6 +2618,7 @@ private:
 
     void copyProjectNames(QModelIndexList selected, bool startFromBoard)
     {
+        if (searchTimer_.isActive()) return;
         std::sort(selected.begin(), selected.end(), [](const auto& a, const auto& b) {
             return a.row() < b.row();
         });

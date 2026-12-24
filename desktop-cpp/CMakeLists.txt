@@ -521,6 +521,11 @@ if(BUILD_TESTING)
 
         add_executable(project_window_test tests/project_window_test.cpp)
         target_link_libraries(project_window_test PRIVATE workbox_prototype_window Qt6::Test)
+        add_executable(board_cross_lane_selection_test tests/board_cross_lane_selection_test.cpp)
+        target_link_libraries(board_cross_lane_selection_test PRIVATE workbox_prototype_window Qt6::Test)
+        add_test(NAME cpp_board_native_cross_lane_selection COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_board_cross_lane_selection.py" "$<TARGET_FILE:board_cross_lane_selection_test>")
+        set_tests_properties(cpp_board_native_cross_lane_selection PROPERTIES TIMEOUT 85)
         if(WIN32)
             add_executable(delivery_history_window_test tests/delivery_history_window_test.cpp)
             target_link_libraries(delivery_history_window_test PRIVATE workbox_prototype_window Qt6::Test)
