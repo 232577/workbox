@@ -1,4 +1,8 @@
 #include "prototype_window.hpp"
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+#include "fluent_workspace_bootstrap.hpp"
+#include <QDebug>
+#endif
 #include "tray_session.hpp"
 #ifdef WORKBOX_CPP_NATIVE_BOARD_FIXTURE
 #include "native_board_fixture.hpp"
@@ -94,9 +98,20 @@ private:
 int main(int argc, char* argv[])
 {
     const auto entered = Clock::now();
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+    workbox::prototype::prepareFluentWorkspace();
+#endif
     QApplication app(argc, argv);
     const auto qtReady = Clock::now();
     QCoreApplication::setApplicationName(QStringLiteral("WorkBoxCppPrototype"));
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+    try {
+        workbox::prototype::initializeFluentWorkspace();
+    } catch (const std::exception& error) {
+        qCritical("Required Fluent workspace resources unavailable: %s",error.what());
+        return 6; // No silent native/blank-font fallback.
+    }
+#endif
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("使用匿名 SQLite 数据副本体验 WorkBox C++ 原型"));
     parser.addHelpOption();

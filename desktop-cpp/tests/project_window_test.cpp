@@ -1,4 +1,7 @@
 #include "prototype_window.hpp"
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+#include "fluent_workspace_bootstrap.hpp"
+#endif
 #include "original_site_snapshot.hpp"
 #include "project_store.hpp"
 #include "board_projection_reference.hpp"
@@ -1730,8 +1733,14 @@ void testImportedWorkspace(const std::filesystem::path& source, bool registered)
 
 int main(int argc, char* argv[])
 {
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+    workbox::prototype::prepareFluentWorkspace();
+#endif
     QApplication app(argc, argv);
     try {
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+        workbox::prototype::initializeFluentWorkspace();
+#endif
         check(app.arguments().size() >= 2, "Specify an anonymous fixture database.");
         const QTemporaryDir preferenceRoot;
         check(preferenceRoot.isValid(), "Cannot create private test preferences.");

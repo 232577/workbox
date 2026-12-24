@@ -2,7 +2,14 @@ cmake_minimum_required(VERSION 3.24)
 project(WorkBoxCppPrototype LANGUAGES CXX)
 
 option(WORKBOX_CPP_BUILD_GUI "Build the Qt Widgets prototype" ON)
+# Explicit opt-in only; ordinary target and packaging remain native by default.
+option(WORKBOX_CPP_FLUENT_STYLE "Use verified offline FluentQt source in the ordinary WorkBoxCppPrototype" OFF)
+set(WORKBOX_CPP_FLUENT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/FluentQt" CACHE PATH
+    "Location of the exact, separately provisioned 391-file FluentQt source kit")
 option(WORKBOX_CPP_STARTUP_PERF_FIXTURE "Build the isolated anonymous startup instrumentation executable" OFF)
+if(WORKBOX_CPP_FLUENT_STYLE AND (NOT WORKBOX_CPP_BUILD_GUI OR WORKBOX_CPP_STARTUP_PERF_FIXTURE))
+    message(FATAL_ERROR "Fluent product style requires ordinary GUI and cannot mix with the isolated startup performance fixture")
+endif()
 # Historical SDK comparison only; default build and installer remain unchanged.
 option(WORKBOX_CPP_ZIP_METADATA_CHECKER "Build the isolated native ZIP metadata comparison" OFF)
 set(WORKBOX_CPP_ZIP_QA_NTFS_ROOT "" CACHE PATH "Verified private NTFS working directory for ZIP fixture tests")
@@ -113,12 +120,58 @@ if(WORKBOX_CPP_BUILD_GUI)
         target_compile_options(workbox_original_site_snapshot PUBLIC /utf-8)
     endif()
 
+    if(WORKBOX_CPP_FLUENT_STYLE)
+        find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Widgets)
+        include(cmake/VerifyFluentQtSource.cmake)
+        workbox_verify_fluent_source("${WORKBOX_CPP_FLUENT_SOURCE_DIR}")
+        foreach(flag BUILD_TESTS BUILD_GALLERY BUILD_SPATIAL BUILD_EXAMPLES BUILD_PYSIDE6_BINDINGS
+                     BUILD_WEBASSEMBLY_SUPPORT INSTALL ENABLE_GALLERY_PACKAGING ENABLE_SANITIZERS)
+            set(FLUENT_QT_${flag} OFF)
+        endforeach()
+        add_subdirectory("${WORKBOX_CPP_FLUENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/fluent-verified" EXCLUDE_FROM_ALL)
+        add_library(workbox_fluent_appearance STATIC src/fluent_workspace_bootstrap.cpp)
+        target_include_directories(workbox_fluent_appearance PUBLIC src)
+        target_compile_features(workbox_fluent_appearance PUBLIC cxx_std_20)
+        target_compile_definitions(workbox_fluent_appearance INTERFACE WORKBOX_CPP_USE_FLUENT_STYLE=1)
+        target_link_libraries(workbox_fluent_appearance PUBLIC FluentQt::FluentQt Qt6::Widgets)
+        if(MSVC)
+            target_compile_options(workbox_fluent_appearance PRIVATE /utf-8)
+        endif()
+        set(_workbox_cjk_dir "${WORKBOX_CPP_FLUENT_SOURCE_DIR}/third_party/fonts/noto-sans-sc")
+        qt_add_resources(workbox_fluent_appearance workbox_fluent_font
+            PREFIX "/workbox/fluent/fonts" BASE "${_workbox_cjk_dir}"
+            FILES "${_workbox_cjk_dir}/NotoSansSC-Regular.otf")
+    endif()
+
     add_library(workbox_prototype_window STATIC src/prototype_window.cpp src/delivery_history_dialog.cpp src/delivery_queue.cpp src/tray_session.cpp
         src/startup_preference.cpp src/startup_settings_row.cpp)
     target_link_libraries(workbox_prototype_window PUBLIC workbox_project_store workbox_original_site_snapshot Qt6::Widgets PRIVATE Threads::Threads)
+    if(WORKBOX_CPP_FLUENT_STYLE)
+        target_link_libraries(workbox_prototype_window PUBLIC workbox_fluent_appearance)
+    endif()
     qt_add_executable(WorkBoxCppPrototype src/main.cpp)
     target_link_libraries(WorkBoxCppPrototype PRIVATE workbox_prototype_window)
     set_target_properties(WorkBoxCppPrototype PROPERTIES WIN32_EXECUTABLE TRUE)
+    if(WORKBOX_CPP_FLUENT_STYLE)
+        # Materialize the actual notices next to the ordinary candidate
+        # executable. A later packaging gate must include this directory.
+        set(_workbox_notices
+            LICENSE THIRD_PARTY_NOTICES.md TRADEMARKS.md
+            third_party/fonts/inter/LICENSE.txt third_party/fonts/inter/README.md
+            third_party/fonts/noto-sans-sc/LICENSE.txt third_party/fonts/noto-sans-sc/README.md
+            third_party/icons/fluentui-system-icons/LICENSE.txt third_party/icons/fluentui-system-icons/NOTICE.txt
+            third_party/icons/fluentui-system-icons/README.md)
+        foreach(notice IN LISTS _workbox_notices)
+            get_filename_component(notice_dir "${notice}" DIRECTORY)
+            add_custom_command(TARGET WorkBoxCppPrototype POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E make_directory
+                    "$<TARGET_FILE_DIR:WorkBoxCppPrototype>/third-party-notices/FluentQt/${notice_dir}"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${WORKBOX_CPP_FLUENT_SOURCE_DIR}/${notice}"
+                    "$<TARGET_FILE_DIR:WorkBoxCppPrototype>/third-party-notices/FluentQt/${notice}"
+                VERBATIM)
+        endforeach()
+    endif()
     if(WORKBOX_CPP_WEBENGINE_PROBE)
         target_sources(WorkBoxCppPrototype PRIVATE src/native_board_fixture.cpp)
         target_compile_definitions(WorkBoxCppPrototype PRIVATE WORKBOX_CPP_NATIVE_BOARD_FIXTURE=1)
@@ -333,6 +386,9 @@ if(BUILD_TESTING)
                 WORKBOX_DURABLE_INTAKE_COPY_TEST WORKBOX_ANON_QT_DROP_TEST)
             target_link_libraries(anonymous_word_board_test PRIVATE workbox_original_site_snapshot
                 Qt6::Widgets Qt6::Test Threads::Threads winsqlite3 bcrypt)
+            if(WORKBOX_CPP_FLUENT_STYLE)
+                target_link_libraries(anonymous_word_board_test PRIVATE workbox_fluent_appearance)
+            endif()
             if(MSVC)
                 target_compile_options(anonymous_word_board_test PRIVATE /utf-8)
             endif()
@@ -532,6 +588,18 @@ if(BUILD_TESTING)
             add_test(NAME cpp_local_project_delivery_history_window COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_delivery_history.py" --qt "$<TARGET_FILE:delivery_history_window_test>")
             set_tests_properties(cpp_local_project_delivery_history_window PROPERTIES TIMEOUT 90)
+        endif()
+        if(WORKBOX_CPP_FLUENT_STYLE)
+            add_executable(fluent_workspace_product_test tests/fluent_workspace_product_test.cpp)
+            target_link_libraries(fluent_workspace_product_test PRIVATE workbox_prototype_window Qt6::Test)
+            target_compile_features(fluent_workspace_product_test PRIVATE cxx_std_20)
+            if(MSVC)
+                target_compile_options(fluent_workspace_product_test PRIVATE /utf-8)
+            endif()
+            add_test(NAME cpp_fluent_workspace_product
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_fluent_workspace_product.py"
+                    "$<TARGET_FILE:fluent_workspace_product_test>")
+            set_tests_properties(cpp_fluent_workspace_product PROPERTIES TIMEOUT 100 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         endif()
         if(TARGET native_webengine_loopback)
             add_test(NAME cpp_optional_native_main_board

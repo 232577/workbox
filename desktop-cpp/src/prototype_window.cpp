@@ -36,6 +36,12 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+#include "fluent_workspace_bootstrap.hpp"
+#include "components/basicinput/Button.h"
+#include "components/basicinput/ComboBox.h"
+#include "components/textfields/LineEdit.h"
+#endif
 #include <QLineEdit>
 #include <QList>
 #include <QListView>
@@ -87,6 +93,13 @@ namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noe
 #include <utility>
 
 namespace {
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+using WorkspaceComboBox = fluent::basicinput::ComboBox;
+using WorkspaceActionButton = fluent::basicinput::Button;
+#else
+using WorkspaceComboBox = QComboBox;
+using WorkspaceActionButton = QPushButton;
+#endif
 
 class ProjectDetailsDialog final : public QDialog {
 public:
@@ -744,6 +757,12 @@ public:
 #ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
     workbox::startup_perf::mark(workbox::startup_perf::Event::widgetBegin);
 #endif
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+        // Ordinary main initializes before any window. Other real factory callers
+        // and existing regression executables use the same mandatory fallback.
+        initializeFluentWorkspace();
+        setFont(QApplication::font());
+#endif
         setWindowTitle(QStringLiteral("WorkBox 项目管理 · C++ 原型"));
         resize(boardFirst_ ? 1200 : 1010, boardFirst_ ? 780 : 620);
         setMinimumSize(boardFirst_ ? 660 : 760, boardFirst_ ? 480 : 450);
@@ -785,11 +804,25 @@ public:
             layout->addWidget(header);
         }
         auto* filters = new QHBoxLayout;
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+        auto* upstreamSearch = new fluent::textfields::LineEdit;
+        search_ = upstreamSearch;
+        if (boardFirst_) search_->setMinimumHeight(32);
+        // Translate the existing upstream icon button; do not add a second Qt clear action.
+        if (auto* clear = upstreamSearch->findChild<fluent::basicinput::Button*>(
+                QStringLiteral("fluentLineEditClearButton"))) {
+            clear->setAccessibleName(QStringLiteral("清除搜索"));
+            clear->setToolTip(clear->accessibleName());
+        }
+#else
         search_ = new QLineEdit;
+#endif
         search_->setPlaceholderText(QStringLiteral("搜索项目名称、批次、备注或 ZIP 文件名"));
         search_->setAccessibleName(QStringLiteral("搜索项目"));
         search_->setMaxLength(1000);
+#ifndef WORKBOX_CPP_USE_FLUENT_STYLE
         search_->setClearButtonEnabled(true);
+#endif
         const auto findShortcut = QKeySequence(QKeySequence::Find);
         search_->setToolTip(QStringLiteral("搜索项目（%1）").arg(findShortcut.toString(QKeySequence::NativeText)));
         auto* findProjects = new QShortcut(findShortcut, this);
@@ -798,6 +831,7 @@ public:
             search_->setFocus(Qt::ShortcutFocusReason);
             search_->selectAll();
         });
+#ifndef WORKBOX_CPP_USE_FLUENT_STYLE
         if (boardFirst_) {
             const auto dark = QApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
             search_->setMinimumHeight(32);
@@ -807,7 +841,8 @@ public:
                 .arg(dark ? QStringLiteral("#434550") : QStringLiteral("#d8d6e3"),
                      dark ? QStringLiteral("#1d1e24") : QStringLiteral("#ffffff")));
         }
-        filter_ = new QComboBox;
+#endif
+        filter_ = new WorkspaceComboBox;
         filter_->setAccessibleName(QStringLiteral("按状态筛选"));
         filter_->addItem(QStringLiteral("全部状态"));
         for (Status status : statuses) {
@@ -815,12 +850,12 @@ public:
         }
         filters->addWidget(search_, 1);
         filters->addWidget(filter_);
-        archiveFilter_ = new QComboBox;
+        archiveFilter_ = new WorkspaceComboBox;
         archiveFilter_->setAccessibleName(QStringLiteral("归档范围"));
         archiveFilter_->addItem(QStringLiteral("未归档"));
         archiveFilter_->addItem(QStringLiteral("已归档"));
         filters->addWidget(archiveFilter_);
-        receiptFilter_ = new QComboBox;
+        receiptFilter_ = new WorkspaceComboBox;
         receiptFilter_->setAccessibleName(QStringLiteral("收件回执筛选"));
         receiptFilter_->setToolTip(QStringLiteral("按已核实的收件回执筛选项目"));
         receiptFilter_->addItem(QStringLiteral("全部收件回执"), qlonglong{0});
@@ -855,7 +890,7 @@ public:
             }
             reload();
         });
-        view_ = new QComboBox;
+        view_ = new WorkspaceComboBox;
         view_->setAccessibleName(QStringLiteral("项目视图"));
         view_->addItem(QStringLiteral("项目清单"));
         view_->addItem(QStringLiteral("三栏看板"));
@@ -988,12 +1023,12 @@ public:
         detailMetadata_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
         detailMetadata_->hide();
         sideLayout->addWidget(detailMetadata_);
-        detailEdit_ = new QPushButton(QStringLiteral("备注与截止日期…"), side);
+        detailEdit_ = new WorkspaceActionButton(QStringLiteral("备注与截止日期…"), side);
         detailEdit_->setObjectName(QStringLiteral("projectDetailsAction"));
         detailEdit_->hide();
         sideLayout->addWidget(detailEdit_);
         connect(detailEdit_, &QPushButton::clicked, this, [this] { editProjectDetails(); });
-        namePreviewAction_ = new QPushButton(QStringLiteral("预览同名项目…"), side);
+        namePreviewAction_ = new WorkspaceActionButton(QStringLiteral("预览同名项目…"), side);
         namePreviewAction_->setObjectName(QStringLiteral("projectNamePreviewAction"));
         namePreviewAction_->hide();
         sideLayout->addWidget(namePreviewAction_);
@@ -1030,7 +1065,7 @@ public:
             connect(supplementalAction_, &QPushButton::clicked, this, [this] { confirmSupplemental(); });
         }
         auto* targetLabel = new QLabel(QStringLiteral("设置选中项目的状态"));
-        target_ = new QComboBox;
+        target_ = new WorkspaceComboBox;
         target_->setAccessibleName(targetLabel->text());
         for (int i = 0; i < editableStatusCount; ++i) {
             target_->addItem(statusName(statuses[i]));
@@ -1038,9 +1073,9 @@ public:
         targetLabel->setBuddy(target_);
         sideLayout->addWidget(targetLabel);
         sideLayout->addWidget(target_);
-        apply_ = new QPushButton(QStringLiteral("更新所选项目"));
+        apply_ = new WorkspaceActionButton(QStringLiteral("更新所选项目"));
         apply_->setObjectName(QStringLiteral("applyProjectStatus"));
-        archiveAction_ = new QPushButton(QStringLiteral("归档所选项目"));
+        archiveAction_ = new WorkspaceActionButton(QStringLiteral("归档所选项目"));
         archiveAction_->setAccessibleName(QStringLiteral("归档或恢复所选项目"));
         if (boardFirst_) {
             auto* statusActions = new QHBoxLayout;
@@ -1712,6 +1747,9 @@ private:
         const int offset = anchor < 0 ? 0 : table_->rowViewportPosition(anchor);
         const auto changed = scaledFont(baseFont_, percent);
         setFont(changed);
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+        scaleFluentWorkspace(*this,percent);
+#endif
         table_->verticalHeader()->setDefaultSectionSize(
             std::max(QFontMetrics(changed).height() + 6, baseRowHeight_ * percent / 100));
         if (anchor >= 0) {

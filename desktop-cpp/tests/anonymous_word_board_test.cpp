@@ -2,6 +2,9 @@
 #include <windows.h>
 #include <winsqlite/winsqlite3.h>
 #include "anonymous_word_board.hpp"
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+#include "fluent_workspace_bootstrap.hpp"
+#endif
 #include "prototype_window.hpp"
 #include <QFileDialog>
 #include <QDialogButtonBox>
@@ -213,7 +216,13 @@ AnonymousDropScope other(int generation,int serial) {
 int main(int argc,char** argv) try {
     // Drive Qt's actual cross-platform file dialog (no Windows shell UI automation).
     if(argc==2)QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+    workbox::prototype::prepareFluentWorkspace();
+#endif
     QApplication app(argc,argv);
+#ifdef WORKBOX_CPP_USE_FLUENT_STYLE
+    workbox::prototype::initializeFluentWorkspace();
+#endif
     const auto root=fs::current_path();
     CHECK(root.filename().wstring().starts_with(L"cpp-intake-fixture-"));
     // Actual prototype settings must be isolated before its constructor.
