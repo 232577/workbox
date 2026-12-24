@@ -501,6 +501,121 @@ jobs:
           }
           Write-Host 'Scale screen complete: one anonymous sample per view and scale, no percentiles, cross-mode delta, installed-product ratio or cold-cache claim.'
 
+      - name: R0.4 original anonymous native repeat baseline (one-use marker)
+        id: original_repeat_baseline
+        if: >-
+          ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+              github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository }}
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          REPEAT_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          REPEAT_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          OLD_SCALE_ENABLED: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_ENABLED }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          $env:GIT_NO_REPLACE_OBJECTS='1'
+          $head=$env:REPEAT_EVENT_HEAD
+          $eventBase=$env:REPEAT_EVENT_BASE
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid event head'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect event head'}
+          if($title -cne 'test: measure #146 original anonymous Qt R0.4 repeat baseline'){return}
+          if($env:OLD_SCALE_ENABLED -ceq 'true'){throw 'Do not arm or combine the prior scale diagnostic'}
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Expected hosted Windows x64'}
+          $parent='579fcd84fdef844bf3e02054efa8478ef301d23e'
+          $actualBase='5c4e2897bcbcc919e767a0b2a877a17052826f89'
+          if($eventBase -cnotin @('c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8',$actualBase)){throw 'Unrecognized event metadata'}
+          $headParents=git rev-list --parents -n 1 $head
+          if($LASTEXITCODE -ne 0 -or $headParents -cne "$head $parent"){throw 'Not the direct reviewed successor'}
+          $raw=@(git cat-file commit HEAD)
+          if($LASTEXITCODE -ne 0){throw 'Missing raw merge object'}
+          $rawParents=@(foreach($line in $raw){if(!$line){break};if($line.StartsWith('parent ')){$line.Substring(7)}})
+          $sourceHead=git rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $rawParents.Count -ne 2 -or
+             $rawParents[0] -cne $actualBase -or $rawParents[1] -cne $head -or
+             $sourceHead -cne $env:GITHUB_SHA -or $sourceHead -cne $env:WORKBOX_P0_SMOKE_HEAD){throw 'Unexpected actual merge parents or smoke context'}
+          $changed=@(git diff --name-only $parent $head --)
+          if($LASTEXITCODE -ne 0 -or $changed.Count -ne 2 -or
+             '.github/workflows/cpp-prototype.yml' -cnotin $changed -or
+             'desktop-cpp/tests/startup_repeat_baseline.py' -cnotin $changed){throw 'Unexpected repeat patch scope'}
+          $expected=[ordered]@{
+            'desktop-cpp/src'='a889e87d89dfbea33cd23c10a8030abf83404c17'
+            'desktop-cpp/CMakeLists.txt'='29152eec7461bd238e75dfa73319cd5d058d8a01'
+            'desktop-cpp/tests/startup_perf_fixture_driver.py'='be488984e1612171e533200d7c4bfd2b9cb7c3b8'
+            'desktop-cpp/tests/project_window_test.cpp'='5922f59882a370259c131810d1372ebc4d435f05'
+            'desktop-cpp/tests/startup_repeat_baseline.py'='a847bf0696611b6409c80e649bb5ff9ed5420e19'
+            'workbox'='c2e118fd37184bd00069e9ab416f694a453e2515'
+            'requirements-lock.txt'='d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
+          }
+          foreach($entry in $expected.GetEnumerator()){
+            $actual=git rev-parse "HEAD:$($entry.Key)"
+            if($LASTEXITCODE -ne 0 -or $actual -cne $entry.Value){throw "Exact original source mismatch: $($entry.Key)"}
+          }
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Working source changed since smoke'}
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=git -C $schemaRepo rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Unexpected historical fixture schema'}
+          $root=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).Path
+          $exe=(Resolve-Path -LiteralPath (Join-Path $root 'build\Release\workbox_startup_perf_fixture.exe')).Path
+          $lock=(Resolve-Path -LiteralPath (Join-Path $root 'runtime-lock.json')).Path
+          $python=(Resolve-Path -LiteralPath $env:WORKBOX_P0_SMOKE_PYTHON).Path
+          $exeSha=$env:WORKBOX_P0_SMOKE_EXE_SHA
+          $lockSha=$env:WORKBOX_P0_SMOKE_LOCK_SHA
+          $pythonSha=$env:WORKBOX_P0_SMOKE_PYTHON_SHA
+          function Same-SmokeBytes($path,$expectedSha){
+            if($expectedSha -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -cne $expectedSha){throw 'Successful same-run smoke input changed'}
+          }
+          Same-SmokeBytes $exe $exeSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          Same-SmokeBytes (Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z') '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          $out=Join-Path $env:RUNNER_TEMP 'workbox-cpp-original-repeat'
+          if(Test-Path -LiteralPath $out){throw 'Stale original repeat output'}
+          [void](New-Item -Path $out -ItemType Directory)
+          $samplesOut=Join-Path $out 'samples'
+          [void](New-Item -Path $samplesOut -ItemType Directory)
+          [ordered]@{
+            schema=1; frozen_source='42b91e95f439263c70aca90f38d3f14ca0a8a895';
+            hosted_merge=$sourceHead; approved_predecessor=$parent; actual_base=$actualBase;
+            admitted_head=$head; event_base_metadata=$eventBase; runner_image=$env:ImageVersion;
+            runner_os=$env:ImageOS; windows_version=[System.Environment]::OSVersion.VersionString;
+            run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT;
+            product_tree=$expected['desktop-cpp/src']; harness_blob=$expected['desktop-cpp/tests/startup_repeat_baseline.py'];
+            same_run_exe_sha256=$exeSha; same_run_runtime_lock_sha256=$lockSha; same_run_python_sha256=$pythonSha
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'context.json') -Encoding utf8
+          "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $argsForRepeat=@('-I','-S','-B','desktop-cpp/tests/startup_repeat_baseline.py','--exe',$exe,'--exe-sha256',$exeSha,
+            '--out',$samplesOut,'--repo',$schemaRepo,'--runtime-lock',$lock,'--runtime-lock-sha256',$lockSha)
+          & $python @argsForRepeat
+          if($LASTEXITCODE -ne 0){throw 'Repeat baseline incomplete; preserve evidence and no retry'}
+          Same-SmokeBytes $exe $exeSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $result=Get-Content -LiteralPath (Join-Path $samplesOut 'summary.json') -Raw|ConvertFrom-Json
+          if(!$result.complete -or $result.attempts -ne 80){throw 'Incomplete original repeat receipt'}
+          Write-Host 'Exactly 80 validated anonymous component samples; no ordinary/installed or cold-cache claim.'
+      - name: Save original anonymous repeat baseline receipts
+        if: ${{ always() && steps.original_repeat_baseline.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-cpp-original-repeat-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workbox-cpp-original-repeat/context.json
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*.json
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*/*.json
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*/input/fixture.sqlite
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*/input/fixture.json
+          if-no-files-found: error
+          retention-days: 14
+
   # Internal draft PR only; repository owner must authorize exact reviewed head before a synchronize event.
   # Default: skipped. Not a release/deployment job or production dependency approval.
   zip-metadata-direct-source-qa:
