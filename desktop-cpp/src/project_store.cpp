@@ -1937,9 +1937,10 @@ std::optional<std::vector<MaterialTierRisk>> materialTierRisksOn(
 std::optional<IntakeReviewProjection> orderedWordMaterialReviewOn(
         sqlite3* db,bool editable,const SiteBoardScope& current,std::uint64_t generation,
         std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> spellings,
-        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo) try {
+        std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo,FileIntakeNameMode mode) try {
     if(spellings.empty()||completePacket.empty())return std::nullopt;
-    const auto expected=orderedManualWordTiers(spellings.front());
+    const auto expected=mode==FileIntakeNameMode::orderedOpenWordAnnotation?
+        orderedOpenWordAnnotationTiers(spellings.front()):orderedManualWordTiers(spellings.front());
     if(!expected||expected->size()!=spellings.size()||
        !std::equal(expected->begin(),expected->end(),spellings.begin()))return std::nullopt;
     OrdinalRiskCache localMemo;
@@ -1967,12 +1968,16 @@ std::optional<IntakeReviewProjection> orderedWordMaterialReviewOn(
         }
         if(rawCount!=found->visible.size()||found->bindings.size()!=found->visible.size())
             return IntakeReviewProjection{};
+        if(mode==FileIntakeNameMode::orderedOpenWordAnnotation&&
+           openWordAnnotationVersionConflict(spellings.front(),spellings[i]))
+            return IntakeReviewProjection{};
         for(const auto& binding:found->bindings){
             if(binding.id.localReworkRound!=1||binding.remoteRound!=1)return IntakeReviewProjection{};
             // Exact registered title or existing proven ordinal alias only.
             // Never create a new alias from an old title or source copy hint.
-            if(binding.title!=spellings[i]&&std::none_of(found->ordinalAliases.begin(),found->ordinalAliases.end(),
-                [&](const auto& a){return a.first==binding.id&&a.second==spellings[i];}))
+            if(binding.title!=spellings[i]&&(mode==FileIntakeNameMode::orderedOpenWordAnnotation||
+                std::none_of(found->ordinalAliases.begin(),found->ordinalAliases.end(),
+                [&](const auto& a){return a.first==binding.id&&a.second==spellings[i];})))
                 return IntakeReviewProjection{};
         }
         found->needsDisambiguation=true; // always require explicit stable project ID
@@ -1986,8 +1991,8 @@ std::optional<IntakeReviewProjection> ProjectStore::projectFileIntakeReview(
         const SiteBoardScope& current,std::uint64_t generation,
         std::span<const CopiedSiteTaskIdentity> observed,std::span<const std::string_view> spellings,
         std::span<const IntakeReviewBinding> completePacket,OrdinalRiskCache* memo,FileIntakeNameMode mode) const {
-    if(mode==FileIntakeNameMode::orderedKnownWordMaterialTail)
-        return orderedWordMaterialReviewOn(connection_.get(),canEdit(),current,generation,observed,spellings,completePacket,memo);
+    if(mode==FileIntakeNameMode::orderedKnownWordMaterialTail||mode==FileIntakeNameMode::orderedOpenWordAnnotation)
+        return orderedWordMaterialReviewOn(connection_.get(),canEdit(),current,generation,observed,spellings,completePacket,memo,mode);
     return fileIntakeReviewOn(connection_.get(),canEdit(),current,generation,observed,spellings,completePacket,memo);
 }
 std::optional<IntakeReviewProjection> projectFileIntakeReviewInTransaction(
@@ -2006,8 +2011,8 @@ std::optional<IntakeReviewProjection> projectFileIntakeReviewInTransaction(
        !root.filename().string().starts_with("cpp-intake-fixture-"))return std::nullopt;
     auto actual=std::filesystem::u8path(name);actual.make_preferred();
     if(actual!=root/"fixture.sqlite")return std::nullopt;
-    if(mode==FileIntakeNameMode::orderedKnownWordMaterialTail)
-        return orderedWordMaterialReviewOn(db,true,current,generation,observed,spellings,completePacket,memo);
+    if(mode==FileIntakeNameMode::orderedKnownWordMaterialTail||mode==FileIntakeNameMode::orderedOpenWordAnnotation)
+        return orderedWordMaterialReviewOn(db,true,current,generation,observed,spellings,completePacket,memo,mode);
     return fileIntakeReviewOn(db,true,current,generation,observed,spellings,completePacket,memo);
 } catch(...) {return std::nullopt;}
 

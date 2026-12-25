@@ -238,11 +238,17 @@ int main(int argc,char** argv) try {
         choice(6,"fixture-material","待查回执"),choice(7,"fixture-material","未收件")}};
     const bool materialMode=argc==2&&(QString::fromLocal8Bit(argv[1])=="--material-write"||
                                      QString::fromLocal8Bit(argv[1])=="--material-reopen");
-    if(materialMode){
+    const bool annotationMode=argc==2&&(QString::fromLocal8Bit(argv[1])=="--annotation-write"||
+                                       QString::fromLocal8Bit(argv[1])=="--annotation-reopen");
+    if(materialMode||annotationMode){
         trusted->tasks.push_back(choice(12,"fixture-material","长材料_操作手册"));
         trusted->tasks.push_back(choice(13,"fixture-material","版本系统 V1.0"));
         trusted->tasks.push_back(choice(14,"fixture-material","版本系统 V2.0"));
         trusted->tasks.push_back(choice(15,"fixture-material","版本系统 V1.0（2）"));
+    }
+    if(annotationMode){
+        trusted->tasks.push_back(choice(17,"fixture-material","长材料_移动端"));
+        trusted->tasks.push_back(choice(19,"fixture-material","长材料_客户备注"));
     }
     AnonymousDropWorkers workers;
     auto provider=[&]{return trusted;};
@@ -253,7 +259,7 @@ int main(int argc,char** argv) try {
     if(argc==2) {
         const auto mode=QString::fromLocal8Bit(argv[1]);
         const bool folderMode=mode=="--folder-write" || mode=="--folder-reopen";
-        CHECK(folderMode || materialMode || mode=="--picker-write" || mode=="--picker-reopen");
+        CHECK(folderMode || materialMode || annotationMode || mode=="--picker-write" || mode=="--picker-reopen");
         Db db;
         auto closed=createPrototypeWindow(root/"fixture.sqlite",PrototypeLayout::boardFirst);
         CHECK(!closed->findChild<QToolButton*>("boardWordFilePicker"));
@@ -268,12 +274,75 @@ int main(int argc,char** argv) try {
             CHECK(db.scalar("SELECT count(*) FROM wb_cpp_ordinary_intake_ops")==0);
             CHECK(db.scalar("SELECT count(*) FROM file_intake_events")==0);
             CHECK(db.scalar("SELECT count(*) FROM work_files")==0);
-            CHECK(db.scalar("SELECT count(*) FROM projects")== (materialMode?15:10));
+            CHECK(db.scalar("SELECT count(*) FROM projects")== (annotationMode?18:materialMode?15:10));
             CHECK(fs::is_empty(root/"work"/"WB-2") && fs::is_empty(root/"work"/"WB-3"));
         };
         const auto folder=root/"incoming-folders"/L"同名材料";
-        const auto source=(folderMode?folder:root/"incoming")/(materialMode?L"同名材料_用户手册.docx":L"同名材料.docx");
-        if(mode=="--material-write"){
+        const auto source=(folderMode?folder:root/"incoming")/(annotationMode?L"同名材料_任意附注.docx":
+            materialMode?L"同名材料_用户手册.docx":L"同名材料.docx");
+        if(mode=="--annotation-write"){
+            auto views=lanes(*window);auto* lane=views[0];
+            // Existing literal full title remains its old ordinary route.
+            CHECK(drop(*lane,{url(root/"incoming"/L"长材料_客户备注.docx")}));
+            until([&]{return panel.phase()==P::choosing;});
+            CHECK(list->count()==1&&list->item(0)->text().endsWith(QStringLiteral("[项目 19]")));
+            QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);verifyEmpty();
+            // These file names have no previous material label match.
+            for(const auto& pair:std::vector<std::pair<fs::path,int>>{
+                {L"长材料_移动端_任意附注.docx",17},
+                {L"版本系统 V1.0_备注_代码（C#+Python）_v2.0 (2).docx",13},
+                {L"版本系统 V2.0＿全角下划线.docx",14},
+                {L"版本系统 V1.0（2）_客户备注.docx",15}}){
+                CHECK(drop(*lane,{url(root/"incoming"/pair.first)}));
+                until([&]{return panel.phase()==P::choosing;});
+                CHECK(list->count()==1&&list->currentRow()==-1&&!confirm->isEnabled());
+                CHECK(list->item(0)->text().endsWith(QStringLiteral("[项目 %1]").arg(pair.second)));
+                QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);verifyEmpty();
+            }
+            for(const auto* name:{L"未收件_移动端_客户备注.docx",L"未收件_申请书_随意附注.docx"}){
+                CHECK(drop(*lane,{url(root/"incoming"/name)}));
+                until([&]{return panel.phase()==P::refused;});
+                CHECK(list->count()==0&&!panel.visibleReceipt());verifyEmpty();
+            }
+            auto reviewAnnotation=[&]{
+                CHECK(drop(*lane,{url(source)}));until([&]{return panel.phase()==P::choosing;});
+                CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+            };
+            reviewAnnotation();QTest::mouseClick(cancel,Qt::LeftButton);
+            CHECK(panel.phase()==P::cancelled);verifyEmpty();
+            // A changed trusted scope cannot commit the old choice.
+            const auto savedScope=*trusted;
+            reviewAnnotation();choose(*list,3);trusted.reset();
+            QTest::mouseClick(confirm,Qt::LeftButton);CHECK(panel.phase()==P::refused);verifyEmpty();
+            trusted=savedScope;
+            // A competing exact registered old-name appears while confirmation
+            // was visible. The real durable boundary must reject the old fence.
+            reviewAnnotation();choose(*list,3);
+            db.sql("INSERT INTO project_name_aliases(project_id,name,normalized_name,operation_id) "
+                   "VALUES(17,'同名材料_任意附注','同名材料_任意附注','annotation-late')");
+            QTest::mouseClick(confirm,Qt::LeftButton);until([&]{return panel.phase()==P::refused;});
+            db.sql("DELETE FROM project_name_aliases WHERE operation_id='annotation-late'");verifyEmpty();
+            // The original actual native file picker uses the very same route.
+            QTest::mouseClick(pick,Qt::LeftButton);
+            QPointer<QFileDialog> file=window->findChild<QFileDialog*>("boardWordFileDialog");
+            CHECK(file&&file->isVisible());
+            auto* edit=file->findChild<QLineEdit*>("fileNameEdit");
+            auto* buttons=file->findChild<QDialogButtonBox*>("buttonBox");CHECK(edit&&buttons);
+            auto* open=buttons->button(QDialogButtonBox::Open);CHECK(open);
+            edit->setText(QString::fromStdWString(source.wstring()));
+            until([&]{return open->isEnabled();});QTest::mouseClick(open,Qt::LeftButton);
+            until([&]{return file.isNull()&&panel.phase()==P::choosing;});
+            CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+            choose(*list,3);QTest::mouseClick(confirm,Qt::LeftButton);
+            until([&]{return panel.phase()==P::completed;});
+            const auto receipt=panel.visibleReceipt();
+            CHECK(receipt&&receipt->kind==IntakeReceiptKind::copied&&receipt->workFileId==1&&receipt->intakeEventId==1);
+            CHECK(drop(*views[1],{url(source)}));until([&]{return panel.phase()==P::choosing;});
+            choose(*list,3);QTest::mouseClick(confirm,Qt::LeftButton);
+            until([&]{return panel.phase()==P::completed;});
+            CHECK(panel.visibleReceipt()&&panel.visibleReceipt()->kind==IntakeReceiptKind::duplicate&&
+                  panel.visibleReceipt()->workFileId==1&&panel.visibleReceipt()->intakeEventId==2);
+        }else if(mode=="--material-write"){
             auto views=lanes(*window);auto* lane=views[0];
             for(const auto& pair:std::vector<std::pair<fs::path,int>>{
                 {L"长材料_操作手册.docx",12},{L"长材料_操作手册(1).docx",12},
@@ -400,7 +469,7 @@ int main(int argc,char** argv) try {
         until([&]{return files && files->isVisible() && files->topLevelItemCount()==1;});
         CHECK(files->topLevelItem(0)->text(0)==QString::fromStdWString(source.filename().wstring()));
         CHECK(db.scalar("SELECT count(*) FROM file_intake_events e JOIN work_files f ON f.id=e.work_file_id AND f.project_id=e.project_id JOIN wb_cpp_ordinary_intake_ops o ON o.file_id=f.id AND o.event_id=e.id AND o.project_id=f.project_id WHERE f.project_id=3 AND e.status='copied' AND o.phase='committed'")==1);
-        CHECK(db.scalar("SELECT count(*) FROM projects")== (materialMode?15:10) && db.scalar("SELECT count(*) FROM work_files")==1);
+        CHECK(db.scalar("SELECT count(*) FROM projects")== (annotationMode?18:materialMode?15:10) && db.scalar("SELECT count(*) FROM work_files")==1);
         CHECK(fs::is_empty(root/"work"/"WB-2") && bytes(source)==bytes(root/"work"/"WB-3"/source.filename()));
         board.reset();workers.drain();return 0;
     }

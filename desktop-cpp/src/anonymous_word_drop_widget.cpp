@@ -205,16 +205,36 @@ template<class Resolve>
 std::optional<FileRoute> routeSource(const fs::path& root,const AnonymousDropScope& scope,
                                     const fs::path& source,Resolve&& resolve){
     const bool isFolderMember=source.parent_path().parent_path()==root/"incoming-folders";
+    const auto stem=utf8(source.stem());
     const auto material=isFolderMember?std::optional<std::vector<std::string>>{}:
-        orderedManualWordTiers(utf8(source.stem()));
-    const auto names=material?*material:spellings(source);
-    const auto mode=material?FileIntakeNameMode::orderedKnownWordMaterialTail:FileIntakeNameMode::existingSpellings;
+        orderedManualWordTiers(stem);
+    auto names=material?*material:spellings(source);
+    auto mode=material?FileIntakeNameMode::orderedKnownWordMaterialTail:FileIntakeNameMode::existingSpellings;
     std::vector<std::string_view> views;for(const auto& n:names)views.push_back(n);
     auto file=resolve(views,mode);
     if(!file)return std::nullopt;
+    // Preserve previously admitted exact/counter and known manual requests
+    // (including their old durable receipt fence). Only a previously empty
+    // independent Word review enters the new stricter ordered path. That
+    // path rechecks all literal/copy spellings, including hidden denied ones,
+    // before a shorter annotation candidate. It never treats an empty
+    // visible set as proof of absence or changes the folder predicate.
+    if(!material&&!isFolderMember&&!file->ordinalNeedsProof&&file->visible.empty()&&file->bindings.empty()){
+        auto annotated=orderedOpenWordAnnotationTiers(stem);
+        if(annotated&&std::all_of(names.begin(),names.end(),[&](const auto& name){
+            return std::find(annotated->begin(),annotated->end(),name)!=annotated->end();
+        })){
+            views.clear();names=std::move(*annotated);
+            for(const auto& n:names)views.push_back(n);
+            mode=FileIntakeNameMode::orderedOpenWordAnnotation;
+            file=resolve(views,mode);
+            if(!file)return std::nullopt;
+        }
+    }
     auto key=fileReviewKey(scope,views,*file);
-    if(material){
-        const auto input=std::string("anonymous-known-word-material-v1:")+key;
+    if(mode!=FileIntakeNameMode::existingSpellings){
+        const auto input=std::string(mode==FileIntakeNameMode::orderedKnownWordMaterialTail?
+            "anonymous-known-word-material-v1:":"anonymous-open-word-annotation-v1:")+key;
         key=QCryptographicHash::hash(QByteArrayView(input.data(),static_cast<qsizetype>(input.size())),
                                       QCryptographicHash::Sha256).toHex().toStdString();
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
@@ -61,5 +62,112 @@ inline std::optional<std::vector<std::string>> orderedManualWordTiers(std::strin
         tiers.emplace_back(base);return tiers;
     }
     return std::nullopt;
+}
+// Explicit open underscore annotation: review the complete literal (and one
+// unambiguous positive download counter spelling) before progressively shorter
+// actual full title candidates. We never normalize to another title, remove
+// versions, join words, or use substring/contains matching. The storage reader
+// independently proves exact registered names and stops at denied history.
+inline std::optional<std::vector<std::string>> orderedOpenWordAnnotationTiers(std::string_view original) {
+    using namespace std::literals;
+    if(original.empty()||original.size()>4096||original.find_first_of("/\\\r\n\t")!=original.npos||
+       original.find('\0')!=original.npos)return std::nullopt;
+    const auto content=[](std::string_view x) {
+        while(!x.empty()){
+            if(x.starts_with(" "sv)||x.starts_with("_"sv))x.remove_prefix(1);
+            else if(x.starts_with("　"sv)||x.starts_with("＿"sv))x.remove_prefix(3);
+            else return true;
+        }
+        return false;
+    };
+    const auto takeDigit=[](std::string_view& x) {
+        if(x.empty())return -1;
+        const auto c=static_cast<unsigned char>(x.front());
+        if(c>='0'&&c<='9'){x.remove_prefix(1);return static_cast<int>(c-'0');}
+        if(x.size()>=3&&x.starts_with("\xef\xbc"sv)){
+            const auto tail=static_cast<unsigned char>(x[2]);
+            if(tail>=0x90&&tail<=0x99){x.remove_prefix(3);return static_cast<int>(tail-0x90);}
+        }
+        return -1;
+    };
+    std::vector<std::string> tiers{std::string(original)};
+    const auto add=[&](std::string_view x) {
+        if(std::find(tiers.begin(),tiers.end(),x)!=tiers.end())return true;
+        if(tiers.size()==16)return false; // exhaust complete bounded evidence, never use a partial prefix list
+        tiers.emplace_back(x);return true;
+    };
+    // Match the supported former download-copy spelling before annotations,
+    // so a denied exact longer title at either spelling cannot be bypassed.
+    const bool fullClose=original.ends_with("）"sv);
+    if(fullClose||original.ends_with(")"sv)){
+        const auto a=original.rfind("("sv),b=original.rfind("（"sv);
+        if(a!=original.npos||b!=original.npos){
+            const bool fullOpen=b!=original.npos&&(a==original.npos||b>a);
+            const auto start=fullOpen?b:a;
+            const auto width=fullOpen?3u:1u,close=fullClose?3u:1u;
+            const auto after=start+width;
+            if(after<=original.size()-close){
+                auto digits=original.substr(after,original.size()-close-after);
+                unsigned n=0;int first=-1;bool all=!digits.empty();
+                while(!digits.empty()){
+                    const auto v=takeDigit(digits);
+                    if(v<0){all=false;break;}
+                    if(++n==1)first=v;
+                }
+                if(all){
+                    if(!start||fullOpen!=fullClose||first<=0||n>8)return std::nullopt;
+                    auto shorter=original.substr(0,start);
+                    while(shorter.ends_with(" "sv)||shorter.ends_with("　"sv))
+                        shorter.remove_suffix(shorter.ends_with(" "sv)?1:3);
+                    if(!content(shorter)||!add(shorter))return std::nullopt;
+                }
+            }
+        }
+    }
+    const auto initial=tiers.size();
+    std::vector<std::pair<std::size_t,std::size_t>> separators;
+    for(std::size_t i=0;i<original.size();++i){
+        if(original[i]=='_')separators.emplace_back(i,1);
+        else if(original.substr(i).starts_with("＿"sv)){separators.emplace_back(i,3);i+=2;}
+    }
+    for(auto i=separators.rbegin();i!=separators.rend();++i){
+        const auto [pos,width]=*i;
+        const auto prefix=original.substr(0,pos),suffix=original.substr(pos+width);
+        if(!content(prefix)||!content(suffix))continue;
+        if(!add(prefix))return std::nullopt;
+    }
+    if(tiers.size()==initial)return std::nullopt;
+    return tiers;
+}
+// Only after a prefix is proved to be a registered title: an immediately
+// following explicit version-shaped token must not be dropped. A later token
+// inside a genuine annotation is not a project identity. This prevents both
+// unregistered V9.0 -> base and a longer registered version boundary -> shorter.
+inline bool openWordAnnotationVersionConflict(std::string_view original,std::string_view title) {
+    using namespace std::literals;
+    if(!original.starts_with(title))return true;
+    auto x=original.substr(title.size());
+    if(x.starts_with("_"sv))x.remove_prefix(1);
+    else if(x.starts_with("＿"sv))x.remove_prefix(3);
+    else return false;
+    while(x.starts_with(" "sv)||x.starts_with("　"sv))x.remove_prefix(x.starts_with(" "sv)?1:3);
+    if(x.starts_with("V"sv)||x.starts_with("v"sv))x.remove_prefix(1);
+    else if(x.starts_with("Ｖ"sv)||x.starts_with("ｖ"sv))x.remove_prefix(3);
+    const auto digit=[](std::string_view& v){
+        if(v.empty())return false;
+        const auto c=static_cast<unsigned char>(v.front());
+        if(c>='0'&&c<='9'){v.remove_prefix(1);return true;}
+        if(v.size()>=3&&v.starts_with("\xef\xbc"sv)){
+            const auto tail=static_cast<unsigned char>(v[2]);
+            if(tail>=0x90&&tail<=0x99){v.remove_prefix(3);return true;}
+        }
+        return false;
+    };
+    if(!digit(x))return false;
+    while(digit(x)){}
+    if(x.starts_with("."sv))x.remove_prefix(1);
+    else if(x.starts_with("．"sv))x.remove_prefix(3);
+    else return false;
+    return digit(x);
 }
 } // namespace workbox::prototype

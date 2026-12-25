@@ -204,7 +204,7 @@ struct IntakeReviewProjection {
     // Only actual current, visible source_intake_alias proofs; no hidden records.
     std::vector<std::pair<IntakeReviewId,std::string>> ordinalAliases;
 };
-enum class FileIntakeNameMode { existingSpellings, orderedKnownWordMaterialTail };
+enum class FileIntakeNameMode { existingSpellings, orderedKnownWordMaterialTail, orderedOpenWordAnnotation };
 
 // Pure ICU comparison memo, owned by one serialized review worker. Exact
 // raw suffix bytes are the key, never an access decision. Bound retained text
