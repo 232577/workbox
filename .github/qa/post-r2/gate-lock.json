@@ -1,0 +1,66 @@
+{
+  "actual_base": "5c4e2897bcbcc919e767a0b2a877a17052826f89",
+  "allowed_event_bases": [
+    "5c4e2897bcbcc919e767a0b2a877a17052826f89",
+    "c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8"
+  ],
+  "bound": true,
+  "claims_prior_failures_fixed": false,
+  "desktop_cpp_tree": "c68c8b5bf3123eed1863a9cb2129a57ea0ba2b10",
+  "functional_chain": [
+    "0c4a9872bbb032cc9d982e724ba7e74bafb05a48",
+    "d853f1474275ac466a5d1f8ed6fa79b9eab6fcd3",
+    "1158e90560e3b159a0022566966d28bae701b1db",
+    "f3a4d7ff7ea316605b380e3a2811a9a86b9f8db5"
+  ],
+  "merged_payload_sha256": "705207683edc5621a209a21c33149bc201e326899920abfdc534ce28eb551232",
+  "mode": "round_storage_guard",
+  "previous_round_parent": {
+    "gate_lock_sha256": "71eadb4e41e2ae57dd7805328bf9151424380b10e655eea784b1f27c9ee0a57d",
+    "head": "41c6ac411b35cf8890f5b36990a815444b69bb85",
+    "head_tree": "ead8d447865e00bb450f91728eebd03593dd34ae",
+    "independent_review_zip_sha256": "160c07e8ffda2150b45bdea46542a2e26532bdc7da1fcf5250b82bcabe419db9",
+    "material_diagnostic": {
+      "actual_passed": 52,
+      "actual_total": 52,
+      "diagnostic_artifact": {
+        "digest": "sha256:76f02fb6119b8f5de4a3d98f4475aa7c600f08e6ebb19565a7e207e6f374bc37",
+        "id": 17817538913,
+        "size": 32312
+      },
+      "job": "159845845226",
+      "prior_failed_case": "cpp_delivery_board_fallback",
+      "raw_log_sha256": "d475973f1bbd20e84aa0273e496a8f9984c5ad84653c99d94e2703a2f2a94aac",
+      "result": "not_reproduced_not_fixed",
+      "run": "51706702988"
+    },
+    "ordinary_red": {
+      "actual_failed_shard_passed": 1157,
+      "actual_failed_shard_total": 1158,
+      "actual_jobs_passed": 5,
+      "actual_jobs_total": 6,
+      "artifact": {
+        "digest": "sha256:992f50eb5fbf7192ad8abd391bcab816292130c436ecc18cac334dcf3ab46365",
+        "id": 17817427613,
+        "size": 28463
+      },
+      "failed_case": "tests/team_delivery/test_live_site_gateway.py::test_desktop_timer_updates_own_tasks_without_manual_refresh",
+      "job": "159840723826",
+      "raw_log_sha256": "a9872903c307b7398ee560890876764647e7f9246908f20a366712ed26821723",
+      "result": "actual_failure_not_fixed",
+      "run": "51706703022"
+    },
+    "product_package_sha256": "d93eea5d47a4ebc3b7f4f5a6b40bec5b16b54da20b38cc034272b9d40b2257f6",
+    "signed_merge": "0d57e9d74fc3793c7e3e589bb803b8efb3f94cae",
+    "signed_merge_tree": "6381309ea5b7401544deb0144302fabfcc449457"
+  },
+  "prior_review_disposition_sha256": "68476fab9df87f1330132aa591e6bf847967649bec5d6edef0c5ba4cc301fb6e",
+  "product_parent_sha": "41c6ac411b35cf8890f5b36990a815444b69bb85",
+  "product_parent_tree": "ead8d447865e00bb450f91728eebd03593dd34ae",
+  "product_sha": "80e12dcbe63773f84c7deab495413398e33e7ab8",
+  "product_tree": "6560d5c3630c358fc08d60523b3bb912c417ccff",
+  "requirements_blob": "d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5",
+  "schema": 1,
+  "src_tree": "3a9b40e5526f08ff4a6fd05a148323d3ab47b55c",
+  "workbox_tree": "c2e118fd37184bd00069e9ab416f694a453e2515"
+}

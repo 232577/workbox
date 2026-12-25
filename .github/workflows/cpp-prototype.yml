@@ -1,0 +1,1970 @@
+name: WorkBox C++ prototype
+
+on:
+  pull_request:
+    paths:
+      - desktop-cpp/**
+      - .github/workflows/cpp-prototype.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpp-prototype-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: C++ build and Qt tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      post_r2_mode: ${{ steps.post_r2_default_gate.outputs.mode }}
+      post_r2_head: ${{ steps.post_r2_default_gate.outputs.head }}
+      post_r2_merge: ${{ steps.post_r2_default_gate.outputs.merge }}
+      post_r2_verified: ${{ steps.post_r2_default_contract.outputs.verified }}
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Inspect the capture-marker head, failed admission commit, frozen parent and synthetic merge
+          # in this existing checkout, not a second repository/network fetch.
+          fetch-depth: ${{ github.event.action == 'synchronize' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && 18 || 1 }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Gate exact post-R2 feature one-use commit
+        id: post_r2_default_gate
+        if: >-
+          ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+              github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository }}
+        shell: pwsh
+        timeout-minutes: 1
+        env:
+          POST_R2_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          GIT_NO_LAZY_FETCH: '1'
+          GIT_OPTIONAL_LOCKS: '0'
+          GIT_NO_REPLACE_OBJECTS: '1'
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:POST_R2_EVENT_HEAD -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid feature marker head'}
+          $title=git show -s --format=%s $env:POST_R2_EVENT_HEAD
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect exact feature commit'}
+          if($title -cnotin @('test: verify #146 post-R2 group1 native 43','test: verify #146 post-R2 optional native XLSX and materials','test: verify #146 post-B merge graph resource guard','test: verify #146 three-function continuation native contracts','test: retry #146 functional native contracts after PJ04 fixture close','test: retry #146 functional native contracts with canonical FluentQt manifest','test: diagnose #146 native delivery fallback failure only','test: verify #146 intake round storage class guard')){return}
+          python -B .github/qa/post-r2/feature_qa.py admit-default
+          if($LASTEXITCODE -ne 0){throw 'Exact post-R2 feature default QA not admitted'}
+      - name: Get the verified Qt SDK
+        shell: pwsh
+        run: |
+          $qtRoot = Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3'
+          $archive = Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          $repository = 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683'
+          $asset = '6.8.3-0-202503201308qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z'
+          curl.exe --fail --show-error --silent --location --retry 3 --output $archive "$repository/qt.qt6.683.win64_msvc2022_64/$asset"
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK download failed.' }
+          $expected = '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine $expected) {
+            throw 'Qt SDK checksum does not match the verified archive.'
+          }
+          7z x $archive "-o$qtRoot" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK extraction failed.' }
+          "WORKBOX_QT_ROOT=$qtRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Join-Path $qtRoot 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Configure native Release build
+        run: cmake -S desktop-cpp -B .local/cpp-ci -A x64 -DCMAKE_TRY_COMPILE_CONFIGURATION=Release "-DCMAKE_PREFIX_PATH=$env:WORKBOX_QT_ROOT"
+      - name: Build native executable and tests
+        run: cmake --build .local/cpp-ci --config Release --parallel 1
+      - name: Enable the original anonymous Qt UI captures
+        id: original_ui_baseline
+        if: ${{ github.event.action == 'synchronize' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 }}
+        env:
+          UI_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          UI_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        shell: pwsh
+        run: |
+          # Exact explicit one-use commit marker; do not arm ordinary commits,
+          # reopen events or reruns. Only the reviewed two-file patch qualifies.
+          $head = $env:UI_EVENT_HEAD
+          $eventBase = $env:UI_EVENT_BASE
+          if ($head -cnotmatch '^[a-f0-9]{40}$' -or $eventBase -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid PR event identity' }
+          $title = git show -s --format=%s $head
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the checked-out PR head' }
+          if ($title -cne 'test: retry #146 original anonymous Qt R0 UI R0.3') { return }
+          if ($env:RUNNER_OS -cne 'Windows') { throw 'Expected hosted Windows' }
+          $original = '42b91e95f439263c70aca90f38d3f14ca0a8a895'
+          $failed = '20f63f16e4306c909400f5999aad4124729ff459'
+          $actualBase = '5c4e2897bcbcc919e767a0b2a877a17052826f89'
+          # Run 159563590257 reported the stale event base c298e53... while checkout
+          # had the real 5c4e289... parent. Allow only those two metadata values;
+          # actual merge parent below remains pinned to the original real base.
+          if ($eventBase -cnotin @('c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8', $actualBase)) {
+            throw 'Unexpected PR event base metadata'
+          }
+          $headParents = git rev-list --parents -n 1 $head
+          if ($LASTEXITCODE -ne 0 -or $headParents -cne "$head $failed") { throw 'Retry head does not directly succeed the failed capture admission' }
+          $failedParents = git rev-list --parents -n 1 $failed
+          if ($LASTEXITCODE -ne 0 -or $failedParents -cne "$failed $original") { throw 'Failed capture is not the direct successor of frozen source' }
+          $mergeParents = git rev-list --parents -n 1 HEAD
+          $mergeSha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $mergeParents -cne "$mergeSha $actualBase $head") { throw 'Hosted checkout is not the expected actual base/head merge' }
+          $retryChanges = @(git diff --name-only $failed $head --)
+          if ($LASTEXITCODE -ne 0 -or $retryChanges.Count -ne 1 -or
+              $retryChanges[0] -cne '.github/workflows/cpp-prototype.yml') { throw 'Retry must modify only the reviewed workflow' }
+          $changes = @(git diff --name-only $original $head --)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 2 -or
+              '.github/workflows/cpp-prototype.yml' -cnotin $changes -or
+              'desktop-cpp/tests/project_window_test.cpp' -cnotin $changes) {
+            throw 'The capture head must modify exactly the two reviewed test paths'
+          }
+          $exactTestBlob = git rev-parse 'HEAD:desktop-cpp/tests/project_window_test.cpp'
+          if ($LASTEXITCODE -ne 0 -or $exactTestBlob -cne '5922f59882a370259c131810d1372ebc4d435f05') {
+            throw 'Unreviewed Qt capture fixture'
+          }
+          $expected = [ordered]@{
+            'desktop-cpp/src' = 'a889e87d89dfbea33cd23c10a8030abf83404c17'
+            'desktop-cpp/CMakeLists.txt' = '29152eec7461bd238e75dfa73319cd5d058d8a01'
+            'desktop-cpp/tests/create_fixture.py' = 'f331aca61a7fa20a4343d518368eabb73017203f'
+            'workbox' = 'c2e118fd37184bd00069e9ab416f694a453e2515'
+            'requirements-lock.txt' = 'd7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
+          }
+          foreach ($item in $expected.GetEnumerator()) {
+            $actual = git rev-parse "HEAD:$($item.Key)"
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $item.Value) { throw "Baseline source mismatch: $($item.Key)" }
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'workbox-cpp-ui-baseline'
+          if (Test-Path -LiteralPath $out) { throw 'Stale UI baseline directory' }
+          [void](New-Item -Path $out -ItemType Directory)
+          "WORKBOX_CPP_UI_BASELINE_OUT=$out" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "WORKBOX_CPP_BOARD_SCREENSHOT_PREFIX=$(Join-Path $out 'board')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "WORKBOX_CPP_TEST_SCREENSHOT=$(Join-Path $out 'list.png')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "WORKBOX_CPP_UI_EVENT_BASE=$eventBase" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Run the data and Qt regression tests
+        if: ${{ steps.post_r2_default_gate.outputs.admitted != 'true' }}
+        run: ctest --test-dir .local/cpp-ci -C Release --verbose
+      - name: Run the same full native CTest once with exact post-R2 receipt
+        id: post_r2_default_contract
+        if: ${{ steps.post_r2_default_gate.outputs.admitted == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/feature_qa.py default
+          if($LASTEXITCODE -ne 0){throw 'Exact actual default native full CTest failed'}
+      - name: Save strict post-R2 default native receipt
+        if: ${{ always() && steps.post_r2_default_gate.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-post-r2-default-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-post-r2-default/evidence/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify the original anonymous Qt UI captures
+        if: ${{ steps.original_ui_baseline.outputs.admitted == 'true' }}
+        shell: pwsh
+        run: |
+          $out = $env:WORKBOX_CPP_UI_BASELINE_OUT
+          if (!$out) { throw 'UI capture step not admitted' }
+          $labels = [ordered]@{
+            'board-1200.png' = 'board-wide'
+            'board-910.png' = 'board-mid'
+            'board-660.png' = 'board-compact'
+            'board-details.png' = 'board-selected-details'
+            'list.png' = 'list-after-batch-state-change'
+          }
+          $only = @('input-fixture.db') + @($labels.Keys | ForEach-Object { $_; "$_.json" })
+          $fixtureSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $out 'input-fixture.db')).Hash.ToLowerInvariant()
+          if (@(Get-ChildItem -LiteralPath $out -Force | Where-Object { $_.PSIsContainer -or $_.Name -cnotin $only }).Count -ne 0) {
+            throw 'Unexpected output in UI artifact'
+          }
+          $shots = foreach ($item in $labels.GetEnumerator()) {
+            $png = Join-Path $out $item.Key
+            $sidecar = "$png.json"
+            $proof = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+            if ($proof.state -cne $item.Value -or $proof.scope -cne 'anonymous-test-QWidget-grab' -or
+                $proof.platform -cne 'offscreen' -or $proof.qt -cne '6.8.3' -or $proof.fixture_sha256 -cne $fixtureSha -or
+                $proof.pixmap_device_pixel_ratio -le 0 -or $proof.logical_dpi_x -le 0 -or $proof.logical_dpi_y -le 0 -or
+                @($proof.viewports | Where-Object { $_.visible -and $null -ne $_.first_selectable_visible }).Count -eq 0) {
+              throw "Invalid Qt metadata: $($item.Key)"
+            }
+            $bytes = [IO.File]::ReadAllBytes($png)
+            if ($bytes.Length -lt 24 -or [Convert]::ToHexString([byte[]]($bytes[0..15])) -cne '89504E470D0A1A0A0000000D49484452' -or
+                [Convert]::ToUInt32([Convert]::ToHexString([byte[]]($bytes[16..19])),16) -ne $proof.image_width -or
+                [Convert]::ToUInt32([Convert]::ToHexString([byte[]]($bytes[20..23])),16) -ne $proof.image_height) {
+              throw "PNG IHDR and Qt metadata mismatch: $($item.Key)"
+            }
+            [ordered]@{
+              png = $item.Key
+              png_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $png).Hash.ToLowerInvariant()
+              sidecar_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sidecar).Hash.ToLowerInvariant()
+              fixture_sha256 = $proof.fixture_sha256
+            }
+          }
+          if (@($shots | ForEach-Object { $_['fixture_sha256'] } | Select-Object -Unique).Count -ne 1) { throw 'Nonidentical fixture across screenshots' }
+          [ordered]@{
+            schema = 1
+            source_baseline = '42b91e95f439263c70aca90f38d3f14ca0a8a895'
+            hosted_merge = (git rev-parse HEAD)
+            admitted_head = (git rev-parse 'HEAD^2')
+            admitted_base = (git rev-parse 'HEAD^1')
+            reported_event_base = $env:WORKBOX_CPP_UI_EVENT_BASE
+            marker = 'test: retry #146 original anonymous Qt R0 UI R0.3'
+            prototype_source_tree = (git rev-parse 'HEAD:desktop-cpp/src')
+            test_source_blob = (git rev-parse 'HEAD:desktop-cpp/tests/project_window_test.cpp')
+            qt_test_exe_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath '.local/cpp-ci/Release/project_window_test.exe').Hash.ToLowerInvariant()
+            windows_version = [System.Environment]::OSVersion.VersionString
+            runner_image = $env:ImageVersion
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            frozen_anonymous_fixture = 'input-fixture.db'
+            frozen_anonymous_fixture_sha256 = $fixtureSha
+            captures = @($shots)
+          } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding utf8
+      - name: Save the original anonymous Qt UI captures
+        if: ${{ steps.original_ui_baseline.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-cpp-original-qt-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-cpp-ui-baseline/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Replay native delivery requests against isolated PostgreSQL
+        shell: pwsh
+        run: |
+          if (-not $env:PGBIN) { throw 'The hosted Windows image did not provide PGBIN.' }
+          python desktop-cpp/experiments/test_collaboration_postgres.py "$env:PGBIN" .local/cpp-ci/Release/collaboration_http_test.exe
+      - name: Read historical schema at verified release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 72a0db4f5b7ddf73e38f9340cebcd392634b098d # v1.0.0.20261124.1
+          path: .local/workbox-historical-schema
+          persist-credentials: false
+          sparse-checkout: workbox/projects/database.py
+          sparse-checkout-cone-mode: false
+      - name: Validate historical database snapshot and rollback compatibility
+        run: python desktop-cpp/tests/historical_schema.py .local/workbox-historical-schema/workbox/projects/database.py .local/cpp-ci/Release/project_store_test.exe
+      - name: Install locked Python WorkBox dependencies for comparison
+        run: python -m pip install -r requirements-lock.txt
+      - name: Measure the same anonymous project list on one runner
+        run: python desktop-cpp/tests/startup_comparison.py .local/cpp-ci/Release/WorkBoxCppPrototype.exe
+      - name: Read exact historical P0 fixture schema (two files only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 8231d539fd540f66de9987f6c4fe027541223ad0
+          path: .local/workbox-startup-perf-schema
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            workbox/projects/database.py
+            workbox/desktop/desktop_service.py
+          sparse-checkout-cone-mode: false
+      - name: P0 anonymous native startup smoke (existing Qt SDK)
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'P0 requires hosted Windows x64'}
+          $sourceHead=(& git rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $sourceHead -cnotmatch '^[0-9a-f]{40}$' -or $sourceHead -cne $env:GITHUB_SHA){throw 'Unexpected source checkout'}
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=(& git -C $schemaRepo rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Wrong historical P0 schema'}
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Native source changed since normal checkout'}
+          Write-Host "P0 candidate checkout=$sourceHead; historical schema=$schemaHead; image=$env:ImageOS/$env:ImageVersion"
+          # Reuse the archive already obtained and verified by the normal job.
+          # No new Qt/WebEngine/ZIP SDK or dependency fetch.
+          $archive=Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          $verifiedArchive='41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine $verifiedArchive){throw 'Existing Qt archive no longer matches'}
+          $qt=(Resolve-Path -LiteralPath $env:WORKBOX_QT_ROOT).Path
+          $expectedQt=Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3'
+          if($qt -ine $expectedQt){throw 'Different Qt SDK root'}
+          $root=Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if(Test-Path -LiteralPath $root){throw 'P0 root already exists'}
+          [void][IO.Directory]::CreateDirectory($root)
+          $scratch=Join-Path $root 'fixtures'
+          [void][IO.Directory]::CreateDirectory($scratch)
+          $build=Join-Path $root 'build'
+          # Immutable expected module set and bytes BEFORE configure/launch.
+          # QtBase 6.8.3 Widgets/Test/offscreen only, SQLite from actual x64 OS.
+          # An unexpected extra Qt6 module fails; never auto-admit after launch.
+          $paths=@(
+            (Join-Path $qt 'bin\Qt6Core.dll'),
+            (Join-Path $qt 'bin\Qt6Gui.dll'),
+            (Join-Path $qt 'bin\Qt6Widgets.dll'),
+            (Join-Path $qt 'bin\Qt6Test.dll'),
+            (Join-Path $qt 'plugins\platforms\qoffscreen.dll'),
+            (Join-Path $env:WINDIR 'System32\winsqlite3.dll'))
+          $modules=[ordered]@{}
+          foreach($path in $paths){
+            $item=Get-Item -LiteralPath $path
+            if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid expected runtime module'}
+            $key=$item.Name.ToLowerInvariant()
+            if($modules.Contains($key)){throw 'Duplicate runtime module'}
+            $modules[$key]=[ordered]@{path=$item.FullName;sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant()}
+          }
+          if($modules.Count -ne 6){throw 'Runtime module lock incomplete'}
+          $lock=Join-Path $root 'runtime-lock.json'
+          $raw=[ordered]@{schema=1;modules=$modules}|ConvertTo-Json -Depth 4 -Compress
+          [IO.File]::WriteAllText($lock,$raw,[Text.UTF8Encoding]::new($false))
+          $lockSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash.ToLowerInvariant()
+          Write-Host "Existing Qt archive SHA256=$verifiedArchive; prelaunch runtime lock SHA256=$lockSha"
+          Write-Host $raw
+          # Only opt in here, in a separate runner-temp build. Original job's
+          # build, 34 CTests, Python comparison and historical ZIP job untouched.
+          $configureArgs=@('-S','desktop-cpp','-B',$build,'-A','x64','-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
+            "-DCMAKE_PREFIX_PATH=$qt","-DQt6_DIR:PATH=$qt\lib\cmake\Qt6",
+            '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE',
+            '-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DBUILD_TESTING=OFF','-DWORKBOX_CPP_BUILD_GUI=ON',
+            '-DWORKBOX_CPP_STARTUP_PERF_FIXTURE=ON','-DWORKBOX_CPP_WEBENGINE_PROBE=OFF',
+            '-DWORKBOX_CPP_LIBARCHIVE_PROBE=OFF','-DWORKBOX_CPP_ZIP_METADATA_CHECKER=OFF',
+            '-DWORKBOX_CPP_PROFILE_INCLUDE=','-DWORKBOX_CPP_SPDLOG_INCLUDE=')
+          & cmake @configureArgs
+          if($LASTEXITCODE -ne 0){throw 'P0 opt-in configure failed'}
+          $cache=Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt') -Raw
+          foreach($pkg in @('Qt6','Qt6Core','Qt6Gui','Qt6Widgets','Qt6Test')){
+            $entry=[regex]::Match($cache,('(?m)^'+[regex]::Escape($pkg)+'_DIR:PATH=(.+?)\r?$'))
+            if(!$entry.Success){throw "P0 could not prove CMake resolved $pkg"}
+            $actual=(Resolve-Path -LiteralPath $entry.Groups[1].Value).Path
+            $expected=(Resolve-Path -LiteralPath (Join-Path $qt "lib\cmake\$pkg")).Path
+            if($actual -ine $expected){throw "P0 CMake selected different $pkg"}
+            Write-Host "$pkg=$actual"
+          }
+          & cmake --build $build --config Release --target workbox_startup_perf_fixture --parallel 1
+          if($LASTEXITCODE -ne 0){throw 'P0 fixture compile/link failed'}
+          $exe=(Resolve-Path -LiteralPath (Join-Path $build 'Release\workbox_startup_perf_fixture.exe')).Path
+          if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          $exeSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          Write-Host "P0 executable=$exe SHA256=$exeSha"
+          # setup-python already selected exactly this runner-cached x64 interpreter.
+          # Get-Command python can enumerate multiple PATH entries (incl. WindowsApps).
+          if([string]::IsNullOrWhiteSpace($env:pythonLocation) -or [string]::IsNullOrWhiteSpace($env:RUNNER_TOOL_CACHE) -or
+             $env:pythonLocation -notmatch '^[A-Za-z]:\\' -or $env:RUNNER_TOOL_CACHE -notmatch '^[A-Za-z]:\\' -or
+             $env:pythonLocation -match '[;*?~]' -or $env:RUNNER_TOOL_CACHE -match '[;*?~]'){throw 'Missing or ambiguous setup-python path'}
+          $expectedPythonRoot=Join-Path $env:RUNNER_TOOL_CACHE 'Python\3.11.9\x64'
+          if($env:pythonLocation -ine $expectedPythonRoot){throw 'Unexpected setup-python cache/version path'}
+          $pythonRoot=Get-Item -LiteralPath $expectedPythonRoot
+          if(@($pythonRoot).Count -ne 1 -or !$pythonRoot.PSIsContainer -or $pythonRoot.FullName -ine $expectedPythonRoot -or
+             ($pythonRoot.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid setup-python root'}
+          $pythonItem=Get-Item -LiteralPath (Join-Path $expectedPythonRoot 'python.exe')
+          if(@($pythonItem).Count -ne 1 -or $pythonItem.PSIsContainer -or
+             $pythonItem.FullName -ine (Join-Path $expectedPythonRoot 'python.exe') -or
+             ($pythonItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid setup-python executable'}
+          for($parent=$pythonItem.Directory;$null -ne $parent;$parent=$parent.Parent){
+            if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Aliased setup-python directory'}
+          }
+          $python=[string]$pythonItem.FullName
+          $pythonProof=@(& $python -I -S -B -c 'import sys,struct; print(sys.executable); print(".".join(map(str,sys.version_info[:3]))); print(struct.calcsize("P")*8)')
+          if($LASTEXITCODE -ne 0 -or $pythonProof.Count -ne 3 -or $pythonProof[0] -ine $python -or
+             $pythonProof[1] -cne '3.11.9' -or $pythonProof[2] -cne '64'){throw 'Unexpected actual setup-python runtime; no fallback'}
+          Write-Host "P0 interpreter=$python version=$($pythonProof[1]) x64 SHA256=$((Get-FileHash -Algorithm SHA256 -LiteralPath $python).Hash.ToLowerInvariant())"
+          # Driver invokes --paint-contract-only and independently verifies its
+          # actual module list and executable, then both 100-row modes once.
+          # Old SQL is read from the pinned sparse Git blobs, not imported.
+          $smokeArgs=@('-B','desktop-cpp/tests/startup_perf_fixture_driver.py','--exe',$exe,'--exe-sha256',$exeSha,
+            '--private-root',$scratch,'--repo',$schemaRepo,'--runtime-lock',$lock,'--runtime-lock-sha256',$lockSha,
+            '--paint-contract','--rows','100','--mode','both','--trials','1','--cache-mode','fresh-process-cache-unknown')
+          $lines=@(& $python @smokeArgs)
+          $rc=$LASTEXITCODE
+          foreach($line in $lines){Write-Host ([string]$line)}
+          if($rc -ne 0 -or $lines.Count -ne 1){throw 'P0 fixture failed; no skip or revised runtime lock'}
+          $receipt=[string]$lines[0]|ConvertFrom-Json
+          if($receipt.schema -ne 2 -or $receipt.status -cne 'anonymous-native-fixture-only' -or $receipt.rows -ne 100 -or
+             $receipt.executable_sha256 -cne $exeSha -or $receipt.runtime_lock_sha256 -cne $lockSha -or
+             $receipt.paint_contract.native.kind -cne 'paint-contract' -or $receipt.samples.Count -ne 2 -or
+             $receipt.comparison.cross_mode_delta_allowed -ne $false -or
+             @($receipt.samples|Where-Object {$_.mode -ceq 'list'}).Count -ne 1 -or
+             @($receipt.samples|Where-Object {$_.mode -ceq 'board'}).Count -ne 1){
+            throw 'P0 anonymous receipt incomplete'
+          }
+          Write-Host 'P0 smoke only: verified anonymous Qt paint/input, 100 IDs and runtime paths. No production launch, installed-app speed ratio, cold disk or login claim.'
+          # Preserve exact successful smoke identities for the separately gated scale step.
+          @("WORKBOX_P0_SMOKE_HEAD=$sourceHead","WORKBOX_P0_SMOKE_EXE_SHA=$exeSha",
+            "WORKBOX_P0_SMOKE_LOCK_SHA=$lockSha","WORKBOX_P0_SMOKE_PYTHON=$python",
+            "WORKBOX_P0_SMOKE_PYTHON_SHA=$((Get-FileHash -Algorithm SHA256 -LiteralPath $python).Hash.ToLowerInvariant())") |
+            Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: P0 anonymous 5000 and 20000 project scale screen (opt-in only)
+        if: >-
+          ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.run_attempt == 1 && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_ENABLED == 'true' &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA != '' &&
+              github.event.pull_request.head.sha == vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA == '5c4e2897bcbcc919e767a0b2a877a17052826f89' &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_PR != '' &&
+              format('{0}', github.event.pull_request.number) == vars.WORKBOX_CPP_P0_SCALE_QA_PR &&
+              vars.WORKBOX_CPP_P0_SCALE_QA_RECEIPT != '' }}
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          P0_SCALE_EVENT_BASE_METADATA: ${{ github.event.pull_request.base.sha }}
+          P0_SCALE_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          P0_SCALE_AUTH_BASE: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_BASE_SHA }}
+          P0_SCALE_AUTH_HEAD: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_HEAD_SHA }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Scale screen requires existing hosted Windows x64'}
+          $sourceHead=(& git rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $sourceHead -cne $env:GITHUB_SHA -or $sourceHead -cne $env:WORKBOX_P0_SMOKE_HEAD){throw 'Scale source is not successful same-run P0 smoke checkout'}
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Scale source changed since smoke'}
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=(& git -C $schemaRepo rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Wrong pinned scale fixture schema'}
+          $root=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).Path
+          $exe=(Resolve-Path -LiteralPath (Join-Path $root 'build\Release\workbox_startup_perf_fixture.exe')).Path
+          $lock=(Resolve-Path -LiteralPath (Join-Path $root 'runtime-lock.json')).Path
+          $python=(Resolve-Path -LiteralPath $env:WORKBOX_P0_SMOKE_PYTHON).Path
+          $exeSha=$env:WORKBOX_P0_SMOKE_EXE_SHA
+          $lockSha=$env:WORKBOX_P0_SMOKE_LOCK_SHA
+          $pythonSha=$env:WORKBOX_P0_SMOKE_PYTHON_SHA
+          function Require-SameSmokeBytes($path,$expected){
+            if($expected -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -cne $expected){throw 'Scale input differs from completed same-run P0 smoke'}
+          }
+          Require-SameSmokeBytes $exe $exeSha
+          Require-SameSmokeBytes $lock $lockSha
+          Require-SameSmokeBytes $python $pythonSha
+          # Read the local raw merge commit, not revision traversal output.
+          # Shallow checkout may lack either parent object; the immutable merge
+          # object must still contain exactly the reviewed base/head parent IDs.
+          # No git fetch, no alternate ref, no trusting a subsequently moved base.
+          @'
+          import hashlib, os, pathlib, re, subprocess
+          repo=pathlib.Path(os.environ['GITHUB_WORKSPACE'])
+          env={**os.environ,'GIT_NO_LAZY_FETCH':'1','GIT_OPTIONAL_LOCKS':'0','GIT_NO_REPLACE_OBJECTS':'1'}
+          def need(ok,reason):
+              if not ok: raise RuntimeError(reason)
+          def git(*args):
+              return subprocess.check_output(['git','-C',str(repo),*args],env=env,timeout=10)
+          def merge_parents(raw):
+              header,separator,_=raw.partition(b'\n\n')
+              need(bool(separator) and header.startswith(b'tree '),'invalid raw merge commit')
+              lines=[line for line in header.split(b'\n') if line.startswith(b'parent ')]
+              need(len(lines)==2 and all(re.fullmatch(rb'parent [0-9a-f]{40}',line) for line in lines),
+                   'raw commit does not have exactly two full parent IDs')
+              return tuple(line[7:].decode('ascii') for line in lines)
+          actual=git('rev-parse','HEAD').decode('ascii').strip()
+          # The PR payload's base SHA can be stale. It is diagnostic only.
+          # Authority is the reviewed base pin and the actual raw merge parents.
+          event_base=os.environ.get('P0_SCALE_EVENT_BASE_METADATA','')
+          print('P0 scale event base metadata (not authority):',
+                event_base if re.fullmatch(r'[0-9a-f]{40}',event_base) else '<missing-or-noncanonical>',flush=True)
+          base,head=os.environ['P0_SCALE_AUTH_BASE'],os.environ['P0_SCALE_EVENT_HEAD']
+          need(all(re.fullmatch(r'[0-9a-f]{40}',v) for v in (actual,base,head)) and
+               actual==os.environ['GITHUB_SHA']==os.environ['WORKBOX_P0_SMOKE_HEAD'] and
+               base=='5c4e2897bcbcc919e767a0b2a877a17052826f89' and
+               head==os.environ['P0_SCALE_AUTH_HEAD'],
+               'exact reviewed base/head authorization and same-run merge context required')
+          parents=merge_parents(git('cat-file','commit',actual))
+          print('P0 scale raw merge context:',actual,'actual parents:',*parents,
+                'authorized parents:',base,head,flush=True)
+          need(parents==(base,head),'actual PR merge parents differ from approved base/head (or changed order)')
+          expected={
+              'desktop-cpp/CMakeLists.txt':'22897c657c210fdadcaad42e6507f9b7b813161e5fba0dace26ac0212f92f5b1',
+              'desktop-cpp/src/project_store.cpp':'64bbbf1dd550af99f8a037b1bd28c28c3aa68381da33337d677bb8d52117a881',
+              'desktop-cpp/src/prototype_window.cpp':'55cac1a1243313cbb42a5482ca05bb73e4966c5a62f225d02b9805a8e6aa81c4',
+              'desktop-cpp/src/startup_perf_fixture.hpp':'cf3572492ce6f957e4a5f0238c9058b13f8827cd994e5f063ed517f608ca6620',
+              'desktop-cpp/tests/startup_perf_contract_test.py':'fc713a2d9e50dcbd073787d72b41f21ca2d2e6f6d65ab47519a0a00a8c3d4218',
+              'desktop-cpp/tests/startup_perf_fixture_driver.py':'9c156adf054177966326df0b0c04bec1ea40fcfee5728ee510f2329f1a8f0f36',
+              'desktop-cpp/tests/startup_perf_fixture_main.cpp':'a40df53d65b1d55fb5e12e4e74752c08aae4c60e291bdd2eb148ed9f602346bd',
+          }
+          for path,digest in expected.items():
+              blob=git('show',actual+':'+path)
+              need(hashlib.sha256(blob).hexdigest()==digest and
+                   (repo/path).read_bytes().replace(b'\r\n',b'\n')==blob,'reviewed scale fixture input differs: '+path)
+              print('P0 scale verified',path,digest)
+          print('P0 scale exact raw merge parents:',base,head,'merge:',actual)
+          '@ | & $python -I -S -B -
+          if($LASTEXITCODE -ne 0){throw 'Scale merge parent or critical input proof failed; no fetch or fallback'}
+          $archive=Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          if((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'){throw 'Existing Qt archive mismatch'}
+          if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          $scratch=Join-Path $root 'scale-fixtures'
+          if(Test-Path -LiteralPath $scratch){throw 'Scale scratch already exists'}
+          [void][IO.Directory]::CreateDirectory($scratch)
+          $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($scratch))
+          if($disk.DriveType -ne [IO.DriveType]::Fixed -or $disk.DriveFormat -ine 'NTFS' -or $disk.AvailableFreeSpace -lt 1GB){throw 'Scale requires private fixed NTFS free space'}
+          # Screen only: exactly one new process per view/scale; no extra
+          # compile, retrieval, dependency, cache flush, native selftest or benchmark replay.
+          # Prior same-run selftest already verified this exact exe/lock.
+          foreach($rows in @(5000,20000)){
+            $os=Get-CimInstance Win32_OperatingSystem
+            if($null -eq $os -or [uint64]$os.FreePhysicalMemory -lt 2097152){throw 'Scale screen stopped: less than 2 GiB available physical memory'}
+            if($disk.AvailableFreeSpace -lt 1GB){throw 'Scale screen stopped: insufficient scratch disk'}
+            $argsForScale=@('-B','desktop-cpp/tests/startup_perf_fixture_driver.py','--exe',$exe,'--exe-sha256',$exeSha,
+              '--private-root',$scratch,'--repo',$schemaRepo,'--runtime-lock',$lock,'--runtime-lock-sha256',$lockSha,
+              '--rows',[string]$rows,'--mode','both','--trials','1','--cache-mode','fresh-process-cache-unknown')
+            $lines=@(& $python @argsForScale)
+            $rc=$LASTEXITCODE
+            if($rc -ne 0 -or $lines.Count -ne 1){throw "Scale fixture $rows failed; no retry or relaxed lock"}
+            $raw=[string]$lines[0]
+            $bytes=[Text.Encoding]::UTF8.GetBytes($raw)
+            if($bytes.Length -gt 128KB){throw 'Unexpected scale receipt size'}
+            $receipt=$raw|ConvertFrom-Json
+            if($receipt.schema -ne 2 -or $receipt.status -cne 'anonymous-native-fixture-only' -or $receipt.rows -ne $rows -or
+               $receipt.executable_sha256 -cne $exeSha -or $receipt.runtime_lock_sha256 -cne $lockSha -or
+               $receipt.samples.Count -ne 2 -or $receipt.comparison.cross_mode_delta_allowed -ne $false -or
+               $null -ne $receipt.paint_contract -or
+               @($receipt.samples|Where-Object {$_.mode -ceq 'list'}).Count -ne 1 -or
+               @($receipt.samples|Where-Object {$_.mode -ceq 'board'}).Count -ne 1){throw 'Scale receipt incomplete'}
+            foreach($sample in $receipt.samples){
+              if($sample.native.projection.table_ids -ne $rows -or
+                 ($sample.mode -ceq 'board' -and $sample.native.projection.board_ids -ne $rows)){throw 'Scale projection not verified'}
+            }
+            Require-SameSmokeBytes $exe $exeSha
+            Require-SameSmokeBytes $lock $lockSha
+            Require-SameSmokeBytes $python $pythonSha
+            $rawPath=Join-Path $root "scale-$rows.raw.json"
+            if(Test-Path -LiteralPath $rawPath){throw 'Scale receipt already exists'}
+            [IO.File]::WriteAllBytes($rawPath,$bytes)
+            $maxMemory=if($rows -eq 5000){512MB}else{1GB}
+            $withinScreenBudget=@($receipt.samples|Where-Object {$_.native.memory.peak_working_set_bytes -gt $maxMemory -or $_.native.memory.private_commit_bytes -gt $maxMemory}).Count -eq 0
+            # Omit the driver's trivial one-sample median field from report.
+            # Keep actual samples/provenance, never infer startup percentile or product ratio.
+            [ordered]@{kind='anonymous-native-scale-screen';source_head=$sourceHead;approved_base=$env:P0_SCALE_AUTH_BASE;approved_head=$env:P0_SCALE_AUTH_HEAD;rows=$rows;
+              fixture_db_sha256=$receipt.fixture_db_sha256;fixture_logical_sha256=$receipt.fixture_logical_sha256;
+              schema_source_blobs=$receipt.schema_source_blobs;executable_sha256=$exeSha;runtime_lock_sha256=$lockSha;
+              raw_receipt_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $rawPath).Hash.ToLowerInvariant();
+              prior_same_run_smoke_prewarmed=$true;cache_state=$receipt.cache_state;
+              memory_scope=$receipt.memory_scope;memory_read_point='after verified input, before untimed projection/module enumeration';
+              input_read_point_memory_threshold_bytes=$maxMemory;
+              within_screen_budget=$withinScreenBudget;comparison=$receipt.comparison;
+              statistics=[ordered]@{samples_per_mode=1;p50_ns=$null;p95_ns=$null};samples=$receipt.samples} |
+              ConvertTo-Json -Depth 20 -Compress | Write-Host
+            if(!$withinScreenBudget){throw "Scale screen $rows exceeded admission budget; no next scale or repeat"}
+          }
+          Write-Host 'Scale screen complete: one anonymous sample per view and scale, no percentiles, cross-mode delta, installed-product ratio or cold-cache claim.'
+
+      - name: R0.4 original anonymous native repeat baseline (one-use marker)
+        id: original_repeat_baseline
+        if: >-
+          ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+              github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository }}
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          REPEAT_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          REPEAT_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          OLD_SCALE_ENABLED: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_ENABLED }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          $env:GIT_NO_REPLACE_OBJECTS='1'
+          $head=$env:REPEAT_EVENT_HEAD
+          $eventBase=$env:REPEAT_EVENT_BASE
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid event head'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect event head'}
+          if($title -cne 'test: measure #146 original anonymous Qt R0.4 repeat baseline'){return}
+          if($env:OLD_SCALE_ENABLED -ceq 'true'){throw 'Do not arm or combine the prior scale diagnostic'}
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Expected hosted Windows x64'}
+          $parent='579fcd84fdef844bf3e02054efa8478ef301d23e'
+          $actualBase='5c4e2897bcbcc919e767a0b2a877a17052826f89'
+          if($eventBase -cnotin @('c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8',$actualBase)){throw 'Unrecognized event metadata'}
+          $headParents=git rev-list --parents -n 1 $head
+          if($LASTEXITCODE -ne 0 -or $headParents -cne "$head $parent"){throw 'Not the direct reviewed successor'}
+          $raw=@(git cat-file commit HEAD)
+          if($LASTEXITCODE -ne 0){throw 'Missing raw merge object'}
+          $rawParents=@(foreach($line in $raw){if(!$line){break};if($line.StartsWith('parent ')){$line.Substring(7)}})
+          $sourceHead=git rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $rawParents.Count -ne 2 -or
+             $rawParents[0] -cne $actualBase -or $rawParents[1] -cne $head -or
+             $sourceHead -cne $env:GITHUB_SHA -or $sourceHead -cne $env:WORKBOX_P0_SMOKE_HEAD){throw 'Unexpected actual merge parents or smoke context'}
+          $changed=@(git diff --name-only $parent $head --)
+          if($LASTEXITCODE -ne 0 -or $changed.Count -ne 2 -or
+             '.github/workflows/cpp-prototype.yml' -cnotin $changed -or
+             'desktop-cpp/tests/startup_repeat_baseline.py' -cnotin $changed){throw 'Unexpected repeat patch scope'}
+          $expected=[ordered]@{
+            'desktop-cpp/src'='a889e87d89dfbea33cd23c10a8030abf83404c17'
+            'desktop-cpp/CMakeLists.txt'='29152eec7461bd238e75dfa73319cd5d058d8a01'
+            'desktop-cpp/tests/startup_perf_fixture_driver.py'='be488984e1612171e533200d7c4bfd2b9cb7c3b8'
+            'desktop-cpp/tests/project_window_test.cpp'='5922f59882a370259c131810d1372ebc4d435f05'
+            'desktop-cpp/tests/startup_repeat_baseline.py'='a847bf0696611b6409c80e649bb5ff9ed5420e19'
+            'workbox'='c2e118fd37184bd00069e9ab416f694a453e2515'
+            'requirements-lock.txt'='d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
+          }
+          foreach($entry in $expected.GetEnumerator()){
+            $actual=git rev-parse "HEAD:$($entry.Key)"
+            if($LASTEXITCODE -ne 0 -or $actual -cne $entry.Value){throw "Exact original source mismatch: $($entry.Key)"}
+          }
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Working source changed since smoke'}
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=git -C $schemaRepo rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Unexpected historical fixture schema'}
+          $root=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).Path
+          $exe=(Resolve-Path -LiteralPath (Join-Path $root 'build\Release\workbox_startup_perf_fixture.exe')).Path
+          $lock=(Resolve-Path -LiteralPath (Join-Path $root 'runtime-lock.json')).Path
+          $python=(Resolve-Path -LiteralPath $env:WORKBOX_P0_SMOKE_PYTHON).Path
+          $exeSha=$env:WORKBOX_P0_SMOKE_EXE_SHA
+          $lockSha=$env:WORKBOX_P0_SMOKE_LOCK_SHA
+          $pythonSha=$env:WORKBOX_P0_SMOKE_PYTHON_SHA
+          function Same-SmokeBytes($path,$expectedSha){
+            if($expectedSha -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -cne $expectedSha){throw 'Successful same-run smoke input changed'}
+          }
+          Same-SmokeBytes $exe $exeSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          Same-SmokeBytes (Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z') '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          $out=Join-Path $env:RUNNER_TEMP 'workbox-cpp-original-repeat'
+          if(Test-Path -LiteralPath $out){throw 'Stale original repeat output'}
+          [void](New-Item -Path $out -ItemType Directory)
+          $samplesOut=Join-Path $out 'samples'
+          [void](New-Item -Path $samplesOut -ItemType Directory)
+          [ordered]@{
+            schema=1; frozen_source='42b91e95f439263c70aca90f38d3f14ca0a8a895';
+            hosted_merge=$sourceHead; approved_predecessor=$parent; actual_base=$actualBase;
+            admitted_head=$head; event_base_metadata=$eventBase; runner_image=$env:ImageVersion;
+            runner_os=$env:ImageOS; windows_version=[System.Environment]::OSVersion.VersionString;
+            run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT;
+            product_tree=$expected['desktop-cpp/src']; harness_blob=$expected['desktop-cpp/tests/startup_repeat_baseline.py'];
+            same_run_exe_sha256=$exeSha; same_run_runtime_lock_sha256=$lockSha; same_run_python_sha256=$pythonSha
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'context.json') -Encoding utf8
+          "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $argsForRepeat=@('-I','-S','-B','desktop-cpp/tests/startup_repeat_baseline.py','--exe',$exe,'--exe-sha256',$exeSha,
+            '--out',$samplesOut,'--repo',$schemaRepo,'--runtime-lock',$lock,'--runtime-lock-sha256',$lockSha)
+          & $python @argsForRepeat
+          if($LASTEXITCODE -ne 0){throw 'Repeat baseline incomplete; preserve evidence and no retry'}
+          Same-SmokeBytes $exe $exeSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $result=Get-Content -LiteralPath (Join-Path $samplesOut 'summary.json') -Raw|ConvertFrom-Json
+          if(!$result.complete -or $result.attempts -ne 80){throw 'Incomplete original repeat receipt'}
+          Write-Host 'Exactly 80 validated anonymous component samples; no ordinary/installed or cold-cache claim.'
+      - name: Save original anonymous repeat baseline receipts
+        if: ${{ always() && steps.original_repeat_baseline.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-cpp-original-repeat-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workbox-cpp-original-repeat/context.json
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*.json
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*/*.json
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*/input/fixture.sqlite
+            ${{ runner.temp }}/workbox-cpp-original-repeat/samples/*/input/fixture.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: R1 sparse batch totals paired original/candidate baseline (one-use marker)
+        id: r1_paired_baseline
+        if: >-
+          ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+              github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository }}
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          AB_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          AB_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          OLD_SCALE_ENABLED: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_ENABLED }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          $env:GIT_NO_REPLACE_OBJECTS='1'
+          $head=$env:AB_EVENT_HEAD
+          $eventBase=$env:AB_EVENT_BASE
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid AB event head'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect event head'}
+          if($title -cne 'test: retry #146 R1 paired baseline R1.1 raw original archive'){return}
+          if($env:OLD_SCALE_ENABLED -ceq 'true'){throw 'Do not combine the prior scale diagnostic'}
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Expected hosted Windows x64'}
+          $parent='1a5c0e7fe7a3194d14b264763cb608839432f78c'
+          $failed='2f2264f923c6448d681f7921fa6fbcbbebfc66b0'
+          $actualBase='5c4e2897bcbcc919e767a0b2a877a17052826f89'
+          if($eventBase -cnotin @('c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8',$actualBase)){throw 'Unrecognized event metadata'}
+          $headParents=git rev-list --parents -n 1 $head
+          if($LASTEXITCODE -ne 0 -or $headParents -cne "$head $failed"){throw 'Not direct reviewed R1.1 successor'}
+          $failedParents=git rev-list --parents -n 1 $failed
+          if($LASTEXITCODE -ne 0 -or $failedParents -cne "$failed $parent"){throw 'Wrong failed R1 predecessor'}
+          $retryChanges=@(git diff --name-only $failed $head --)
+          if($LASTEXITCODE -ne 0 -or $retryChanges.Count -ne 2 -or
+             '.github/workflows/cpp-prototype.yml' -cnotin $retryChanges -or
+             'desktop-cpp/tests/startup_r1_paired_baseline.py' -cnotin $retryChanges){throw 'R1.1 may change only its two test paths'}
+          $raw=@(git cat-file commit HEAD)
+          if($LASTEXITCODE -ne 0){throw 'Missing raw merge object'}
+          $rawParents=@(foreach($line in $raw){if(!$line){break};if($line.StartsWith('parent ')){$line.Substring(7)}})
+          $merge=git rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $rawParents.Count -ne 2 -or
+             $rawParents[0] -cne $actualBase -or $rawParents[1] -cne $head -or
+             $merge -cne $env:GITHUB_SHA -or $merge -cne $env:WORKBOX_P0_SMOKE_HEAD){throw 'Actual merge parents or candidate smoke context differ'}
+          $allowed=@('.github/workflows/cpp-prototype.yml','desktop-cpp/CMakeLists.txt',
+            'desktop-cpp/src/project_store.cpp','desktop-cpp/tests/project_listing_sparse_totals_test.py',
+            'desktop-cpp/tests/startup_r1_paired_baseline.py')
+          $changes=@(git diff --name-only $parent $head --)
+          if($LASTEXITCODE -ne 0 -or $changes.Count -ne 5 -or @($changes|Where-Object {$_ -cnotin $allowed}).Count -ne 0){throw 'Not exactly the reviewed R1 product/test-only paths'}
+          $originalExpected=[ordered]@{
+            'desktop-cpp'='cea5e79591e8c5d9180c5f577116ceb89a38616a'
+            'desktop-cpp/src'='a889e87d89dfbea33cd23c10a8030abf83404c17'
+            'desktop-cpp/src/project_store.cpp'='3e02405076983feae4d10d628986487fd2926eac'
+            'desktop-cpp/CMakeLists.txt'='29152eec7461bd238e75dfa73319cd5d058d8a01'
+          }
+          $candidateExpected=[ordered]@{
+            'desktop-cpp/src'='4e80e98c043894f14344d4be16ec36278861b143'
+            'desktop-cpp/src/project_store.cpp'='fd10f64b9611448fa96e859f8375fcc6adb37d5e'
+            'desktop-cpp/CMakeLists.txt'='eeec79129e698b28bcc670b5e630b1fe3100d637'
+            'desktop-cpp/tests/project_listing_sparse_totals_test.py'='21fc53302328210331d5bc09dd1a6f102fad08d2'
+            'desktop-cpp/tests/startup_perf_fixture_driver.py'='be488984e1612171e533200d7c4bfd2b9cb7c3b8'
+            'desktop-cpp/tests/startup_repeat_baseline.py'='a847bf0696611b6409c80e649bb5ff9ed5420e19'
+            'desktop-cpp/tests/startup_r1_paired_baseline.py'='8ebb105c6f72cb0d8bed4eb474f55556bb306c5b'
+            'workbox'='c2e118fd37184bd00069e9ab416f694a453e2515'
+            'requirements-lock.txt'='d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
+          }
+          foreach($identity in @(@{ref=$parent;expected=$originalExpected},@{ref=$merge;expected=$candidateExpected})){
+            foreach($entry in $identity.expected.GetEnumerator()){
+              $actual=git rev-parse "$($identity.ref):$($entry.Key)"
+              if($LASTEXITCODE -ne 0 -or $actual -cne $entry.Value){throw "Exact source mismatch: $($entry.Key)"}
+            }
+          }
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Candidate working source changed since smoke'}
+          $repo=(Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=git -C $schemaRepo rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Unexpected historical fixture schema'}
+          $root=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).Path
+          $candidateExe=(Resolve-Path -LiteralPath (Join-Path $root 'build\Release\workbox_startup_perf_fixture.exe')).Path
+          $lock=(Resolve-Path -LiteralPath (Join-Path $root 'runtime-lock.json')).Path
+          $python=(Resolve-Path -LiteralPath $env:WORKBOX_P0_SMOKE_PYTHON).Path
+          $candidateSha=$env:WORKBOX_P0_SMOKE_EXE_SHA
+          $lockSha=$env:WORKBOX_P0_SMOKE_LOCK_SHA
+          $pythonSha=$env:WORKBOX_P0_SMOKE_PYTHON_SHA
+          function Same-SmokeBytes($path,$expectedSha){
+            if($expectedSha -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -cne $expectedSha){throw 'Successful same-run smoke input changed'}
+          }
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          Same-SmokeBytes (Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z') '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          $qt=(Resolve-Path -LiteralPath $env:WORKBOX_QT_ROOT).Path
+          if($qt -ine (Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3')){throw 'Wrong verified Qt SDK root'}
+          $out=Join-Path $env:RUNNER_TEMP 'workbox-cpp-r1-paired'
+          $legacy=Join-Path $root 'r1-original'
+          if((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath $legacy)){throw 'Stale paired output/build'}
+          $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
+          $os=Get-CimInstance Win32_OperatingSystem
+          if($disk.DriveType -ne [IO.DriveType]::Fixed -or $disk.DriveFormat -ine 'NTFS' -or
+             $disk.AvailableFreeSpace -lt 2GB -or $null -eq $os -or [uint64]$os.FreePhysicalMemory -lt 2097152){throw 'Paired build resource threshold not met'}
+          [void](New-Item -Path $out -ItemType Directory)
+          [void](New-Item -Path $legacy -ItemType Directory)
+          $originalSource=Join-Path $legacy 'source'
+          [void](New-Item -Path $originalSource -ItemType Directory)
+          $originalBuild=Join-Path $legacy 'build'
+          $archive=Join-Path $legacy 'desktop-cpp.tar'
+          $script='desktop-cpp/tests/startup_r1_paired_baseline.py'
+          [ordered]@{
+            schema=1; failed_predecessor=$failed; archive_autocrlf='false'; archive_eol='lf'; original_head=$parent; original_source_tree=$originalExpected['desktop-cpp/src'];
+            hosted_candidate_merge=$merge; candidate_head=$head; candidate_source_tree=$candidateExpected['desktop-cpp/src'];
+            actual_base=$actualBase; event_base_metadata=$eventBase; runner_image=$env:ImageVersion;
+            runner_os=$env:ImageOS; windows_version=[System.Environment]::OSVersion.VersionString;
+            run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT;
+            candidate_exe_sha256=$candidateSha; shared_runtime_lock_sha256=$lockSha; python_sha256=$pythonSha
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'context.json') -Encoding utf8
+          "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # Archive only the exact historical native tree already in the checkout.
+          # No second checkout, network download, existing workspace or worktree edits.
+          # Hosted Git's core.autocrlf=true transformed 76/123 original blobs.
+          # Set archive-only config explicitly (never persist Git config or
+          # normalize the extracted files). The exact full raw blob check below
+          # remains mandatory, including after the original fixture build.
+          & git -c core.autocrlf=false -c core.eol=lf archive --format=tar "--output=$archive" $parent desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Exact original archive failed'}
+          & tar.exe -xf $archive -C $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original archive extraction failed'}
+          & $python -I -S -B $script verify-original --repo $repo --original-source $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original extracted file inventory differs'}
+          # Match the candidate successful P0 smoke configure exactly except its build/source directories.
+          $configureArgs=@('-S',(Join-Path $originalSource 'desktop-cpp'),'-B',$originalBuild,'-A','x64','-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
+            "-DCMAKE_PREFIX_PATH=$qt","-DQt6_DIR:PATH=$qt\lib\cmake\Qt6",
+            '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE',
+            '-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DBUILD_TESTING=OFF','-DWORKBOX_CPP_BUILD_GUI=ON',
+            '-DWORKBOX_CPP_STARTUP_PERF_FIXTURE=ON','-DWORKBOX_CPP_WEBENGINE_PROBE=OFF',
+            '-DWORKBOX_CPP_LIBARCHIVE_PROBE=OFF','-DWORKBOX_CPP_ZIP_METADATA_CHECKER=OFF',
+            '-DWORKBOX_CPP_PROFILE_INCLUDE=','-DWORKBOX_CPP_SPDLOG_INCLUDE=')
+          & cmake @configureArgs
+          if($LASTEXITCODE -ne 0){throw 'Original fixture configure failed'}
+          $candidateCache=Get-Content -LiteralPath (Join-Path $root 'build\CMakeCache.txt') -Raw
+          $originalCache=Get-Content -LiteralPath (Join-Path $originalBuild 'CMakeCache.txt') -Raw
+          foreach($pkg in @('Qt6','Qt6Core','Qt6Gui','Qt6Widgets','Qt6Test')){
+            $pattern="(?m)^$($pkg)_DIR:PATH=(.+?)\r?$"
+            $a=[regex]::Match($candidateCache,$pattern);$b=[regex]::Match($originalCache,$pattern)
+            $expected=(Resolve-Path -LiteralPath (Join-Path $qt "lib\cmake\$pkg")).Path
+            if(!$a.Success -or !$b.Success -or (Resolve-Path -LiteralPath $a.Groups[1].Value).Path -ine $expected -or
+               (Resolve-Path -LiteralPath $b.Groups[1].Value).Path -ine $expected){throw "Different Qt SDK resolution: $pkg"}
+          }
+          foreach($key in @('CMAKE_GENERATOR','CMAKE_GENERATOR_PLATFORM','CMAKE_GENERATOR_TOOLSET','CMAKE_CXX_FLAGS','CMAKE_CXX_FLAGS_RELEASE')){
+            $pattern="(?m)^$($key):[^=]+=([^\r\n]*)"
+            $a=[regex]::Match($candidateCache,$pattern);$b=[regex]::Match($originalCache,$pattern)
+            if(!$a.Success -or !$b.Success -or $a.Groups[1].Value -cne $b.Groups[1].Value){throw "Different build configuration: $key"}
+          }
+          & cmake --build $originalBuild --config Release --target workbox_startup_perf_fixture --parallel 1
+          if($LASTEXITCODE -ne 0){throw 'Original native P0 compile failed'}
+          & $python -I -S -B $script verify-original --repo $repo --original-source $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original extracted source changed during build'}
+          $originalExe=(Resolve-Path -LiteralPath (Join-Path $originalBuild 'Release\workbox_startup_perf_fixture.exe')).Path
+          $originalSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $originalExe).Hash.ToLowerInvariant()
+          foreach($file in @($originalExe,$candidateExe)){
+            if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $file) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          }
+          if($originalSha -ceq $candidateSha){throw 'Original and candidate output bytes identical'}
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $samples=Join-Path $out 'samples'
+          [void](New-Item -Path $samples -ItemType Directory)
+          [ordered]@{original_exe_sha256=$originalSha;candidate_exe_sha256=$candidateSha;
+            original_cache_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $originalBuild 'CMakeCache.txt')).Hash.ToLowerInvariant();
+            candidate_cache_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $root 'build\CMakeCache.txt')).Hash.ToLowerInvariant()
+          }|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'build.json') -Encoding utf8
+          & $python -I -S -B $script run --repo $repo --original-source $originalSource --out $samples --schema-repo $schemaRepo --original-exe $originalExe --candidate-exe $candidateExe --original-sha256 $originalSha --candidate-sha256 $candidateSha --runtime-lock $lock --runtime-lock-sha256 $lockSha
+          if($LASTEXITCODE -ne 0){throw 'Paired fixture incomplete; preserve receipts and no retry'}
+          Same-SmokeBytes $originalExe $originalSha
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $report=Get-Content -LiteralPath (Join-Path $samples 'summary.json') -Raw|ConvertFrom-Json
+          if(!$report.complete -or $report.attempts -ne 160){throw 'Incomplete same-runner paired receipt'}
+          Write-Host '160 validated original/R1 offscreen component samples; no ordinary startup, cold cache or full product ratio.'
+      - name: Save R1 paired original and candidate evidence
+        if: ${{ always() && steps.r1_paired_baseline.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-cpp-r1-paired-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workbox-cpp-r1-paired/*.json
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*.json
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*/*.json
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*/workbox-startup-perf-*/fixture.sqlite
+            ${{ runner.temp }}/workbox-cpp-r1-paired/samples/*/workbox-startup-perf-*/fixture.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: R2 board projection paired original/candidate baseline (one-use marker)
+        id: r2_paired_baseline
+        if: >-
+          ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+              github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+              github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.base.repo.full_name == github.repository }}
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          R2_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          R2_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          OLD_SCALE_ENABLED: ${{ vars.WORKBOX_CPP_P0_SCALE_QA_ENABLED }}
+          OLD_ZIP_ENABLED: ${{ vars.WORKBOX_CPP_ZIP_QA_ENABLED }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GIT_NO_LAZY_FETCH='1'
+          $env:GIT_OPTIONAL_LOCKS='0'
+          $env:GIT_NO_REPLACE_OBJECTS='1'
+          $head=$env:R2_EVENT_HEAD
+          $eventBase=$env:R2_EVENT_BASE
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid AB event head'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect event head'}
+          if($title -cne 'test: measure #146 R2 board projection paired baseline'){return}
+          if($env:OLD_SCALE_ENABLED -ceq 'true' -or $env:OLD_ZIP_ENABLED -ceq 'true'){throw 'Do not combine older scale/ZIP diagnostics'}
+          if($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or ![Environment]::Is64BitProcess){throw 'Expected hosted Windows x64'}
+          # Only the planned reviewed IN04 commit and exact R2 product tree
+          # qualify. If either actual predecessor changes, prepare a new pin;
+          # do not combine unrelated product changes into the measurement.
+          $original='4d6db2d30f3a6121118f7769d84c743c36abe080'
+          $actualBase='5c4e2897bcbcc919e767a0b2a877a17052826f89'
+          if($eventBase -cnotin @('c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8',$actualBase)){throw 'Unrecognized event metadata'}
+          $headParents=git rev-list --parents -n 1 $head
+          if($LASTEXITCODE -ne 0 -or $headParents -cnotmatch "^$head [0-9a-f]{40}$"){throw 'Marker must be single-parent'}
+          $product=($headParents -split ' ')[1]
+          $productParents=git rev-list --parents -n 1 $product
+          if($LASTEXITCODE -ne 0 -or $productParents -cne "$product $original"){throw 'R2 product must directly succeed frozen IN04'}
+          $productTree=git rev-parse "$product^{tree}"
+          if($LASTEXITCODE -ne 0 -or $productTree -cne '8791e5b2b5ab79911240cad240b69c6801d81dbc'){throw 'Unreviewed R2 product tree'}
+          $originalTree=git rev-parse "$original^{tree}"
+          if($LASTEXITCODE -ne 0 -or $originalTree -cne '876e37834d7975d19a6dc938aa14f856973f4515'){throw 'Frozen IN04 root tree differs'}
+          $testChanges=@(git diff --name-only $product $head --)
+          if($LASTEXITCODE -ne 0 -or $testChanges.Count -ne 2 -or
+             '.github/workflows/cpp-prototype.yml' -cnotin $testChanges -or
+             'desktop-cpp/tests/startup_r2_paired_baseline.py' -cnotin $testChanges){throw 'R2 marker must modify only the two reviewed test paths'}
+          $raw=@(git cat-file commit HEAD)
+          if($LASTEXITCODE -ne 0){throw 'Missing raw merge object'}
+          $rawParents=@(foreach($line in $raw){if(!$line){break};if($line.StartsWith('parent ')){$line.Substring(7)}})
+          $merge=git rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $rawParents.Count -ne 2 -or
+             $rawParents[0] -cne $actualBase -or $rawParents[1] -cne $head -or
+             $merge -cne $env:GITHUB_SHA -or $merge -cne $env:WORKBOX_P0_SMOKE_HEAD){throw 'Actual merge parents or candidate smoke context differ'}
+          # Pin the entire native source/test/archive subtree, not only selected
+          # blobs. The workflow itself must also come unchanged from the marker.
+          $markerDesktop=git rev-parse "${head}:desktop-cpp"
+          if($LASTEXITCODE -ne 0 -or $markerDesktop -cne '37027d256a975d40e79afcd7772a8b572dfcf500'){throw 'Unreviewed full marker native tree'}
+          $mergedDesktop=git rev-parse "${merge}:desktop-cpp"
+          if($LASTEXITCODE -ne 0 -or $mergedDesktop -cne $markerDesktop){throw 'Actual merged full native tree differs'}
+          $markerWorkflow=git rev-parse "${head}:.github/workflows/cpp-prototype.yml"
+          if($LASTEXITCODE -ne 0 -or $markerWorkflow -cnotmatch '^[0-9a-f]{40}$'){throw 'Missing exact marker workflow'}
+          $mergedWorkflow=git rev-parse "${merge}:.github/workflows/cpp-prototype.yml"
+          if($LASTEXITCODE -ne 0 -or $mergedWorkflow -cne $markerWorkflow){throw 'Actual merged workflow differs'}
+          $allowed=@('desktop-cpp/CMakeLists.txt','desktop-cpp/src/project_board_projection.hpp',
+            'desktop-cpp/src/prototype_window.cpp','desktop-cpp/tests/board_projection_reference.hpp',
+            'desktop-cpp/tests/project_board_projection_test.cpp','desktop-cpp/tests/project_window_test.cpp')
+          $changes=@(git diff --name-only $original $product --)
+          if($LASTEXITCODE -ne 0 -or $changes.Count -ne 6 -or @($changes|Where-Object {$_ -cnotin $allowed}).Count -ne 0){throw 'Not exactly the reviewed six R2 product/contract paths'}
+          $originalExpected=[ordered]@{
+            'desktop-cpp'='0b5aab9783cfbda2e7874989840eb27d31a89282'
+            'desktop-cpp/src'='59893ca91f0ad6f95924ae0dd1207c18d5e4d150'
+            'desktop-cpp/src/project_store.cpp'='fd10f64b9611448fa96e859f8375fcc6adb37d5e'
+            'desktop-cpp/CMakeLists.txt'='0d469f80714ad5fa3d5e3751cee7893aa9fecbbf'
+          }
+          $candidateExpected=[ordered]@{
+            'desktop-cpp/src'='899ba61b9fce505d44dd6e73bcc6dfb67c217748'
+            'desktop-cpp/CMakeLists.txt'='aba6f48aff4c96ad7384ef3a4f25e18fb73d3f90'
+            'desktop-cpp/src/project_store.cpp'='fd10f64b9611448fa96e859f8375fcc6adb37d5e'
+            'desktop-cpp/src/project_board_projection.hpp'='af824a075a815467a618824e4dbcbe2715c634a4'
+            'desktop-cpp/src/prototype_window.cpp'='956b12916cb788b1cecfd5c650526876904898f5'
+            'desktop-cpp/tests/board_projection_reference.hpp'='1b9aa7548035c0b85b924a01b39e21fb9ae29d72'
+            'desktop-cpp/tests/project_board_projection_test.cpp'='0d928fd85f4771ad1e5893203b318485f2ec1a88'
+            'desktop-cpp/tests/project_window_test.cpp'='c99ef87b6450ec441418d0604169c0cc6d6dd8ba'
+            'desktop-cpp/tests/startup_perf_fixture_driver.py'='be488984e1612171e533200d7c4bfd2b9cb7c3b8'
+            'desktop-cpp/tests/startup_r1_paired_baseline.py'='8ebb105c6f72cb0d8bed4eb474f55556bb306c5b'
+            'desktop-cpp/tests/startup_r2_paired_baseline.py'='5859f087208e1dc62c3be777ebaaa0f2c10241d3'
+            'workbox'='c2e118fd37184bd00069e9ab416f694a453e2515'
+            'requirements-lock.txt'='d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5'
+          }
+          foreach($identity in @(@{ref=$original;expected=$originalExpected},@{ref=$merge;expected=$candidateExpected})){
+            foreach($entry in $identity.expected.GetEnumerator()){
+              $actual=git rev-parse "$($identity.ref):$($entry.Key)"
+              if($LASTEXITCODE -ne 0 -or $actual -cne $entry.Value){throw "Exact source mismatch: $($entry.Key)"}
+            }
+          }
+          & git diff --quiet HEAD -- desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Candidate working source changed since smoke'}
+          $repo=(Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
+          $schemaRepo=(Resolve-Path -LiteralPath '.local/workbox-startup-perf-schema').Path
+          $schemaHead=git -C $schemaRepo rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $schemaHead -cne '8231d539fd540f66de9987f6c4fe027541223ad0'){throw 'Unexpected historical fixture schema'}
+          $root=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "workbox-p0-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")).Path
+          $candidateExe=(Resolve-Path -LiteralPath (Join-Path $root 'build\Release\workbox_startup_perf_fixture.exe')).Path
+          $lock=(Resolve-Path -LiteralPath (Join-Path $root 'runtime-lock.json')).Path
+          $python=(Resolve-Path -LiteralPath $env:WORKBOX_P0_SMOKE_PYTHON).Path
+          $candidateSha=$env:WORKBOX_P0_SMOKE_EXE_SHA
+          $lockSha=$env:WORKBOX_P0_SMOKE_LOCK_SHA
+          $pythonSha=$env:WORKBOX_P0_SMOKE_PYTHON_SHA
+          function Same-SmokeBytes($path,$expectedSha){
+            if($expectedSha -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -cne $expectedSha){throw 'Successful same-run smoke input changed'}
+          }
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          Same-SmokeBytes (Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z') '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          $qt=(Resolve-Path -LiteralPath $env:WORKBOX_QT_ROOT).Path
+          if($qt -ine (Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3')){throw 'Wrong verified Qt SDK root'}
+          $out=Join-Path $env:RUNNER_TEMP 'workbox-cpp-r2-paired'
+          $legacy=Join-Path $root 'r2-original'
+          if((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath $legacy)){throw 'Stale paired output/build'}
+          $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
+          $os=Get-CimInstance Win32_OperatingSystem
+          if($disk.DriveType -ne [IO.DriveType]::Fixed -or $disk.DriveFormat -ine 'NTFS' -or
+             $disk.AvailableFreeSpace -lt 2GB -or $null -eq $os -or [uint64]$os.FreePhysicalMemory -lt 2097152){throw 'Paired build resource threshold not met'}
+          [void](New-Item -Path $out -ItemType Directory)
+          [void](New-Item -Path $legacy -ItemType Directory)
+          $originalSource=Join-Path $legacy 'source'
+          [void](New-Item -Path $originalSource -ItemType Directory)
+          $originalBuild=Join-Path $legacy 'build'
+          $archive=Join-Path $legacy 'desktop-cpp.tar'
+          $script='desktop-cpp/tests/startup_r2_paired_baseline.py'
+          [ordered]@{
+            schema=1; product_commit=$product; product_root_tree=$productTree; archive_autocrlf='false'; archive_eol='lf'; original_head=$original; original_source_tree=$originalExpected['desktop-cpp/src'];
+            hosted_candidate_merge=$merge; candidate_head=$head; candidate_source_tree=$candidateExpected['desktop-cpp/src'];
+            actual_base=$actualBase; event_base_metadata=$eventBase; runner_image=$env:ImageVersion;
+            runner_os=$env:ImageOS; windows_version=[System.Environment]::OSVersion.VersionString;
+            run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT;
+            candidate_exe_sha256=$candidateSha; shared_runtime_lock_sha256=$lockSha; python_sha256=$pythonSha
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'context.json') -Encoding utf8
+          "admitted=true" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # Archive only the exact historical native tree already in the checkout.
+          # No second checkout, network download, existing workspace or worktree edits.
+          # R1.1 exposed archive CRLF transformation; raw blob check remains mandatory.
+          # Set archive-only config explicitly (never persist Git config or
+          # normalize the extracted files). The exact full raw blob check below
+          # remains mandatory, including after the original fixture build.
+          & git -c core.autocrlf=false -c core.eol=lf archive --format=tar "--output=$archive" $original desktop-cpp
+          if($LASTEXITCODE -ne 0){throw 'Exact original archive failed'}
+          & tar.exe -xf $archive -C $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original archive extraction failed'}
+          & $python -I -S -B $script verify-original --repo $repo --original-source $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original extracted file inventory differs'}
+          # Match the candidate successful P0 smoke configure exactly except its build/source directories.
+          $configureArgs=@('-S',(Join-Path $originalSource 'desktop-cpp'),'-B',$originalBuild,'-A','x64','-DCMAKE_TRY_COMPILE_CONFIGURATION=Release',
+            "-DCMAKE_PREFIX_PATH=$qt","-DQt6_DIR:PATH=$qt\lib\cmake\Qt6",
+            '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE',
+            '-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DBUILD_TESTING=OFF','-DWORKBOX_CPP_BUILD_GUI=ON',
+            '-DWORKBOX_CPP_STARTUP_PERF_FIXTURE=ON','-DWORKBOX_CPP_WEBENGINE_PROBE=OFF',
+            '-DWORKBOX_CPP_LIBARCHIVE_PROBE=OFF','-DWORKBOX_CPP_ZIP_METADATA_CHECKER=OFF',
+            '-DWORKBOX_CPP_PROFILE_INCLUDE=','-DWORKBOX_CPP_SPDLOG_INCLUDE=')
+          & cmake @configureArgs
+          if($LASTEXITCODE -ne 0){throw 'Original fixture configure failed'}
+          $candidateCache=Get-Content -LiteralPath (Join-Path $root 'build\CMakeCache.txt') -Raw
+          $originalCache=Get-Content -LiteralPath (Join-Path $originalBuild 'CMakeCache.txt') -Raw
+          foreach($pkg in @('Qt6','Qt6Core','Qt6Gui','Qt6Widgets','Qt6Test')){
+            $pattern="(?m)^$($pkg)_DIR:PATH=(.+?)\r?$"
+            $a=[regex]::Match($candidateCache,$pattern);$b=[regex]::Match($originalCache,$pattern)
+            $expected=(Resolve-Path -LiteralPath (Join-Path $qt "lib\cmake\$pkg")).Path
+            if(!$a.Success -or !$b.Success -or (Resolve-Path -LiteralPath $a.Groups[1].Value).Path -ine $expected -or
+               (Resolve-Path -LiteralPath $b.Groups[1].Value).Path -ine $expected){throw "Different Qt SDK resolution: $pkg"}
+          }
+          foreach($key in @('CMAKE_GENERATOR','CMAKE_GENERATOR_PLATFORM','CMAKE_GENERATOR_TOOLSET','CMAKE_CXX_FLAGS','CMAKE_CXX_FLAGS_RELEASE')){
+            $pattern="(?m)^$($key):[^=]+=([^\r\n]*)"
+            $a=[regex]::Match($candidateCache,$pattern);$b=[regex]::Match($originalCache,$pattern)
+            if(!$a.Success -or !$b.Success -or $a.Groups[1].Value -cne $b.Groups[1].Value){throw "Different build configuration: $key"}
+          }
+          & cmake --build $originalBuild --config Release --target workbox_startup_perf_fixture --parallel 1
+          if($LASTEXITCODE -ne 0){throw 'Original native P0 compile failed'}
+          & $python -I -S -B $script verify-original --repo $repo --original-source $originalSource
+          if($LASTEXITCODE -ne 0){throw 'Original extracted source changed during build'}
+          $originalExe=(Resolve-Path -LiteralPath (Join-Path $originalBuild 'Release\workbox_startup_perf_fixture.exe')).Path
+          $originalSha=(Get-FileHash -Algorithm SHA256 -LiteralPath $originalExe).Hash.ToLowerInvariant()
+          foreach($file in @($originalExe,$candidateExe)){
+            if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $file) -File -Filter '*.dll').Count -ne 0){throw 'Unexpected app-local DLLs'}
+          }
+          if($originalSha -ceq $candidateSha){throw 'Original and candidate output bytes identical'}
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $samples=Join-Path $out 'samples'
+          [void](New-Item -Path $samples -ItemType Directory)
+          [ordered]@{original_exe_sha256=$originalSha;candidate_exe_sha256=$candidateSha;
+            original_cache_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $originalBuild 'CMakeCache.txt')).Hash.ToLowerInvariant();
+            candidate_cache_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $root 'build\CMakeCache.txt')).Hash.ToLowerInvariant()
+          }|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'build.json') -Encoding utf8
+          & $python -I -S -B $script run --repo $repo --original-source $originalSource --out $samples --schema-repo $schemaRepo --original-exe $originalExe --candidate-exe $candidateExe --original-sha256 $originalSha --candidate-sha256 $candidateSha --runtime-lock $lock --runtime-lock-sha256 $lockSha
+          if($LASTEXITCODE -ne 0){throw 'Paired fixture incomplete; preserve receipts and no retry'}
+          Same-SmokeBytes $originalExe $originalSha
+          Same-SmokeBytes $candidateExe $candidateSha
+          Same-SmokeBytes $lock $lockSha
+          Same-SmokeBytes $python $pythonSha
+          $report=Get-Content -LiteralPath (Join-Path $samples 'summary.json') -Raw|ConvertFrom-Json
+          if(!$report.complete -or $report.attempts -ne 160){throw 'Incomplete same-runner paired receipt'}
+          Write-Host '160 validated IN04/R2 offscreen component samples; no ordinary startup, cold cache or full product ratio.'
+      - name: Save R2 paired original and candidate evidence
+        if: ${{ always() && steps.r2_paired_baseline.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-cpp-r2-paired-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workbox-cpp-r2-paired/*.json
+            ${{ runner.temp }}/workbox-cpp-r2-paired/samples/*.json
+            ${{ runner.temp }}/workbox-cpp-r2-paired/samples/*/*.json
+            ${{ runner.temp }}/workbox-cpp-r2-paired/samples/*/workbox-startup-perf-*/fixture.sqlite
+            ${{ runner.temp }}/workbox-cpp-r2-paired/samples/*/workbox-startup-perf-*/fixture.json
+          if-no-files-found: error
+          retention-days: 14
+
+  # Internal draft PR only; repository owner must authorize exact reviewed head before a synchronize event.
+  # Default: skipped. Not a release/deployment job or production dependency approval.
+  zip-metadata-direct-source-qa:
+    name: Historical ZIP direct-source SDK QA (candidate only)
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.run_attempt == 1 && github.event.pull_request.draft == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository &&
+          vars.WORKBOX_CPP_ZIP_QA_ENABLED == 'true' &&
+          vars.WORKBOX_CPP_ZIP_QA_HEAD_SHA != '' &&
+          github.event.pull_request.head.sha == vars.WORKBOX_CPP_ZIP_QA_HEAD_SHA &&
+          vars.WORKBOX_CPP_ZIP_QA_PR != '' &&
+          format('{0}', github.event.pull_request.number) == vars.WORKBOX_CPP_ZIP_QA_PR &&
+          vars.WORKBOX_CPP_ZIP_QA_IMAGE == '20261213.340.1' &&
+          vars.WORKBOX_CPP_ZIP_QA_RECEIPT != '' }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_IMAGE: ${{ vars.WORKBOX_CPP_ZIP_QA_IMAGE }}
+      AUTH_RECEIPT: ${{ vars.WORKBOX_CPP_ZIP_QA_RECEIPT }}
+      PYTHONUTF8: '1'
+    steps:
+      - name: Verify existing image, tools and fresh NTFS before checkout
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:CANDIDATE_SHA -cnotmatch '^[0-9a-f]{40}$' -or [string]::IsNullOrWhiteSpace($env:AUTH_RECEIPT) -or
+             [string]::IsNullOrWhiteSpace($env:EXPECTED_IMAGE) -or $env:ImageVersion -cne $env:EXPECTED_IMAGE -or $env:ImageOS -cne 'win25-vs2026' -or $env:EXPECTED_IMAGE -cne '20261213.340.1' -or $env:RUNNER_ARCH -cne 'X64') {throw 'Unapproved candidate/image/architecture'}
+          $volume=Get-Volume -DriveLetter C
+          if($env:SystemDrive -ine 'C:' -or $volume.FileSystemType -ne 'NTFS' -or $volume.DriveType -ne 'Fixed' -or $volume.SizeRemaining -lt 5GB){throw 'No fixed NTFS capacity; stop'}
+          $root="C:\workbox-direct-zip-qa-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if(Test-Path -LiteralPath $root){throw 'QA root already exists'}
+          [void][IO.Directory]::CreateDirectory($root)
+          if((Get-Item -LiteralPath $root).FullName -ine $root -or ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'QA root redirected'}
+          $vs='C:\Program Files\Microsoft Visual Studio\18\Enterprise'
+          $winSdk='C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0'
+          if(!(Test-Path -LiteralPath "$vs\VC\Tools\MSVC" -PathType Container) -or !(Test-Path -LiteralPath $winSdk -PathType Container)){throw 'Trusted VS18/SDK not present'}
+          $pythonCache=Join-Path $env:RUNNER_TOOL_CACHE 'Python\3.11.9'
+          if(!(Test-Path -LiteralPath (Join-Path $pythonCache 'x64\python.exe') -PathType Leaf) -or !(Test-Path -LiteralPath (Join-Path $pythonCache 'x64.complete') -PathType Leaf)){throw 'No existing exact Python cache, do not download'}
+          $python=(Resolve-Path -LiteralPath (Join-Path $pythonCache 'x64\python.exe')).Path
+          $toolRoot=(Resolve-Path -LiteralPath $env:RUNNER_TOOL_CACHE).Path
+          if(!$python.StartsWith($toolRoot+'\',[StringComparison]::OrdinalIgnoreCase) -or ((Get-Item -LiteralPath $python).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected cached Python path'}
+          Get-FileHash -Algorithm SHA256 -LiteralPath $python | Format-List
+          $cmake='C:\Program Files\CMake\bin\cmake.exe'
+          if(!(Test-Path -LiteralPath $cmake -PathType Leaf)){throw 'Trusted image CMake not present'}
+          $cmakeHash=(Get-FileHash -Algorithm SHA256 -LiteralPath $cmake).Hash
+          Write-Host "CMake executable=$cmake SHA256=$cmakeHash"
+          # Drain native stdout before inspecting exit status; Select-First can stop the producer.
+          $verLines=@(& $cmake --version)
+          $cmakeRc=$LASTEXITCODE
+          $ver=if($verLines.Count -gt 0){[string]$verLines[0]}else{''}
+          Write-Host "CMake --version rc=[$cmakeRc]"
+          foreach($line in $verLines){Write-Host ([string]$line)}
+          if($cmakeRc -ne 0 -or $ver -cne 'cmake version 4.5.0'){throw 'Unexpected CMake version; do not fall back'}
+          @("ZIP_QA_ROOT=$root","QA_VS=$vs","QA_CMAKE=$cmake","QA_PYTHON=$python") | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "verified hosted image $env:ImageOS $env:ImageVersion x64, receipt=$env:AUTH_RECEIPT, $root NTFS, VS/SDK and CMake $ver. No third-party tool executable download."
+      - name: Checkout exact approved WorkBox candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify immutable WorkBox source and Python
+        run: |
+          $ErrorActionPreference='Stop'
+          @'
+          import hashlib,pathlib,subprocess,sys,os,zlib,struct
+          if not __debug__:raise RuntimeError('assertions disabled')
+          assert sys.version_info[:3]==(3,11,9) and zlib.ZLIB_RUNTIME_VERSION=='1.3.1' and struct.calcsize('P')==8
+          assert pathlib.Path(sys.executable).resolve()==pathlib.Path(os.environ['QA_PYTHON']).resolve(strict=True)
+          def git(*args):return subprocess.check_output(['git',*args])
+          assert git('rev-parse','HEAD').decode().strip()==os.environ['CANDIDATE_SHA']
+          mapping={'desktop-cpp/src/zip_metadata_checker.hpp': '325bc60637f13118e135f94fd9bc72317e667c62808755b7b41cb8a2cf2d97f4', 'desktop-cpp/src/zip_metadata_checker.cpp': 'f4f1ceb3901f28172aa410ed353dcd96c465b0a9e4601a76332c4149454baef6', 'desktop-cpp/tests/zip_metadata_checker_main.cpp': 'e21da29d5279cbcb38ad38f246543ffd3bbeea3f19f151148e03bb68d9449968', 'desktop-cpp/tests/zip_metadata_checker_fixture.py': '28351a475d298a4cfd4d1696fdc5fda7f8e3b45426ea0f7a77057e69525df7a5', 'desktop-cpp/tests/zip_metadata_checker_expected.json': 'cf19e4a8ee547b7197fedd486c824be112b7c261f555825940a29c7356da1c92', 'desktop-cpp/docs/zip-metadata-checker-boundary.md': 'e884ad2582d7e4900a88e96b070710578fb6c5cf02f07961adbf0edbf7891a22', 'desktop-cpp/CMakeLists.txt': '065bf5d219c139e83120a4abcf77325e5463b31387fcef8db12480f88a05c86d'}
+          for path,digest in mapping.items():
+              blob=git('show','HEAD:'+path)
+              assert hashlib.sha256(blob).hexdigest()==digest,path
+              assert pathlib.Path(path).read_bytes().replace(b'\r\n',b'\n')==blob,path
+              print(path,digest)
+          '@ | & $env:QA_PYTHON -I -S -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Python verification failed' }
+      - name: Retrieve two SHA512-locked source archives only
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:ZIP_QA_ROOT
+          foreach($sub in @('downloads','sdk','sdk\bin','sdk\lib','sdk\include','sdk\licenses','tests')){ $dir=Join-Path $root $sub;if(Test-Path -LiteralPath $dir){throw 'Unexpected existing QA child'};[void][IO.Directory]::CreateDirectory($dir) }
+          $sources=@(
+           @('libarchive-3.7.4.tar.gz','https://github.com/libarchive/libarchive/archive/v3.7.4.tar.gz','adc9ee1f2145947c8bfcfb94873053669c5c139a8ac30d97888032e50740840a5dbaa391b9782a89886f46c6d75d2f0e5b00c353e727788a1cb4998b62c5361b'),
+           @('zlib-1.3.1.tar.gz','https://github.com/madler/zlib/archive/v1.3.1.tar.gz','8c9642495bafd6fad4ab9fb67f09b268c69ff9af0f4f20cf15dfc18852ff1f312bd8ca41de761b3f8d8e90e77d79f2ccacd3d4c5b19e475ecf09d021fdfe9088'))
+          $curl=Join-Path "$env:WINDIR\System32" 'curl.exe'
+          $curlHash=(Get-FileHash -Algorithm SHA256 -LiteralPath $curl).Hash
+          Write-Host "curl executable=$curl SHA256=$curlHash"
+          $curlLines=@(& $curl --disable --version)
+          $curlRc=$LASTEXITCODE
+          $curlVersion=if($curlLines.Count -gt 0){[string]$curlLines[0]}else{''}
+          Write-Host "curl --disable --version rc=[$curlRc]"
+          foreach($line in $curlLines){Write-Host ([string]$line)}
+          $curlMatch=[regex]::Match([string]$curlVersion,'^curl ([0-9]+\.[0-9]+\.[0-9]+)')
+          if($curlRc -ne 0 -or !$curlMatch.Success -or [version]$curlMatch.Groups[1].Value -lt [version]'8.4.0'){throw 'curl cannot enforce unknown-length transfer bound'}
+          $total=0L
+          foreach($s in $sources){
+           $asset=Join-Path "$root\downloads" $s[0]
+           $remaining=[Math]::Min(32MB,64MB-$total)
+           if($remaining -le 0){throw 'Aggregate transfer budget exceeded'}
+           & $curl --disable --fail --show-error --silent --location --max-redirs 3 --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 --max-filesize $remaining --output $asset $s[1]
+           if($LASTEXITCODE -ne 0 -or (Get-FileHash -Algorithm SHA512 -LiteralPath $asset).Hash -ine $s[2]){throw "Unapproved source bytes $($s[0])"}
+           $length=(Get-Item -LiteralPath $asset).Length;$total+=$length
+           if($length -le 0 -or $length -gt 32MB -or $total -gt 64MB){throw 'Source download byte budget exceeded'}
+           Get-FileHash -Algorithm SHA512 -LiteralPath $asset | Format-List
+          }
+          @'
+          import gzip, hashlib, io, pathlib, tarfile, os, re
+          if not __debug__: raise RuntimeError('assertions disabled')
+          root=pathlib.Path(os.environ['ZIP_QA_ROOT']).resolve(strict=True)
+          sources=root/'sources'; sources.mkdir(exist_ok=False)
+          locked=[('libarchive','3.7.4','adc9ee1f2145947c8bfcfb94873053669c5c139a8ac30d97888032e50740840a5dbaa391b9782a89886f46c6d75d2f0e5b00c353e727788a1cb4998b62c5361b'),('zlib','1.3.1','8c9642495bafd6fad4ab9fb67f09b268c69ff9af0f4f20cf15dfc18852ff1f312bd8ca41de761b3f8d8e90e77d79f2ccacd3d4c5b19e475ecf09d021fdfe9088')]
+          MAX_COMPRESSED=32*1024*1024;MAX_COMPRESSED_TOTAL=64*1024*1024
+          MAX_RAW=192*1024*1024;MAX_RAW_TOTAL=256*1024*1024;MAX_MEMBERS=20000;MAX_MEMBER=32*1024*1024;MAX_PREFIX_NODES=100000
+          reserved=re.compile(r'(?i)^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9]|LPT[0-9])$')
+          class HeaderBudget(io.BufferedReader):
+              # TarFile processes PAX/GNU extension payload before returning a logical
+              # TarInfo. Deny any oversized individual read before allocation; ordinary
+              # member extraction uses stdlib's bounded copyfileobj chunks.
+              def read(self,size=-1):
+                  if size<0 or size>65536:raise ValueError('tar header/extension read exceeds bound')
+                  return super().read(size)
+          def source_path(parts,prefix):
+              assert 0<len(parts)<=32 and parts[0]==prefix and all(parts)
+              for part in parts:
+                  assert part.isascii() and part not in ('.','..') and len(part)<=120
+                  assert part[0]!=' ' and part[-1] not in '. ' and '~' not in part
+                  assert not re.search(r'[\x00-\x1f\x7f<>:"\\|?*]',part)
+                  assert not reserved.match(part.split('.')[0].rstrip(' '))
+              dest=sources.joinpath(*parts)
+              assert len(str(dest))<=240 and dest.resolve().is_relative_to(sources)
+              return dest
+          compressed_total=raw_total=0
+          for name,ver,sha in locked:
+              archive=root/'downloads'/f'{name}-{ver}.tar.gz'
+              size=archive.stat().st_size;compressed_total+=size
+              assert 0<size<=MAX_COMPRESSED and compressed_total<=MAX_COMPRESSED_TOTAL
+              with archive.open('rb') as stream:assert hashlib.file_digest(stream,'sha512').hexdigest()==sha
+              raw=root/'downloads'/f'{name}-{ver}.tar';n=0
+              with gzip.open(archive,'rb') as inp,raw.open('xb') as out:
+                  while True:
+                      block=inp.read(65536)
+                      if not block:break
+                      n+=len(block);raw_total+=len(block)
+                      assert n<=MAX_RAW and raw_total<=MAX_RAW_TOTAL,'tar decompression budget exceeded'
+                      out.write(block)
+              prefix=f'{name}-{ver}';target=sources/prefix;assert not target.exists()
+              # Bound physical headers and extension payloads before standard tarfile
+              # consumes its logical headers. Only regular/dir and bounded PAX header
+              # records supported; PAX metadata cannot reinterpret path or size.
+              physical=0;extent=0
+              with raw.open('rb') as stream:
+                  while stream.tell()<n:
+                      header=stream.read(512);assert len(header)==512,'truncated tar header'
+                      if header==b'\0'*512:
+                          assert stream.read(512)==b'\0'*512,'missing second tar end block'
+                          while True:
+                              padding=stream.read(65536)
+                              if not padding:break
+                              assert not any(padding),'nonzero trailing tar data'
+                          break
+                      physical+=1;assert physical<=MAX_MEMBERS
+                      h=tarfile.TarInfo.frombuf(header,'utf-8','strict')
+                      assert h.type in (tarfile.REGTYPE,tarfile.AREGTYPE,tarfile.DIRTYPE,tarfile.XGLTYPE,tarfile.XHDTYPE),'unsupported physical header type'
+                      assert 0<=h.size<=MAX_MEMBER
+                      if h.type in (tarfile.XGLTYPE,tarfile.XHDTYPE):
+                          assert h.size<=65536,'PAX size budget';data=stream.read(h.size);assert len(data)==h.size
+                          # Git archive global comment/time metadata may be present; no
+                          # path/linkpath/size or sparse override. Parse record envelope
+                          # before tarfile's semantic parse; each record length bounded.
+                          offset=0
+                          while offset<len(data):
+                              space=data.find(b' ',offset,min(len(data),offset+12));assert space>offset
+                              assert data[offset:space].isdigit();amount=int(data[offset:space]);end=offset+amount
+                              assert 0<amount<=65536 and end<=len(data) and data[end-1:end]==b'\n'
+                              key,sep,val=data[space+1:end-1].partition(b'=');assert sep==b'=' and key in (b'comment',b'mtime',b'atime',b'ctime',b'uid',b'gid',b'uname',b'gname')
+                              offset=end
+                          stream.seek((-h.size)%512,io.SEEK_CUR)
+                      else:
+                          if h.isdir():assert h.size==0
+                          extent+=h.size;assert extent<=MAX_RAW
+                          stream.seek((h.size+511)//512*512,io.SEEK_CUR)
+                      assert stream.tell()<=n,'tar member exceeds raw archive'
+                  else:raise ValueError('no tar end marker')
+              # Now the standard library parses and extracts, with immediate per-header
+              # count/path/type and ancestor identity checks, never getmembers() first.
+              seen={};explicit=set();members=[];total=0
+              with HeaderBudget(raw.open('rb',buffering=0)) as bounded,tarfile.open(fileobj=bounded,mode='r:') as tf:
+                  for m in tf:
+                      assert len(members)<MAX_MEMBERS
+                      assert m.isdir() or m.isfile(),('nonregular source archive entry',m.name)
+                      assert set(m.pax_headers).issubset({'comment','mtime','atime','ctime','uid','gid','uname','gname'})
+                      parts=m.name.rstrip('/').split('/');source_path(parts,prefix)
+                      spelled=tuple(parts);key=tuple(s.casefold() for s in parts)
+                      assert key not in explicit,('duplicate explicit source entry',m.name);explicit.add(key)
+                      for i in range(1,len(parts)+1):
+                          k=key[:i];s=spelled[:i];kind='dir' if i<len(parts) or m.isdir() else 'file'
+                          prior=seen.setdefault(k,(s,kind));assert prior==(s,kind),('ancestor alias/file-dir collision',m.name)
+                          assert len(seen)<=MAX_PREFIX_NODES
+                      assert 0<=m.size<=MAX_MEMBER;total+=m.size;assert total<=MAX_RAW
+                      members.append(m)
+                  assert members and total==extent,'raw/member size disagreement'
+                  tf.extractall(sources,members=members,filter='data')
+              assert target.is_dir() and (target/'CMakeLists.txt').is_file()
+              print(prefix,'compressed',size,'raw',n,'headers',physical,'logical',len(members),'SHA512',sha)
+              for f in target.rglob('*'):
+                  if not f.is_file() or not (f.name=='CMakeLists.txt' or f.suffix=='.cmake'):continue
+                  text=f.read_text(encoding='utf-8',errors='strict')
+                  normalized='\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+                  assert not re.search(r'(?i)\b(?:FetchContent_(?:Declare|Populate|MakeAvailable)|ExternalProject_Add|file\s*\(\s*DOWNLOAD)\b',normalized),('unexpected acquisition mechanism',str(f))
+          '@ | & $env:QA_PYTHON -I -S -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Python verification failed' }
+      - name: Compile just zlib shared target from pinned source
+        run: |
+          $ErrorActionPreference='Stop'
+          $r=$env:ZIP_QA_ROOT; $sdk="$r\sdk"; $cmake=$env:QA_CMAKE
+          foreach($key in @('VCPKG_ROOT','VCPKG_INSTALLATION_ROOT','VCPKG_OVERLAY_PORTS','VCPKG_OVERLAY_TRIPLETS','CMAKE_TOOLCHAIN_FILE','CMAKE_PREFIX_PATH','CMAKE_GENERATOR','CMAKE_GENERATOR_PLATFORM','CMAKE_GENERATOR_TOOLSET','CFLAGS','CXXFLAGS','LDFLAGS','CL','_CL_','LINK','_LINK_','CMAKE_PROJECT_INCLUDE','CMAKE_PROJECT_INCLUDE_BEFORE','CMAKE_PROJECT_TOP_LEVEL_INCLUDES','CMAKE_POLICY_VERSION_MINIMUM')){
+           if(Test-Path "Env:$key"){Remove-Item -LiteralPath "Env:$key"}
+          }
+          $common=@('-G','Visual Studio 18 2026','-A','x64,version=10.0.26100.0','-T','v145,host=x64',"-DCMAKE_GENERATOR_INSTANCE=$env:QA_VS",'-DCMAKE_TRY_COMPILE_CONFIGURATION=Release','-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=ON','-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_PACKAGE_PREFER_CONFIG=FALSE','-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DFETCHCONTENT_UPDATES_DISCONNECTED=ON')
+          function Assert-Rc([string]$msg){if($LASTEXITCODE -ne 0){throw $msg}}
+          function Copy-Exact([string]$source,[string]$dest){
+           if(!(Test-Path -LiteralPath $source -PathType Leaf) -or (Test-Path -LiteralPath $dest)){throw "Unexpected source/destination $source $dest"}
+           Copy-Item -LiteralPath $source -Destination $dest
+           if((Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash){throw 'Copy differs'}
+          }
+          function Compiler-Proof([string]$build,[string]$lang){
+           $items=@(Get-ChildItem -LiteralPath "$build\CMakeFiles" -Filter "CMake${lang}Compiler.cmake" -Recurse -File)
+           if($items.Count -ne 1){throw 'Cannot identify exact MSVC compiler metadata'}
+           $contents=Get-Content -LiteralPath $items[0].FullName -Raw
+           $m=[regex]::Match($contents,"(?m)^set\(CMAKE_${lang}_COMPILER `"([^`"]+)`"\)")
+           if(!$m.Success){throw 'No compiler identity'}
+           $path=(Resolve-Path -LiteralPath $m.Groups[1].Value).Path
+           if(!$path.StartsWith($env:QA_VS+'\VC\Tools\MSVC\',[StringComparison]::OrdinalIgnoreCase) -or $path -notmatch '\\bin\\Hostx64\\x64\\cl\.exe$'){throw 'Wrong compiler from runner image'}
+           $version=[regex]::Match($contents,"(?m)^set\(CMAKE_${lang}_COMPILER_VERSION `"([^`"]+)`"\)")
+           if(!$version.Success -or $version.Groups[1].Value -cne '19.52.37032.0'){throw 'MSVC compiler version differs from approved observed runner'}
+           $contents -split '\r?\n' | Select-String "CMAKE_${lang}_COMPILER(_ID|_VERSION|_ARCHITECTURE_ID)? " | ForEach-Object {Write-Host $_}
+           foreach($tool in @('cl.exe','link.exe','dumpbin.exe')){Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path (Split-Path -Parent $path) $tool) | Format-List | Out-Host}
+           $path
+          }
+          function Project-Proof([string]$build,[string[]]$targets){
+           foreach($target in $targets){
+            $project=@(Get-ChildItem -LiteralPath $build -Filter "$target.vcxproj" -Recurse -File)
+            if($project.Count -ne 1){throw "Cannot locate exact generated target $target"}
+            [xml]$doc=Get-Content -LiteralPath $project[0].FullName -Raw
+            $configs=@($doc.SelectNodes("//*[local-name()='ProjectConfiguration']")|ForEach-Object {$_.Include})
+            $sdk=@($doc.SelectNodes("//*[local-name()='WindowsTargetPlatformVersion']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            $toolsets=@($doc.SelectNodes("//*[local-name()='PlatformToolset']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            $hostArch=@($doc.SelectNodes("//*[local-name()='PreferredToolArchitecture']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            if('Release|x64' -notin $configs -or @($configs|Where-Object {$_ -notmatch '\|x64$'}).Count -ne 0 -or
+               $sdk.Count -ne 1 -or $sdk[0] -cne '10.0.26100.0' -or $toolsets.Count -ne 1 -or $toolsets[0] -cne 'v145' -or
+               (($hostArch.Count -gt 0) -and ($hostArch.Count -ne 1 -or $hostArch[0] -cne 'x64'))){throw "Generated target architecture/SDK/toolset differs: $target"}
+            # Actual Hostx64/x64 cl.exe path verified by Compiler-Proof even
+            # if generator omits PreferredToolArchitecture field.
+            Write-Host "Generated ${target}: platform=x64, SDK=$($sdk[0]), toolset=$($toolsets[0]), host compiler verified"
+           }
+          }
+          $out=@("-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=$r\zlib-out\bin","-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE=$r\zlib-out\lib")
+          & $cmake -S "$r\sources\zlib-1.3.1" -B "$r\zlib-build" @common @out '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' '-DZLIB_BUILD_EXAMPLES=OFF' '-DSKIP_INSTALL_ALL=ON'
+          Assert-Rc 'zlib CMake failed'
+          $cl=Compiler-Proof "$r\zlib-build" 'C'
+          Project-Proof "$r\zlib-build" @('zlib')
+          $env:QA_CL=$cl
+          "QA_CL=$cl" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $cmake --build "$r\zlib-build" --config Release --target zlib --parallel 1
+          Assert-Rc 'zlib shared target failed (no source or ABI fallback)'
+          Copy-Exact "$r\zlib-out\bin\zlib1.dll" "$sdk\bin\zlib1.dll"
+          Copy-Exact "$r\zlib-out\lib\zlib.lib" "$sdk\lib\zlib.lib"
+          Copy-Exact "$r\sources\zlib-1.3.1\zlib.h" "$sdk\include\zlib.h"
+          Copy-Exact "$r\zlib-build\zconf.h" "$sdk\include\zconf.h"
+          Copy-Exact "$r\sources\zlib-1.3.1\LICENSE" "$sdk\licenses\zlib-LICENSE"
+          $zcache=Get-Content -LiteralPath "$r\zlib-build\CMakeCache.txt" -Raw
+          if($zcache -notmatch '(?m)^Z_HAVE_UNISTD_H:INTERNAL=\r?$'){throw 'Unexpected MSVC unistd capability'}
+          if(!(Test-Path -LiteralPath "$sdk\bin\zlib1.dll" -PathType Leaf) -or !(Test-Path -LiteralPath "$sdk\lib\zlib.lib" -PathType Leaf) -or @(Get-ChildItem -LiteralPath "$sdk\bin" -File).Count -ne 1 -or @(Get-ChildItem -LiteralPath "$sdk\lib" -File).Count -ne 1){throw 'Unexpected shared zlib outputs; no alternative naming/static fallback'}
+          function Inspect-PE([string]$file,[string[]]$must,[string[]]$allowLocal){
+           $item=Get-Item -LiteralPath $file
+           if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "PE alias $file"}
+           $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($item.FullName))
+           try{
+            if($reader.ReadUInt16() -ne 0x5a4d){throw 'Invalid MZ'}
+            $reader.BaseStream.Position=60;$off=$reader.ReadInt32();if($off -lt 64 -or $off+6 -gt $reader.BaseStream.Length){throw 'Invalid PE offset'}
+            $reader.BaseStream.Position=$off;if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664){throw 'Not x64 PE'}
+           }finally{$reader.Dispose()}
+           $dump=Join-Path (Split-Path -Parent $env:QA_CL) 'dumpbin.exe'
+           $deps=(& $dump /nologo /dependents $file | Out-String);Assert-Rc 'dumpbin dependents failed'
+           $imports=(& $dump /nologo /imports $file | Out-String);Assert-Rc 'dumpbin imports failed'
+           $names=@([regex]::Matches($deps+"`n"+$imports,'(?im)^\s*([a-z0-9_.-]+\.dll)\s*$') | ForEach-Object {$_.Groups[1].Value.ToLowerInvariant()} | Sort-Object -Unique)
+           if($names.Count -lt 1 -or !($deps -match 'dependencies')){throw 'Cannot prove import graph'}
+           $system=@('kernel32.dll','kernelbase.dll','advapi32.dll','bcrypt.dll','crypt32.dll','ntdll.dll','ucrtbase.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','user32.dll','shell32.dll','version.dll','ole32.dll','ws2_32.dll')
+           foreach($name in $names){
+            if($name -in $allowLocal){continue}
+            if($name -match '^api-ms-win-crt-[a-z0-9-]+\.dll$'){continue} # OS API-set contract, not external DLL
+            if($name -notin $system){throw "Unreviewed imported module: $file -> $name"}
+            $osDll=Join-Path "$env:WINDIR\System32" $name
+            if(!(Test-Path -LiteralPath $osDll -PathType Leaf)){throw "Trusted system dependency missing: $name"}
+            Get-FileHash -Algorithm SHA256 -LiteralPath $osDll | Format-List | Out-Host
+           }
+           foreach($name in $must){if($name -notin $names){throw "Missing expected import: $file -> $name"}}
+           Write-Host "Imports $file : $($names -join ', ')"
+           Get-FileHash -Algorithm SHA256 -LiteralPath $file | Format-List | Out-Host
+          }
+          Inspect-PE "$sdk\bin\zlib1.dll" @() @()
+          $sha=(Get-FileHash -Algorithm SHA256 -LiteralPath "$sdk\bin\zlib1.dll").Hash
+          "QA_ZLIB_SHA=$sha" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-FileHash -Algorithm SHA256 -LiteralPath "$sdk\lib\zlib.lib" | Format-List
+          Get-FileHash -Algorithm SHA256 -LiteralPath "$sdk\licenses\zlib-LICENSE" | Format-List
+          Get-Content -LiteralPath "$sdk\licenses\zlib-LICENSE" -Raw
+      - name: Verify zlib ABI then configure and compile just libarchive shared target
+        run: |
+          $ErrorActionPreference='Stop'
+          $r=$env:ZIP_QA_ROOT; $sdk="$r\sdk"; $cmake=$env:QA_CMAKE
+          foreach($key in @('VCPKG_ROOT','VCPKG_INSTALLATION_ROOT','VCPKG_OVERLAY_PORTS','VCPKG_OVERLAY_TRIPLETS','CMAKE_TOOLCHAIN_FILE','CMAKE_PREFIX_PATH','CMAKE_GENERATOR','CMAKE_GENERATOR_PLATFORM','CMAKE_GENERATOR_TOOLSET','CFLAGS','CXXFLAGS','LDFLAGS','CL','_CL_','LINK','_LINK_','CMAKE_PROJECT_INCLUDE','CMAKE_PROJECT_INCLUDE_BEFORE','CMAKE_PROJECT_TOP_LEVEL_INCLUDES','CMAKE_POLICY_VERSION_MINIMUM')){
+           if(Test-Path "Env:$key"){Remove-Item -LiteralPath "Env:$key"}
+          }
+          $common=@('-G','Visual Studio 18 2026','-A','x64,version=10.0.26100.0','-T','v145,host=x64',"-DCMAKE_GENERATOR_INSTANCE=$env:QA_VS",'-DCMAKE_TRY_COMPILE_CONFIGURATION=Release','-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=ON','-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_PACKAGE_PREFER_CONFIG=FALSE','-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DFETCHCONTENT_UPDATES_DISCONNECTED=ON')
+          function Assert-Rc([string]$msg){if($LASTEXITCODE -ne 0){throw $msg}}
+          function Copy-Exact([string]$source,[string]$dest){
+           if(!(Test-Path -LiteralPath $source -PathType Leaf) -or (Test-Path -LiteralPath $dest)){throw "Unexpected source/destination $source $dest"}
+           Copy-Item -LiteralPath $source -Destination $dest
+           if((Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash){throw 'Copy differs'}
+          }
+          function Compiler-Proof([string]$build,[string]$lang){
+           $items=@(Get-ChildItem -LiteralPath "$build\CMakeFiles" -Filter "CMake${lang}Compiler.cmake" -Recurse -File)
+           if($items.Count -ne 1){throw 'Cannot identify exact MSVC compiler metadata'}
+           $contents=Get-Content -LiteralPath $items[0].FullName -Raw
+           $m=[regex]::Match($contents,"(?m)^set\(CMAKE_${lang}_COMPILER `"([^`"]+)`"\)")
+           if(!$m.Success){throw 'No compiler identity'}
+           $path=(Resolve-Path -LiteralPath $m.Groups[1].Value).Path
+           if(!$path.StartsWith($env:QA_VS+'\VC\Tools\MSVC\',[StringComparison]::OrdinalIgnoreCase) -or $path -notmatch '\\bin\\Hostx64\\x64\\cl\.exe$'){throw 'Wrong compiler from runner image'}
+           $version=[regex]::Match($contents,"(?m)^set\(CMAKE_${lang}_COMPILER_VERSION `"([^`"]+)`"\)")
+           if(!$version.Success -or $version.Groups[1].Value -cne '19.52.37032.0'){throw 'MSVC compiler version differs from approved observed runner'}
+           $contents -split '\r?\n' | Select-String "CMAKE_${lang}_COMPILER(_ID|_VERSION|_ARCHITECTURE_ID)? " | ForEach-Object {Write-Host $_}
+           foreach($tool in @('cl.exe','link.exe','dumpbin.exe')){Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path (Split-Path -Parent $path) $tool) | Format-List | Out-Host}
+           $path
+          }
+          function Project-Proof([string]$build,[string[]]$targets){
+           foreach($target in $targets){
+            $project=@(Get-ChildItem -LiteralPath $build -Filter "$target.vcxproj" -Recurse -File)
+            if($project.Count -ne 1){throw "Cannot locate exact generated target $target"}
+            [xml]$doc=Get-Content -LiteralPath $project[0].FullName -Raw
+            $configs=@($doc.SelectNodes("//*[local-name()='ProjectConfiguration']")|ForEach-Object {$_.Include})
+            $sdk=@($doc.SelectNodes("//*[local-name()='WindowsTargetPlatformVersion']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            $toolsets=@($doc.SelectNodes("//*[local-name()='PlatformToolset']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            $hostArch=@($doc.SelectNodes("//*[local-name()='PreferredToolArchitecture']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            if('Release|x64' -notin $configs -or @($configs|Where-Object {$_ -notmatch '\|x64$'}).Count -ne 0 -or
+               $sdk.Count -ne 1 -or $sdk[0] -cne '10.0.26100.0' -or $toolsets.Count -ne 1 -or $toolsets[0] -cne 'v145' -or
+               (($hostArch.Count -gt 0) -and ($hostArch.Count -ne 1 -or $hostArch[0] -cne 'x64'))){throw "Generated target architecture/SDK/toolset differs: $target"}
+            # Actual Hostx64/x64 cl.exe path verified by Compiler-Proof even
+            # if generator omits PreferredToolArchitecture field.
+            Write-Host "Generated ${target}: platform=x64, SDK=$($sdk[0]), toolset=$($toolsets[0]), host compiler verified"
+           }
+          }
+          function Inspect-PE([string]$file,[string[]]$must,[string[]]$allowLocal){
+           $item=Get-Item -LiteralPath $file
+           if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "PE alias $file"}
+           $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($item.FullName))
+           try{
+            if($reader.ReadUInt16() -ne 0x5a4d){throw 'Invalid MZ'}
+            $reader.BaseStream.Position=60;$off=$reader.ReadInt32();if($off -lt 64 -or $off+6 -gt $reader.BaseStream.Length){throw 'Invalid PE offset'}
+            $reader.BaseStream.Position=$off;if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664){throw 'Not x64 PE'}
+           }finally{$reader.Dispose()}
+           $dump=Join-Path (Split-Path -Parent $env:QA_CL) 'dumpbin.exe'
+           $deps=(& $dump /nologo /dependents $file | Out-String);Assert-Rc 'dumpbin dependents failed'
+           $imports=(& $dump /nologo /imports $file | Out-String);Assert-Rc 'dumpbin imports failed'
+           $names=@([regex]::Matches($deps+"`n"+$imports,'(?im)^\s*([a-z0-9_.-]+\.dll)\s*$') | ForEach-Object {$_.Groups[1].Value.ToLowerInvariant()} | Sort-Object -Unique)
+           if($names.Count -lt 1 -or !($deps -match 'dependencies')){throw 'Cannot prove import graph'}
+           $system=@('kernel32.dll','kernelbase.dll','advapi32.dll','bcrypt.dll','crypt32.dll','ntdll.dll','ucrtbase.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','user32.dll','shell32.dll','version.dll','ole32.dll','ws2_32.dll')
+           foreach($name in $names){
+            if($name -in $allowLocal){continue}
+            if($name -match '^api-ms-win-crt-[a-z0-9-]+\.dll$'){continue} # OS API-set contract, not external DLL
+            if($name -notin $system){throw "Unreviewed imported module: $file -> $name"}
+            $osDll=Join-Path "$env:WINDIR\System32" $name
+            if(!(Test-Path -LiteralPath $osDll -PathType Leaf)){throw "Trusted system dependency missing: $name"}
+            Get-FileHash -Algorithm SHA256 -LiteralPath $osDll | Format-List | Out-Host
+           }
+           foreach($name in $must){if($name -notin $names){throw "Missing expected import: $file -> $name"}}
+           Write-Host "Imports $file : $($names -join ', ')"
+           Get-FileHash -Algorithm SHA256 -LiteralPath $file | Format-List | Out-Host
+          }
+          if((Get-FileHash -Algorithm SHA256 -LiteralPath "$sdk\bin\zlib1.dll").Hash -ine $env:QA_ZLIB_SHA){throw 'Zlib changed before first load'}
+          Inspect-PE "$sdk\bin\zlib1.dll" @() @()
+          @'
+          import ctypes,hashlib,os,pathlib
+          from ctypes import wintypes
+          if not __debug__:raise RuntimeError('assertions disabled')
+          p=(pathlib.Path(os.environ['ZIP_QA_ROOT'])/'sdk'/'bin'/'zlib1.dll').resolve(strict=True)
+          assert hashlib.sha256(p.read_bytes()).hexdigest().lower()==os.environ['QA_ZLIB_SHA'].lower()
+          z=ctypes.CDLL(str(p),winmode=0x100|0x800)  # DLL_LOAD_DIR | SYSTEM32; no PATH search
+          k=ctypes.WinDLL('kernel32',winmode=0x800,use_last_error=True)
+          k.GetModuleFileNameW.argtypes=[wintypes.HMODULE,wintypes.LPWSTR,wintypes.DWORD];k.GetModuleFileNameW.restype=wintypes.DWORD
+          buf=ctypes.create_unicode_buffer(32768);n=k.GetModuleFileNameW(z._handle,buf,len(buf));assert 0<n<len(buf)
+          actual=pathlib.Path(buf.value).resolve(strict=True);assert actual==p and hashlib.sha256(actual.read_bytes()).hexdigest().lower()==os.environ['QA_ZLIB_SHA'].lower()
+          z.zlibVersion.argtypes=[];z.zlibVersion.restype=ctypes.c_char_p
+          z.zlibCompileFlags.argtypes=[];z.zlibCompileFlags.restype=ctypes.c_ulong
+          assert z.zlibVersion()==b'1.3.1'
+          flags=z.zlibCompileFlags();assert flags & (1<<10)==0,flags  # normal, not ZLIB_WINAPI
+          print('verified zlib ABI/runtime',actual,hex(flags),os.environ['QA_ZLIB_SHA'])
+          '@ | & $env:QA_PYTHON -I -S -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Python verification failed' }
+          @'
+          import pathlib,os,hashlib
+          if not __debug__:raise RuntimeError('assertions disabled')
+          p=pathlib.Path(os.environ['ZIP_QA_ROOT'])/'sources'/'libarchive-3.7.4'/'CMakeLists.txt'
+          old='    #\n    # Test if ZLIB_WINAPI macro is needed to use.\n    #\n    TRY_MACRO_FOR_LIBRARY(\n      "${ZLIB_INCLUDE_DIR}" "${ZLIB_LIBRARIES}"\n      RUNS\n      "#include <zlib.h>\\nint main() {uLong f = zlibCompileFlags(); return (f&(1U<<10))?0:-1; }"\n      ZLIB_WINAPI)\n';new='    # Historical QA: exact locally built zlib1.dll cdecl ABI separately verified.\n    # Avoid configure-time executable/DLL search before the explicit gate.\n    SET(ZLIB_WINAPI OFF)\n'
+          b=p.read_bytes();assert b.count(old.encode())==1,'configure source block differs'
+          changed=b.replace(old.encode(),new.encode());print('CMakeLists hash before',hashlib.sha256(b).hexdigest(),'after',hashlib.sha256(changed).hexdigest())
+          p.write_bytes(changed)
+          '@ | & $env:QA_PYTHON -I -S -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Python verification failed' }
+          $out=@("-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=$r\archive-out\bin","-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE=$r\archive-out\lib")
+          & $cmake -S "$r\sources\libarchive-3.7.4" -B "$r\archive-build" @common @out '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' `
+            "-DCMAKE_PREFIX_PATH=$sdk" "-DZLIB_ROOT=$sdk" "-DZLIB_INCLUDE_DIR:PATH=$sdk\include" "-DZLIB_LIBRARY_RELEASE:FILEPATH=$sdk\lib\zlib.lib" "-DZLIB_LIBRARY:FILEPATH=$sdk\lib\zlib.lib" `
+            '-DBUILD_SHARED_LIBS=ON' '-DENABLE_ZLIB=ON' '-DENABLE_INSTALL=OFF' '-DBUILD_TESTING=OFF' '-DENABLE_TEST=OFF' '-DENABLE_COVERAGE=OFF' '-DENABLE_WERROR=OFF' '-DPOSIX_REGEX_LIB=NONE' '-DLIBMD_FOUND=FALSE' '-DWINDOWS_VERSION=WIN10' '-DENABLE_MBEDTLS=OFF' '-DENABLE_NETTLE=OFF' '-DENABLE_OPENSSL=OFF' '-DENABLE_LIBB2=OFF' '-DENABLE_LZ4=OFF' '-DENABLE_LZO=OFF' '-DENABLE_LZMA=OFF' '-DENABLE_ZSTD=OFF' '-DENABLE_BZip2=OFF' '-DENABLE_LIBXML2=OFF' '-DENABLE_EXPAT=OFF' '-DENABLE_PCREPOSIX=OFF' '-DENABLE_PCRE2POSIX=OFF' '-DENABLE_LIBGCC=OFF' '-DENABLE_CNG=OFF' '-DENABLE_TAR=OFF' '-DENABLE_TAR_SHARED=OFF' '-DENABLE_CPIO=OFF' '-DENABLE_CPIO_SHARED=OFF' '-DENABLE_CAT=OFF' '-DENABLE_CAT_SHARED=OFF' '-DENABLE_XATTR=OFF' '-DENABLE_ACL=OFF' '-DENABLE_ICONV=OFF'
+          Assert-Rc 'libarchive CMake failed; no dependence fallback'
+          $cl=Compiler-Proof "$r\archive-build" 'C'
+          Project-Proof "$r\archive-build" @('archive')
+          if($cl -ine $env:QA_CL){throw 'Different compiler used'}
+          $cfg=Get-Content -LiteralPath "$r\archive-build\config.h" -Raw
+          if($cfg -notmatch '(?m)^#define HAVE_LIBZ 1\s*$' -or $cfg -notmatch '(?m)^#define HAVE_ZLIB_H 1\s*$'){throw 'zlib capability not proven'}
+          if($cfg -match '(?m)^#define (?:HAVE_LIB(?:BZ2|LZMA|LZ4|LZO2|ZSTD|B2|CRYPTO|MBEDCRYPTO|NETTLE|XML2|EXPAT)|HAVE_BCRYPT_H|HAVE_ICONV|HAVE_BLAKE2_H) 1\s*$'){throw 'Unexpected configured external capability'}
+          & $cmake --build "$r\archive-build" --config Release --target archive --parallel 1
+          Assert-Rc 'libarchive shared compile/link failed; preserve exact failure'
+          Copy-Exact "$r\archive-out\bin\archive.dll" "$sdk\bin\archive.dll"
+          Copy-Exact "$r\archive-out\lib\archive.lib" "$sdk\lib\archive.lib"
+          Copy-Exact "$r\sources\libarchive-3.7.4\libarchive\archive.h" "$sdk\include\archive.h"
+          Copy-Exact "$r\sources\libarchive-3.7.4\libarchive\archive_entry.h" "$sdk\include\archive_entry.h"
+          Copy-Exact "$r\sources\libarchive-3.7.4\COPYING" "$sdk\licenses\libarchive-COPYING"
+          if(!(Test-Path -LiteralPath "$sdk\bin\archive.dll" -PathType Leaf) -or !(Test-Path -LiteralPath "$sdk\lib\archive.lib" -PathType Leaf) -or @(Get-ChildItem -LiteralPath "$sdk\bin" -File).Count -ne 2 -or @(Get-ChildItem -LiteralPath "$sdk\lib" -File).Count -ne 2){throw 'Unexpected direct SDK outputs; do not relabel'}
+          Inspect-PE "$sdk\bin\archive.dll" @('zlib1.dll') @('zlib1.dll')
+          if((Get-FileHash -Algorithm SHA256 -LiteralPath "$sdk\bin\zlib1.dll").Hash -ine $env:QA_ZLIB_SHA){throw 'Zlib changed during archive build'}
+          Get-Content -LiteralPath "$sdk\licenses\libarchive-COPYING" -Raw
+          Get-FileHash -Algorithm SHA256 -LiteralPath "$sdk\licenses\libarchive-COPYING" | Format-List
+          $sealed=@{}
+          foreach($folder in @('bin','lib','include','licenses')){foreach($item in (Get-ChildItem -LiteralPath "$sdk\$folder" -File)){$sealed["$folder/$($item.Name)"]=(Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant()}}
+          $sealed|ConvertTo-Json|Set-Content -LiteralPath "$r\sdk-sha256.json" -Encoding utf8NoBOM
+          Get-Content -LiteralPath "$r\sdk-sha256.json" -Raw
+      - name: Configure and link only WorkBox historical QA targets; precheck app-local DLLs
+        run: |
+          $ErrorActionPreference='Stop'
+          $r=$env:ZIP_QA_ROOT; $sdk="$r\sdk"; $cmake=$env:QA_CMAKE
+          foreach($key in @('VCPKG_ROOT','VCPKG_INSTALLATION_ROOT','VCPKG_OVERLAY_PORTS','VCPKG_OVERLAY_TRIPLETS','CMAKE_TOOLCHAIN_FILE','CMAKE_PREFIX_PATH','CMAKE_GENERATOR','CMAKE_GENERATOR_PLATFORM','CMAKE_GENERATOR_TOOLSET','CFLAGS','CXXFLAGS','LDFLAGS','CL','_CL_','LINK','_LINK_','CMAKE_PROJECT_INCLUDE','CMAKE_PROJECT_INCLUDE_BEFORE','CMAKE_PROJECT_TOP_LEVEL_INCLUDES','CMAKE_POLICY_VERSION_MINIMUM')){
+           if(Test-Path "Env:$key"){Remove-Item -LiteralPath "Env:$key"}
+          }
+          $common=@('-G','Visual Studio 18 2026','-A','x64,version=10.0.26100.0','-T','v145,host=x64',"-DCMAKE_GENERATOR_INSTANCE=$env:QA_VS",'-DCMAKE_TRY_COMPILE_CONFIGURATION=Release','-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=ON','-DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE','-DCMAKE_FIND_PACKAGE_PREFER_CONFIG=FALSE','-DFETCHCONTENT_FULLY_DISCONNECTED=ON','-DFETCHCONTENT_UPDATES_DISCONNECTED=ON')
+          function Assert-Rc([string]$msg){if($LASTEXITCODE -ne 0){throw $msg}}
+          function Copy-Exact([string]$source,[string]$dest){
+           if(!(Test-Path -LiteralPath $source -PathType Leaf) -or (Test-Path -LiteralPath $dest)){throw "Unexpected source/destination $source $dest"}
+           Copy-Item -LiteralPath $source -Destination $dest
+           if((Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash){throw 'Copy differs'}
+          }
+          function Compiler-Proof([string]$build,[string]$lang){
+           $items=@(Get-ChildItem -LiteralPath "$build\CMakeFiles" -Filter "CMake${lang}Compiler.cmake" -Recurse -File)
+           if($items.Count -ne 1){throw 'Cannot identify exact MSVC compiler metadata'}
+           $contents=Get-Content -LiteralPath $items[0].FullName -Raw
+           $m=[regex]::Match($contents,"(?m)^set\(CMAKE_${lang}_COMPILER `"([^`"]+)`"\)")
+           if(!$m.Success){throw 'No compiler identity'}
+           $path=(Resolve-Path -LiteralPath $m.Groups[1].Value).Path
+           if(!$path.StartsWith($env:QA_VS+'\VC\Tools\MSVC\',[StringComparison]::OrdinalIgnoreCase) -or $path -notmatch '\\bin\\Hostx64\\x64\\cl\.exe$'){throw 'Wrong compiler from runner image'}
+           $version=[regex]::Match($contents,"(?m)^set\(CMAKE_${lang}_COMPILER_VERSION `"([^`"]+)`"\)")
+           if(!$version.Success -or $version.Groups[1].Value -cne '19.52.37032.0'){throw 'MSVC compiler version differs from approved observed runner'}
+           $contents -split '\r?\n' | Select-String "CMAKE_${lang}_COMPILER(_ID|_VERSION|_ARCHITECTURE_ID)? " | ForEach-Object {Write-Host $_}
+           foreach($tool in @('cl.exe','link.exe','dumpbin.exe')){Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path (Split-Path -Parent $path) $tool) | Format-List | Out-Host}
+           $path
+          }
+          function Project-Proof([string]$build,[string[]]$targets){
+           foreach($target in $targets){
+            $project=@(Get-ChildItem -LiteralPath $build -Filter "$target.vcxproj" -Recurse -File)
+            if($project.Count -ne 1){throw "Cannot locate exact generated target $target"}
+            [xml]$doc=Get-Content -LiteralPath $project[0].FullName -Raw
+            $configs=@($doc.SelectNodes("//*[local-name()='ProjectConfiguration']")|ForEach-Object {$_.Include})
+            $sdk=@($doc.SelectNodes("//*[local-name()='WindowsTargetPlatformVersion']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            $toolsets=@($doc.SelectNodes("//*[local-name()='PlatformToolset']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            $hostArch=@($doc.SelectNodes("//*[local-name()='PreferredToolArchitecture']")|ForEach-Object {$_.InnerText}|Sort-Object -Unique)
+            if('Release|x64' -notin $configs -or @($configs|Where-Object {$_ -notmatch '\|x64$'}).Count -ne 0 -or
+               $sdk.Count -ne 1 -or $sdk[0] -cne '10.0.26100.0' -or $toolsets.Count -ne 1 -or $toolsets[0] -cne 'v145' -or
+               (($hostArch.Count -gt 0) -and ($hostArch.Count -ne 1 -or $hostArch[0] -cne 'x64'))){throw "Generated target architecture/SDK/toolset differs: $target"}
+            # Actual Hostx64/x64 cl.exe path verified by Compiler-Proof even
+            # if generator omits PreferredToolArchitecture field.
+            Write-Host "Generated ${target}: platform=x64, SDK=$($sdk[0]), toolset=$($toolsets[0]), host compiler verified"
+           }
+          }
+          function Inspect-PE([string]$file,[string[]]$must,[string[]]$allowLocal){
+           $item=Get-Item -LiteralPath $file
+           if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "PE alias $file"}
+           $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($item.FullName))
+           try{
+            if($reader.ReadUInt16() -ne 0x5a4d){throw 'Invalid MZ'}
+            $reader.BaseStream.Position=60;$off=$reader.ReadInt32();if($off -lt 64 -or $off+6 -gt $reader.BaseStream.Length){throw 'Invalid PE offset'}
+            $reader.BaseStream.Position=$off;if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664){throw 'Not x64 PE'}
+           }finally{$reader.Dispose()}
+           $dump=Join-Path (Split-Path -Parent $env:QA_CL) 'dumpbin.exe'
+           $deps=(& $dump /nologo /dependents $file | Out-String);Assert-Rc 'dumpbin dependents failed'
+           $imports=(& $dump /nologo /imports $file | Out-String);Assert-Rc 'dumpbin imports failed'
+           $names=@([regex]::Matches($deps+"`n"+$imports,'(?im)^\s*([a-z0-9_.-]+\.dll)\s*$') | ForEach-Object {$_.Groups[1].Value.ToLowerInvariant()} | Sort-Object -Unique)
+           if($names.Count -lt 1 -or !($deps -match 'dependencies')){throw 'Cannot prove import graph'}
+           $system=@('kernel32.dll','kernelbase.dll','advapi32.dll','bcrypt.dll','crypt32.dll','ntdll.dll','ucrtbase.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','user32.dll','shell32.dll','version.dll','ole32.dll','ws2_32.dll')
+           foreach($name in $names){
+            if($name -in $allowLocal){continue}
+            if($name -match '^api-ms-win-crt-[a-z0-9-]+\.dll$'){continue} # OS API-set contract, not external DLL
+            if($name -notin $system){throw "Unreviewed imported module: $file -> $name"}
+            $osDll=Join-Path "$env:WINDIR\System32" $name
+            if(!(Test-Path -LiteralPath $osDll -PathType Leaf)){throw "Trusted system dependency missing: $name"}
+            Get-FileHash -Algorithm SHA256 -LiteralPath $osDll | Format-List | Out-Host
+           }
+           foreach($name in $must){if($name -notin $names){throw "Missing expected import: $file -> $name"}}
+           Write-Host "Imports $file : $($names -join ', ')"
+           Get-FileHash -Algorithm SHA256 -LiteralPath $file | Format-List | Out-Host
+          }
+          $sealed=Get-Content -LiteralPath "$r\sdk-sha256.json" -Raw|ConvertFrom-Json -AsHashtable
+          foreach($key in $sealed.Keys){if((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $sdk $key)).Hash -ine $sealed[$key]){throw "SDK changed $key"}}
+          & $cmake -S desktop-cpp -B "$r\build" @common `
+           '-DWORKBOX_CPP_BUILD_GUI=OFF' '-DWORKBOX_CPP_WEBENGINE_PROBE=OFF' '-DWORKBOX_CPP_LIBARCHIVE_PROBE=ON' '-DWORKBOX_CPP_ZIP_METADATA_CHECKER=ON' '-DBUILD_TESTING=ON' `
+           "-DCMAKE_PREFIX_PATH=$sdk" "-DLibArchive_INCLUDE_DIR:PATH=$sdk\include" "-DLibArchive_LIBRARY:FILEPATH=$sdk\lib\archive.lib" "-DZLIB_INCLUDE_DIR:PATH=$sdk\include" "-DZLIB_LIBRARY_RELEASE:FILEPATH=$sdk\lib\zlib.lib" "-DZLIB_LIBRARY:FILEPATH=$sdk\lib\zlib.lib" `
+           "-DPython3_EXECUTABLE:FILEPATH=$env:QA_PYTHON" "-DWORKBOX_CPP_ZIP_QA_NTFS_ROOT=$r\tests" "-DWORKBOX_CPP_ZIP_QA_SDK_BIN=$sdk\bin"
+          Assert-Rc 'WorkBox isolated configure failed'
+          Project-Proof "$r\build" @('workbox_libarchive_probe','workbox_zip_metadata_checker','zip_metadata_checker_test')
+          $cl=Compiler-Proof "$r\build" 'CXX';if($cl -ine $env:QA_CL){throw 'Different compiler used'}
+          $cache=Get-Content -LiteralPath "$r\build\CMakeCache.txt" -Raw
+          foreach($pkg in @('LibArchive','ZLIB')){
+           $include=$false;$library=$false
+           foreach($m in [regex]::Matches($cache,"(?m)^${pkg}_(INCLUDE_DIR|LIBRARY(?:_RELEASE|_DEBUG)?):(?:PATH|FILEPATH)=(.+?)\r?$")){
+            $val=$m.Groups[2].Value;if($val.EndsWith('-NOTFOUND')){continue}
+            $actual=(Resolve-Path -LiteralPath $val).Path
+            if(!$actual.StartsWith($sdk+'\',[StringComparison]::OrdinalIgnoreCase)){throw "Unapproved SDK path $actual"}
+            if($m.Groups[1].Value -eq 'INCLUDE_DIR'){$include=$true}elseif($m.Groups[1].Value -ne 'LIBRARY_DEBUG'){$library=$true}
+            Write-Host $m.Value
+           }
+           if(!$include -or !$library){throw 'Could not establish exact library and header path'}
+          }
+          & $cmake --build "$r\build" --config Release --target workbox_libarchive_probe workbox_zip_metadata_checker zip_metadata_checker_test --parallel 1
+          Assert-Rc 'Native candidate compile/link failed'
+          $bin="$r\build\Release"
+          if(@(Get-ChildItem -LiteralPath $bin -File -Filter '*.dll').Count -ne 0){throw 'Unexpected preexisting app-local DLL'}
+          foreach($dll in @('archive.dll','zlib1.dll')){Copy-Exact "$sdk\bin\$dll" "$bin\$dll";if((Get-FileHash -Algorithm SHA256 -LiteralPath "$bin\$dll").Hash -ine $sealed["bin/$dll"]){throw 'App-local copy differs from sealed SDK'}}
+          Inspect-PE "$bin\archive.dll" @('zlib1.dll') @('zlib1.dll')
+          Inspect-PE "$bin\zlib1.dll" @() @()
+          Inspect-PE "$bin\zip_metadata_checker_test.exe" @('archive.dll','zlib1.dll') @('archive.dll','zlib1.dll')
+          Inspect-PE "$bin\workbox_libarchive_probe.exe" @('archive.dll') @('archive.dll','zlib1.dll')
+          $payload=@{}
+          foreach($item in (Get-ChildItem -LiteralPath $bin -File | Where-Object {$_.Extension -in @('.exe','.dll')})){$payload[$item.Name]=(Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant()}
+          if($payload.Count -ne 4){throw 'Unexpected executable payload'}
+          $payload|ConvertTo-Json|Set-Content -LiteralPath "$r\app-local-sha256.json" -Encoding utf8NoBOM
+          Get-Content -LiteralPath "$r\app-local-sha256.json" -Raw
+      - name: Start only verified app-local payload; actual R1.2 loaded-module proof then old probe
+        run: |
+          $ErrorActionPreference='Stop'
+          $r=$env:ZIP_QA_ROOT;$sdk="$r\sdk";$bin="$r\build\Release"
+          $testRoot=(Resolve-Path -LiteralPath "$r\tests").Path
+          if($testRoot -ine "$r\tests" -or (Get-Volume -DriveLetter C).FileSystemType -ne 'NTFS' -or ((Get-Item -LiteralPath $testRoot).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'NTFS fixture gate failed'}
+          $payload=Get-Content -LiteralPath "$r\app-local-sha256.json" -Raw | ConvertFrom-Json -AsHashtable
+          $sdkSeal=Get-Content -LiteralPath "$r\sdk-sha256.json" -Raw|ConvertFrom-Json -AsHashtable
+          function Check-Payload {
+           $actual=@(Get-ChildItem -LiteralPath $bin -File | Where-Object {$_.Extension -in @('.exe','.dll')})
+           if($actual.Count -ne 4 -or $payload.Count -ne 4){throw 'Executable inventory differs'}
+           foreach($f in $actual){if(!$payload.ContainsKey($f.Name) -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash -ine $payload[$f.Name]){throw 'Pre/post-launch byte mismatch'}}
+           foreach($dll in @('archive.dll','zlib1.dll')){if((Get-FileHash -Algorithm SHA256 -LiteralPath "$sdk\bin\$dll").Hash -ine $sdkSeal["bin/$dll"] -or $payload[$dll] -ine $sdkSeal["bin/$dll"]){throw 'SDK provenance mismatch'}}
+          }
+          # Restrict PATH for tests (tools called via absolute paths); app-local imports
+          # already verified, loader system deps restricted from dumpbin; no DLL cache
+          # or SDK PATH fallback. R1.2 verifies actual loaded modules after process start.
+          $env:PATH="$env:WINDIR\System32;$env:WINDIR"
+          $env:TEMP=$testRoot;$env:TMP=$testRoot
+          $ctest=Join-Path (Split-Path -Parent $env:QA_CMAKE) 'ctest.exe'
+          Get-FileHash -Algorithm SHA256 -LiteralPath $ctest | Format-List
+          $inventory=& $ctest --test-dir "$r\build" -C Release --show-only=json-v1|ConvertFrom-Json
+          if($LASTEXITCODE -ne 0){throw 'Could not read test inventory'}
+          $selected=@($inventory.tests|Where-Object {$_.name -in @('cpp_optional_libarchive_zip_probe','cpp_zip_metadata_checker')})
+          $names=@($selected|ForEach-Object {$_.name})
+          foreach($test in $selected){if(!$test.command -or (Resolve-Path -LiteralPath $test.command[0]).Path -ine $env:QA_PYTHON){throw 'CTest uses unexpected Python executable'}}
+          if($names.Count -ne 2 -or $names[0] -eq $names[1]){throw 'Missing exact tests'}
+          Check-Payload
+          & $ctest --test-dir "$r\build" -C Release -R '^cpp_zip_metadata_checker$' --no-tests=error -V
+          if($LASTEXITCODE -ne 0){throw 'New native runtime module proof or metadata/lease test failed; do not run old probe'}
+          Check-Payload
+          & $ctest --test-dir "$r\build" -C Release -R '^cpp_optional_libarchive_zip_probe$' --no-tests=error -V
+          if($LASTEXITCODE -ne 0){throw 'Historical optional probe failed'}
+          Check-Payload
+          Write-Host 'Only historical ZIP metadata/lease QA; no production install, no public release, no source CRC/extraction claim.'
+
+  fluent-source-qa:
+    name: Isolated upstream FluentQt source candidate
+    needs: windows
+    if: >-
+      ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+          github.event.pull_request.draft == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository }}
+    runs-on: windows-latest
+    timeout-minutes: 28
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: '1'
+      FLUENT_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+      FLUENT_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      GIT_NO_LAZY_FETCH: '1'
+      GIT_OPTIONAL_LOCKS: '0'
+      GIT_NO_REPLACE_OBJECTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Gate the exact FluentQt one-use commit marker
+        id: fluent_marker
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          $head=$env:FLUENT_EVENT_HEAD
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Unexpected head metadata'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot inspect pinned PR event commit'}
+          if($title -cnotin @('test: verify #146 FluentQt CTest-result verifier (windows)','test: verify #146 FluentQt CTest-result verifier (offscreen)')){return}
+          'selected=true' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ steps.fluent_marker.outputs.selected == 'true' }}
+        with:
+          python-version: '3.11'
+      - name: Verify immutable parent, merge tree, scope and exact source before any SDK or vendor retrieval
+        id: fluent_admission
+        if: ${{ steps.fluent_marker.outputs.selected == 'true' }}
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B desktop-cpp/tests/fluent_hosted_qa.py --admit-only
+          if($LASTEXITCODE -ne 0){throw 'Fluent source QA not admitted'}
+      - name: Get the same verified Qt SDK on this isolated runner
+        if: ${{ steps.fluent_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference='Stop'
+          $qtRoot = Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3'
+          $archive = Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          if((Test-Path -LiteralPath $qtRoot) -or (Test-Path -LiteralPath $archive)){throw 'Stale Qt SDK path'}
+          $repository = 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683'
+          $asset = '6.8.3-0-202503201308qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z'
+          curl.exe --fail --show-error --silent --location --retry 3 --output $archive "$repository/qt.qt6.683.win64_msvc2022_64/$asset"
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK download failed.' }
+          $expected = '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine $expected) {
+            throw 'Qt SDK checksum does not match the verified archive.'
+          }
+          7z x $archive "-o$qtRoot" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK extraction failed.' }
+          "WORKBOX_QT_ROOT=$qtRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Join-Path $qtRoot 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build only the original window and FluentQt candidate targets in two separate source copies
+        id: fluent_source_qa
+        if: ${{ steps.fluent_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 22
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B desktop-cpp/tests/fluent_hosted_qa.py
+          if($LASTEXITCODE -ne 0){throw 'Fluent source candidate failed; never use a different platform silently'}
+      - name: Save independent same-run original and FluentQt evidence
+        if: ${{ always() && steps.fluent_source_qa.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-fluent-source-qa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-fluent-source-qa/evidence/
+          if-no-files-found: error
+          retention-days: 7
+
+  fluent-ordinary-product-qa:
+    name: Actual ordinary WorkBox FluentQt product A/B
+    needs: windows
+    if: >-
+      ${{ success() && github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+          github.event.pull_request.draft == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository }}
+    runs-on: windows-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: '1'
+      PRODUCT_UI_EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+      PRODUCT_UI_EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      GIT_NO_LAZY_FETCH: '1'
+      GIT_OPTIONAL_LOCKS: '0'
+      GIT_NO_REPLACE_OBJECTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Select only the exact one-use actual ordinary product marker
+        id: actual_product_marker
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          $head=$env:PRODUCT_UI_EVENT_HEAD
+          if($head -cnotmatch '^[0-9a-f]{40}$'){throw 'Unexpected head identity'}
+          $title=git show -s --format=%s $head
+          if($LASTEXITCODE -ne 0){throw 'Cannot read the immutable head marker'}
+          if($title -cnotin @(
+            'test: verify #146 actual ordinary FluentQt product (windows)',
+            'test: verify #146 actual ordinary FluentQt product (offscreen)',
+            'test: verify #146 actual ordinary Fluent DataGrid slice (windows)',
+            'test: verify #146 actual ordinary Fluent DataGrid slice (offscreen)'
+          )){return}
+          'selected=true' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ steps.actual_product_marker.outputs.selected == 'true' }}
+        with:
+          python-version: '3.11'
+      - name: Admit the exact reviewed real parent and entire workload before SDK or source
+        id: actual_product_admission
+        if: ${{ steps.actual_product_marker.outputs.selected == 'true' }}
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B desktop-cpp/tests/fluent_product_hosted_gate.py --admit-only
+          if($LASTEXITCODE -ne 0){throw 'Actual ordinary product gate not admitted'}
+      - name: Get the already verified official Qt 6.8.3 Windows MSVC x64 SDK
+        if: ${{ steps.actual_product_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference='Stop'
+          $qtRoot = Join-Path $env:RUNNER_TEMP 'workbox-qt-6.8.3'
+          $archive = Join-Path $env:RUNNER_TEMP 'workbox-qtbase.7z'
+          if((Test-Path -LiteralPath $qtRoot) -or (Test-Path -LiteralPath $archive)){throw 'Stale Qt SDK path'}
+          $repository = 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683'
+          $asset = '6.8.3-0-202503201308qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z'
+          curl.exe --fail --show-error --silent --location --retry 3 --output $archive "$repository/qt.qt6.683.win64_msvc2022_64/$asset"
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK download failed.' }
+          $expected = '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine $expected) { throw 'Unexpected official Qt SDK archive' }
+          7z x $archive "-o$qtRoot" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Qt SDK extraction failed.' }
+          "WORKBOX_QT_ROOT=$qtRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Join-Path $qtRoot 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build and test actual ordinary products in two isolated Release builds
+        id: actual_product_run
+        if: ${{ steps.actual_product_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 48
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B desktop-cpp/tests/fluent_product_hosted_gate.py --run
+          if($LASTEXITCODE -ne 0){throw 'Actual ordinary product A/B failed; no test/platform substitution'}
+      - name: Preserve admitted actual ordinary product evidence and failures
+        if: ${{ always() && steps.actual_product_run.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-fluent-ordinary-product-qa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-fluent-ordinary-product-qa/evidence/
+          if-no-files-found: error
+          retention-days: 7
+  post_r2_optin_features:
+    name: Post-R2 native opt-in (${{ matrix.module }})
+    needs: windows
+    if: >-
+      ${{ success() && (needs.windows.outputs.post_r2_mode == 'final' || needs.windows.outputs.post_r2_mode == 'merge_guard' || needs.windows.outputs.post_r2_mode == 'functional' || needs.windows.outputs.post_r2_mode == 'functional_retry' || needs.windows.outputs.post_r2_mode == 'functional_manifest_retry' || needs.windows.outputs.post_r2_mode == 'functional_delivery_diagnostic' || needs.windows.outputs.post_r2_mode == 'round_storage_guard') &&
+          needs.windows.outputs.post_r2_verified == 'true' &&
+          github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+          github.event.pull_request.draft == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository }}
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [xlsx, material]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: '1'
+      GIT_NO_LAZY_FETCH: '1'
+      GIT_OPTIONAL_LOCKS: '0'
+      GIT_NO_REPLACE_OBJECTS: '1'
+      POST_R2_MODULE: ${{ matrix.module }}
+      POST_R2_DEFAULT_HEAD: ${{ needs.windows.outputs.post_r2_head }}
+      POST_R2_DEFAULT_MERGE: ${{ needs.windows.outputs.post_r2_merge }}
+      POST_R2_DEFAULT_VERIFIED: ${{ needs.windows.outputs.post_r2_verified }}
+      POST_R2_DEFAULT_MODE: ${{ needs.windows.outputs.post_r2_mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 18
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Admit exact same-sha independently isolated opt-in runner
+        id: post_r2_optin_admission
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/feature_qa.py admit-optin --module $env:POST_R2_MODULE
+          if($LASTEXITCODE -ne 0){throw 'Exact opt-in admission denied'}
+      - name: Build actual native opt-in and execute every registered CTest
+        id: post_r2_optin_contract
+        if: ${{ steps.post_r2_optin_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 35
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/optin_qa.py --module $env:POST_R2_MODULE
+          if($LASTEXITCODE -ne 0){throw 'Actual ON native full CTest failed'}
+      - name: Save isolated native opt-in build and full CTest receipt
+        if: ${{ always() && steps.post_r2_optin_admission.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-post-r2-optin-${{ matrix.module }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-post-r2-optin-${{ matrix.module }}/evidence/
+          if-no-files-found: error
+          retention-days: 7
+  post_r2_functional_fluent_compat:
+    name: Functional continuation native ${{ matrix.module }} compatibility
+    needs: windows
+    if: >-
+      ${{ success() && (needs.windows.outputs.post_r2_mode == 'functional' || needs.windows.outputs.post_r2_mode == 'functional_retry' || needs.windows.outputs.post_r2_mode == 'functional_manifest_retry' || needs.windows.outputs.post_r2_mode == 'functional_delivery_diagnostic' || needs.windows.outputs.post_r2_mode == 'round_storage_guard') &&
+          needs.windows.outputs.post_r2_verified == 'true' &&
+          github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+          github.event.pull_request.number == 146 && github.run_attempt == 1 &&
+          github.event.pull_request.draft == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository }}
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [fluent, datagrid]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: '1'
+      GIT_NO_LAZY_FETCH: '1'
+      GIT_OPTIONAL_LOCKS: '0'
+      GIT_NO_REPLACE_OBJECTS: '1'
+      POST_R2_MODULE: ${{ matrix.module }}
+      POST_R2_DEFAULT_HEAD: ${{ needs.windows.outputs.post_r2_head }}
+      POST_R2_DEFAULT_MERGE: ${{ needs.windows.outputs.post_r2_merge }}
+      POST_R2_DEFAULT_VERIFIED: ${{ needs.windows.outputs.post_r2_verified }}
+      POST_R2_DEFAULT_MODE: ${{ needs.windows.outputs.post_r2_mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 18
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Admit exact functional marker and same-sha default proof
+        id: functional_compat_admission
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/feature_qa.py admit-optin --module $env:POST_R2_MODULE
+          if($LASTEXITCODE -ne 0){throw 'Exact functional compatibility admission denied'}
+      - name: Build actual Fluent mode and execute the complete functional native inventory
+        if: ${{ steps.functional_compat_admission.outputs.admitted == 'true' }}
+        shell: pwsh
+        timeout-minutes: 35
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B .github/qa/post-r2/functional_ui_compat.py --module $env:POST_R2_MODULE
+          if($LASTEXITCODE -ne 0){throw 'Functional Fluent compatibility failed; no substitution'}
+      - name: Retain functional compatibility native evidence including failures
+        if: ${{ always() && steps.functional_compat_admission.outputs.admitted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbox-functional-compat-${{ matrix.module }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workbox-post-r2-optin-${{ matrix.module }}/evidence/
+          if-no-files-found: error
+          retention-days: 7

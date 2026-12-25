@@ -1,0 +1,50 @@
+{
+  "status": "Exact source archive and license locks; Windows binaries must be built and separately hashed on the actual native runner.",
+  "libxlsxwriter": {
+    "version": "1.2.3",
+    "tag": "v1.2.3",
+    "commit": "051a01a2c31eb55fa467964a2c2328cfb8bcbde8",
+    "url": "https://codeload.github.com/jmcnamara/libxlsxwriter/tar.gz/refs/tags/v1.2.3",
+    "archive": "libxlsxwriter-1.2.3.tar.gz",
+    "top": "libxlsxwriter-1.2.3",
+    "bytes": 21908738,
+    "sha256": "63f070c19c97ce4d5dfcbc1fa8cc5237d4c9decf39341a31188dbdceef93b542",
+    "members": 2452,
+    "regular_files": 2401,
+    "directories": 51,
+    "expanded_file_bytes": 32378580,
+    "license": "License.txt",
+    "license_sha256": "3f578176440a4efcfe1af2992aa3e5bf6f7fbeb7c699b01699e3807f5df052a1",
+    "product_license": "libxlsxwriter-1.2.3-LICENSE.txt",
+    "git_blobs": {
+      "include/xlsxwriter.h": "fb41018b797e5c648fbfa4dac06899a4542fb6e5",
+      "include/xlsxwriter/workbook.h": "f10f1f5e30a31e8485092aa556f0830924b24006",
+      "CMakeLists.txt": "c9ceb6c308423002dfd7fe78d27fdb1d7ab3f51a",
+      "License.txt": "2ae6722568fe99ab8bd6629ffd393c886c8ba744"
+    }
+  },
+  "zlib": {
+    "version": "1.3.1",
+    "tag": "v1.3.1",
+    "url": "https://github.com/madler/zlib/archive/v1.3.1.tar.gz",
+    "archive": "zlib-1.3.1.tar.gz",
+    "top": "zlib-1.3.1",
+    "bytes": 1572744,
+    "sha256": "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c",
+    "sha512": "8c9642495bafd6fad4ab9fb67f09b268c69ff9af0f4f20cf15dfc18852ff1f312bd8ca41de761b3f8d8e90e77d79f2ccacd3d4c5b19e475ecf09d021fdfe9088",
+    "members": 296,
+    "regular_files": 257,
+    "directories": 39,
+    "expanded_file_bytes": 4398621,
+    "license": "LICENSE",
+    "license_sha256": "845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243",
+    "product_license": "zlib-1.3.1-LICENSE.txt"
+  },
+  "qt": {
+    "version": "6.8.3",
+    "platform": "windows_x86 desktop win64_msvc2022_64",
+    "url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683/qt.qt6.683.win64_msvc2022_64/6.8.3-0-202503201308qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z",
+    "sha256": "41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f",
+    "provenance": "Existing official Windows cpp-prototype.yml pinned archive; Windows binaries not downloaded/rebuilt by this preparation."
+  }
+}

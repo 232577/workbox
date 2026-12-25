@@ -1,0 +1,334 @@
+{
+  "normal.zip": {
+    "state": "ready",
+    "sha256": "bc300e36c146d9fc668b509f39092fde2a43be55c6963a301fe8409068a99b2a",
+    "size": 678,
+    "members": [
+      {
+        "utf8_name": "匿名项目/",
+        "normalized_key": "匿名项目",
+        "directory": true,
+        "countable": false,
+        "compressed_bytes": 0,
+        "declared_bytes": 0
+      },
+      {
+        "utf8_name": "匿名项目/说明.txt",
+        "normalized_key": "匿名项目/说明.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 11,
+        "declared_bytes": 9
+      },
+      {
+        "utf8_name": "匿名项目/空.txt",
+        "normalized_key": "匿名项目/空.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 2,
+        "declared_bytes": 0
+      },
+      {
+        "utf8_name": "README.txt",
+        "normalized_key": "readme.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 11,
+        "declared_bytes": 9
+      },
+      {
+        "utf8_name": "__MACOSX/m",
+        "normalized_key": "__macosx/m",
+        "directory": false,
+        "countable": false,
+        "compressed_bytes": 3,
+        "declared_bytes": 1
+      },
+      {
+        "utf8_name": ".DS_Store",
+        "normalized_key": ".ds_store",
+        "directory": false,
+        "countable": false,
+        "compressed_bytes": 3,
+        "declared_bytes": 1
+      }
+    ],
+    "counted": 3
+  },
+  "unicode-key.zip": {
+    "state": "ready",
+    "sha256": "45348992c8f3fc98688019f9518277bd1f007c9944ddddcbdca3ef93a31fd32a",
+    "size": 163,
+    "members": [
+      {
+        "utf8_name": "ＡＩ　文档/Ｓtraße.txt",
+        "normalized_key": "ai 文档/strasse.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 7,
+        "declared_bytes": 5
+      }
+    ],
+    "counted": 1
+  },
+  "base.zip": {
+    "state": "ready",
+    "sha256": "d5cf3389c035fdcdd476b593784a6cde9c3d82ade317a0cf83e6b3b1430d1b54",
+    "size": 128,
+    "members": [
+      {
+        "utf8_name": "safe.txt",
+        "normalized_key": "safe.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 14,
+        "declared_bytes": 12
+      }
+    ],
+    "counted": 1
+  },
+  "empty.zip": {
+    "state": "ready",
+    "sha256": "8739c76e681f900923b900c9df0ef75cf421d39cabb54650c4b9ad19b6a76d85",
+    "size": 22,
+    "members": [],
+    "counted": 0
+  },
+  "late-ads.zip": {
+    "state": "ready",
+    "sha256": "d5cf3389c035fdcdd476b593784a6cde9c3d82ade317a0cf83e6b3b1430d1b54",
+    "size": 128,
+    "members": [
+      {
+        "utf8_name": "safe.txt",
+        "normalized_key": "safe.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 14,
+        "declared_bytes": 12
+      }
+    ],
+    "counted": 1
+  },
+  "cancel-mid.zip": {
+    "state": "ready",
+    "sha256": "6480633fe3e671be251d3778bd9b8028dad9cb1e06b4e06a724abd71870374d2",
+    "size": 160118,
+    "members": [
+      {
+        "utf8_name": "stored.bin",
+        "normalized_key": "stored.bin",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 160000,
+        "declared_bytes": 160000
+      }
+    ],
+    "counted": 1
+  },
+  "truncated.zip": {
+    "state": "invalid-structure",
+    "sha256": "906e7f2b2a73eb947222153b2d8f387ed5bf57c4188d30637c61fbf56296d253",
+    "size": 24
+  },
+  "plain.zip": {
+    "state": "invalid-structure",
+    "sha256": "971cd8cca846730252b221ba33e6102fcde5e4652c8467603eab20d8acef0bf4",
+    "size": 27
+  },
+  "local-name-mismatch.zip": {
+    "state": "invalid-structure",
+    "sha256": "b7a25fe3db660c0d85a65ad192796c6bfe8f3b95b7a735c4796ff3c55f451bf3",
+    "size": 128
+  },
+  "local-method-mismatch.zip": {
+    "state": "invalid-structure",
+    "sha256": "8ab5e27c3fdcd9c3653988ee4d56e32a3389d2d1b13a3f756738fc9a62542c29",
+    "size": 128
+  },
+  "encrypted.zip": {
+    "state": "unsupported",
+    "sha256": "4b42225e1c3e0e5a4a7c2b529009498f7f73b9a6c028dfed185bc3f68393d472",
+    "size": 128
+  },
+  "nul.zip": {
+    "state": "unsafe-member",
+    "sha256": "3c4a3a5fad9bf76567d3c77bd0c720ec977a42fb72210eb9632683f9f599411e",
+    "size": 128
+  },
+  "unguessed-codepage.zip": {
+    "state": "unsupported",
+    "sha256": "023b93a88d8668ce57f2bfc4e7e3924185ad6a6678eac4f9daa480c0415ce961",
+    "size": 128
+  },
+  "zip64-marker.zip": {
+    "state": "unsupported",
+    "sha256": "e9bcf39147d9b30807c2d721a7f53fb5abd717ce7dc57ab9300769ab57297f69",
+    "size": 128
+  },
+  "declared-bomb.zip": {
+    "state": "over-budget",
+    "sha256": "a9c67bd546dea1facc9ccb75dc2f417b09e16259cc34504c61b7ca3232d4d557",
+    "size": 128
+  },
+  "wrong-member-crc.zip": {
+    "state": "ready",
+    "sha256": "1025c9420fdb174356f16aac3a0793341459d3b6d3b6582f40b06146d05e9b8e",
+    "size": 128,
+    "members": [
+      {
+        "utf8_name": "safe.txt",
+        "normalized_key": "safe.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 14,
+        "declared_bytes": 12
+      }
+    ],
+    "counted": 1
+  },
+  "escape.zip": {
+    "state": "unsafe-member",
+    "sha256": "65ac7c98d2e01916477d37fce40cd8efd1013091df516411698d3eeccd1d072e",
+    "size": 129
+  },
+  "absolute.zip": {
+    "state": "unsafe-member",
+    "sha256": "00c225050e9d12bbc560dd6df44dfce4f34b3c759f8b82240d2049c3d755deee",
+    "size": 125
+  },
+  "drive.zip": {
+    "state": "unsafe-member",
+    "sha256": "1fdacc35071c51f7019ddf0f94a0141d0f98fb13dc368502d068b44152de21f3",
+    "size": 129
+  },
+  "ads-member.zip": {
+    "state": "unsafe-member",
+    "sha256": "0e64933e767a18381fcc164ef204a5b6b9d70608f3992a506ae712bc741ba905",
+    "size": 125
+  },
+  "nfkc-escape.zip": {
+    "state": "unsafe-member",
+    "sha256": "b207bb2da124436ed713c540a7ecea50af5faa1832250de81bda80512521e2dd",
+    "size": 137
+  },
+  "device.zip": {
+    "state": "unsafe-member",
+    "sha256": "93f56cbdee0c4fee9cdd0621d8f03cc96dafe557a33ae220e7de7f9f977643fa",
+    "size": 117
+  },
+  "separator.zip": {
+    "state": "unsafe-member",
+    "sha256": "b78bd9c15e2744d870cdc5c29b32acfddadb8b4b810fa7506269603c518099d4",
+    "size": 125
+  },
+  "dos-alias.zip": {
+    "state": "unsafe-member",
+    "sha256": "5dfc0e8bc2e35c8f7432e0f94ec0b48a0ad62993e61363c89fd42ea7037e8825",
+    "size": 135
+  },
+  "bidi.zip": {
+    "state": "unsafe-member",
+    "sha256": "2344e980c15a6299c819559a9a548b0f5cacb87eb2d87bf32cc374dc36ae9313",
+    "size": 133
+  },
+  "zero-width.zip": {
+    "state": "unsafe-member",
+    "sha256": "50415cd11a7e4db311a54fc4a186b093088b7e772daccb5edeb1b963ca7391d7",
+    "size": 123
+  },
+  "normalized-dupe.zip": {
+    "state": "unsafe-member",
+    "sha256": "89b47c97a967ea937fb0dd030affed1e5d6ed382ace63399c1cd60445e731c8d",
+    "size": 208
+  },
+  "duplicate.zip": {
+    "state": "unsafe-member",
+    "sha256": "a695db58655900a047f7f7be82d5609439c0b8ea11054b29987cec35b83e0508",
+    "size": 212
+  },
+  "parent-alias.zip": {
+    "state": "unsafe-member",
+    "sha256": "ced9579cee4b2129ccb554dd427687631ca11b92b49b78908857671154d00076",
+    "size": 228
+  },
+  "file-directory.zip": {
+    "state": "unsafe-member",
+    "sha256": "99cb044512761738dcb31849a5c3502ce4291631761eaa2b94e7060626a2d5ba",
+    "size": 216
+  },
+  "symlink.zip": {
+    "state": "unsafe-member",
+    "sha256": "3c46264ce414a3d5e57ad8860281291817990c08cbd68fda3835698f87f03a12",
+    "size": 118
+  },
+  "special.zip": {
+    "state": "unsafe-member",
+    "sha256": "6c25456c25bc1626d53d03cab12a9d1e0c48e06c67295b2a045563c4549d3f15",
+    "size": 118
+  },
+  "path-extra.zip": {
+    "state": "unsupported",
+    "sha256": "f5a53223400f62463fd691c38d13f6f6c30f7eba0f1368f9c8f4e8791bc5a0d3",
+    "size": 119
+  },
+  "depth.zip": {
+    "state": "over-budget",
+    "sha256": "645ad589f6bc7a0307cee9fabe1f71370a9a2eb27f2953e1d2fa0cd2c3da0fe8",
+    "size": 615
+  },
+  "member-budget.zip": {
+    "state": "over-budget",
+    "sha256": "3f01e7a9317f3ace8f95e8270d5eee24f03a2d0c71858a56dd6c3dca3c1a7f7d",
+    "size": 440278
+  },
+  "central-budget.zip": {
+    "state": "over-budget",
+    "sha256": "6a49726b531fbdca4da6b3213e02e95b74b0aa53634b2eb741e5a781631d0125",
+    "size": 8467711
+  },
+  "prefix-budget.zip": {
+    "state": "over-budget",
+    "sha256": "91284b237a31bc790e8b37b8872bc7044badd1e217e6c8f2b993d014fa321ba7",
+    "size": 324772
+  },
+  "input-budget.zip": {
+    "state": "over-budget",
+    "sha256": "692aa3e86adc804d6a3da0ce0503962bb5e314b461afc70a81e7ac607f6ecdfb",
+    "size": 33554548
+  },
+  "two-stored.zip": {
+    "state": "ready",
+    "sha256": "2b0f0574a1f37d0e229cfdb922f6484cf6bc1ac108b614cc68903b57f3a4c4bb",
+    "size": 218,
+    "members": [
+      {
+        "utf8_name": "first.txt",
+        "normalized_key": "first.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 3,
+        "declared_bytes": 3
+      },
+      {
+        "utf8_name": "second.txt",
+        "normalized_key": "second.txt",
+        "directory": false,
+        "countable": true,
+        "compressed_bytes": 3,
+        "declared_bytes": 3
+      }
+    ],
+    "counted": 2
+  },
+  "overlap.zip": {
+    "state": "invalid-structure",
+    "sha256": "785b745c852919e7be4dbbf4919a73cf0fa9e445303d9e680d10a46e3a2a9587",
+    "size": 218
+  },
+  "descriptor.zip": {
+    "state": "unsupported",
+    "sha256": "1e13fad087e121cb6bd503c92d88d4711666c8ab88aa06937c2a7644125b6dea",
+    "size": 148
+  }
+}
