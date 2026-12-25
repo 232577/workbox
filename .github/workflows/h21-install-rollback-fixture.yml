@@ -1,0 +1,122 @@
+name: WorkBox H2.1 disposable install and rollback fixtures
+
+on:
+  push:
+    branches: [qa/workbox-h21-install-rollback-v1]
+    paths:
+      - '.github/workflows/h21-install-rollback-fixture.yml'
+      - 'qa/h21-install-rollback-fixture.py'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-qa:
+    if: github.repository == '232577/workbox' && github.ref == 'refs/heads/qa/workbox-h21-install-rollback-v1'
+    name: H2.1 ${{ matrix.leg }} (anonymous Windows)
+    runs-on: windows-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [marker, install]
+    env:
+      WB_LEG: ${{ matrix.leg }}
+      WB_SOURCE: 82caa2cc1739ed915064428741250769e64e6c8f
+      WB_TREE: 88473d07da71943f5e66850b89c04649943cba06
+      WORKBOX_TEST_LOCAL_UNC: '0'
+      QT_QPA_PLATFORM: offscreen
+      QT_API: pyside6
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 82caa2cc1739ed915064428741250769e64e6c8f
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Check exact source and prepare locked workspace
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -cne $env:WB_SOURCE -or
+              (git rev-parse 'HEAD^{tree}').Trim() -cne $env:WB_TREE -or (git status --porcelain)) {
+            throw 'Exact source mismatch'
+          }
+          if ((git rev-parse HEAD:requirements-lock.txt).Trim() -cne 'd7e86456b55e591117d69e9e3cc6e7d9de8ae1d5') {
+            throw 'Wrong lock'
+          }
+          python scripts/repo_guard.py --all
+          if ($LASTEXITCODE -ne 0) { throw 'Repository boundary check failed' }
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { throw 'Venv failed' }
+          & ./.venv/Scripts/python.exe -m pip --isolated install --disable-pip-version-check -r requirements-lock.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependencies failed' }
+          & ./.venv/Scripts/python.exe -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency consistency failed' }
+          $root = Join-Path $env:RUNNER_TEMP ('wb-h21-qa-' + [Guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $root) { throw 'Root already exists' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "WB_QA_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Actual native marker and lock refusal
+        if: matrix.leg == 'marker'
+        shell: pwsh
+        working-directory: source
+        run: |
+          & ./.venv/Scripts/python.exe ../harness/qa/h21-install-rollback-fixture.py marker $env:WB_QA_ROOT
+          if ($LASTEXITCODE -ne 0) { throw 'Marker HOLD fixture failed' }
+      - name: Build exact untagged workstation candidate with official scripts
+        if: matrix.leg == 'install'
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            throw 'Expected installed Inno Setup compiler absent; no replacement fetched'
+          }
+          & ./scripts/build.ps1 -Workstation
+          if ((git rev-parse HEAD).Trim() -cne $env:WB_SOURCE -or (git status --porcelain)) {
+            throw 'Source changed while freezing'
+          }
+          $exe = (Resolve-Path -LiteralPath 'dist/workstation/WorkBox/WorkBox.exe').Path
+          $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $candidate = Join-Path $env:WB_QA_ROOT 'candidate'
+          & ./.venv/Scripts/python.exe -m scripts.build_installer --built dist/workstation/WorkBox --destination $candidate --expected-exe-sha256 $exeHash --compiler $compiler --workstation --desktop-source-commit $env:WB_SOURCE --freeze-provenance .local/workstation-freeze/FREEZE_PROVENANCE.json
+          if ($LASTEXITCODE -ne 0) { throw 'Generic candidate installer build failed' }
+      - name: Exact public previous installer; anonymous same-tag manual install and clean rollback
+        if: matrix.leg == 'install'
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:WB_QA_ROOT 'WorkBox-1.0.0-Setup-x64-20261222-r1.exe'
+          Invoke-WebRequest -Uri 'https://github.com/232577/workbox/releases/download/v1.0.0.20261222.1/WorkBox-1.0.0-Setup-x64-20261222-r1.exe' -OutFile $old
+          if ((Get-Item -LiteralPath $old).Length -ne 135583164 -or
+              (Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a1a543c13a9f83ff41392385108d8e28101edc2ce34bb528e69b39efc0b200b3') {
+            throw 'Old official Setup digest mismatch'
+          }
+          & ./.venv/Scripts/python.exe ../harness/qa/h21-install-rollback-fixture.py install $env:WB_QA_ROOT (Join-Path $env:WB_QA_ROOT candidate) $old
+          if ($LASTEXITCODE -ne 0) { throw 'Anonymous installer/rollback fixture failed' }
+      - name: Retain only anonymous hash and state receipt
+        if: always() && env.WB_QA_ROOT != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: h21-install-rollback-${{ matrix.leg }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.WB_QA_ROOT }}/receipt.json
+            ${{ env.WB_QA_ROOT }}/marker-*.json
+            ${{ env.WB_QA_ROOT }}/install-*.json
+            ${{ env.WB_QA_ROOT }}/failure.json
+          if-no-files-found: warn
+          retention-days: 7
