@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
           # Inspect the capture-marker head, failed admission commit, frozen parent and synthetic merge
           # in this existing checkout, not a second repository/network fetch.
-          fetch-depth: ${{ github.event.action == 'synchronize' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && 12 || 1 }}
+          fetch-depth: ${{ github.event.action == 'synchronize' && github.event.pull_request.number == 146 && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && 14 || 1 }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
@@ -55,7 +55,7 @@ jobs:
           if($env:POST_R2_EVENT_HEAD -cnotmatch '^[0-9a-f]{40}$'){throw 'Invalid feature marker head'}
           $title=git show -s --format=%s $env:POST_R2_EVENT_HEAD
           if($LASTEXITCODE -ne 0){throw 'Cannot inspect exact feature commit'}
-          if($title -cnotin @('test: verify #146 post-R2 group1 native 43','test: verify #146 post-R2 optional native XLSX and materials','test: verify #146 post-B merge graph resource guard','test: verify #146 three-function continuation native contracts','test: retry #146 functional native contracts after PJ04 fixture close')){return}
+          if($title -cnotin @('test: verify #146 post-R2 group1 native 43','test: verify #146 post-R2 optional native XLSX and materials','test: verify #146 post-B merge graph resource guard','test: verify #146 three-function continuation native contracts','test: retry #146 functional native contracts after PJ04 fixture close','test: retry #146 functional native contracts with canonical FluentQt manifest')){return}
           python -B .github/qa/post-r2/feature_qa.py admit-default
           if($LASTEXITCODE -ne 0){throw 'Exact post-R2 feature default QA not admitted'}
       - name: Get the verified Qt SDK
@@ -1849,7 +1849,7 @@ jobs:
     name: Post-R2 native opt-in (${{ matrix.module }})
     needs: windows
     if: >-
-      ${{ success() && (needs.windows.outputs.post_r2_mode == 'final' || needs.windows.outputs.post_r2_mode == 'merge_guard' || needs.windows.outputs.post_r2_mode == 'functional' || needs.windows.outputs.post_r2_mode == 'functional_retry') &&
+      ${{ success() && (needs.windows.outputs.post_r2_mode == 'final' || needs.windows.outputs.post_r2_mode == 'merge_guard' || needs.windows.outputs.post_r2_mode == 'functional' || needs.windows.outputs.post_r2_mode == 'functional_retry' || needs.windows.outputs.post_r2_mode == 'functional_manifest_retry') &&
           needs.windows.outputs.post_r2_verified == 'true' &&
           github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
           github.event.pull_request.number == 146 && github.run_attempt == 1 &&
@@ -1878,7 +1878,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 12
+          fetch-depth: 14
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
@@ -1911,7 +1911,7 @@ jobs:
     name: Functional continuation native ${{ matrix.module }} compatibility
     needs: windows
     if: >-
-      ${{ success() && (needs.windows.outputs.post_r2_mode == 'functional' || needs.windows.outputs.post_r2_mode == 'functional_retry') &&
+      ${{ success() && (needs.windows.outputs.post_r2_mode == 'functional' || needs.windows.outputs.post_r2_mode == 'functional_retry' || needs.windows.outputs.post_r2_mode == 'functional_manifest_retry') &&
           needs.windows.outputs.post_r2_verified == 'true' &&
           github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
           github.event.pull_request.number == 146 && github.run_attempt == 1 &&
@@ -1940,7 +1940,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 12
+          fetch-depth: 14
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'

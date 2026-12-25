@@ -22,6 +22,7 @@ TITLE = {
     "merge_guard": "test: verify #146 post-B merge graph resource guard",
     "functional": "test: verify #146 three-function continuation native contracts",
     "functional_retry": "test: retry #146 functional native contracts after PJ04 fixture close",
+    "functional_manifest_retry": "test: retry #146 functional native contracts with canonical FluentQt manifest",
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
@@ -29,6 +30,7 @@ NATIVE = {
     "merge_guard": ("df305f189968f696bb2d13691a9114eaf44961cb", "d818b923d78759449205bd7b6d532a75687badd3"),
     "functional": ("725aa1c711c53d8c868521fc6bb5c0a8538e19cb", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
     "functional_retry": ("06904f657f32564a238273fe168a0af0972279b3", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
+    "functional_manifest_retry": ("06904f657f32564a238273fe168a0af0972279b3", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
@@ -37,6 +39,7 @@ ALLOWED = {
     "merge_guard": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"ctest-expected.json"},
     "functional": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"ctest-expected.json", REL+"functional_ui_compat.py"},
     "functional_retry": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"functional_ui_compat.py"},
+    "functional_manifest_retry": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py"},
 }
 GUARD_PREVIOUS_B = {'head': '428b9fd5aeca818e9321db6a5e4ff4622a77b933', 'head_tree': '62b26a24db6dd50971b7b852a146dfa61a7b89e3', 'signed_merge': '4977bb437c1eb0ff4fbca5a8407373a3894aea44', 'signed_merge_tree': '625df955528d087108d40785caac977dee7c2532'}
 GUARD_PRODUCT_TREE = "755607ad15f277cc20c73b6f96fb47d6e9ecdab4"
@@ -182,6 +185,49 @@ def verify_functional_retry_product(repo,cfg):
          g(repo,"rev-parse",cfg["product_sha"]+":desktop-cpp/src"),
          "fixture retry must not change product source")
 
+# Retry the same exact actual post-PJ04 branch after the isolated P/DG
+# manifest provenance failures. The failed run remains in history, the five
+# native test inventories and ordinary product/Python trees are unchanged.
+MANIFEST_RETRY_FAILED_MARKER = 'f075585f610de83d09596d91e8128bc9bb183843'
+MANIFEST_RETRY_FAILED_TREE = '9c305643b16e6192355771264b7b847611311cf4'
+MANIFEST_RETRY_FAILED_LOCK_SHA = 'd180dacb59964d36ab236fedef77d45506e046ceda0dda07774b62548643391f'
+MANIFEST_RETRY_FIX = '9774938d6c3e7f0a1a0a5f8e49dfb40b31ed7366'
+MANIFEST_RETRY_FIX_TREE = '75239f5fb2653b85af6a2467c9e3fd354220b431'
+MANIFEST_RETRY_FIX_PATH = REL+"functional_ui_compat.py"
+MANIFEST_RETRY_FIX_BLOB = '171f8a9af24fc43e91f8c16f566b2bbc2d89c614'
+def verify_functional_manifest_retry_product(repo,cfg):
+    need(cfg.get("previous_functional_retry_marker")==MANIFEST_RETRY_FAILED_MARKER and
+         cfg.get("previous_functional_retry_lock_sha256")==MANIFEST_RETRY_FAILED_LOCK_SHA and
+         cfg["product_parent_sha"]==MANIFEST_RETRY_FAILED_MARKER and
+         cfg["product_parent_tree"]==MANIFEST_RETRY_FAILED_TREE and
+         cfg["product_sha"]==MANIFEST_RETRY_FIX and cfg["product_tree"]==MANIFEST_RETRY_FIX_TREE,
+         "not the exact reviewed FluentQt manifest provenance successor")
+    prior_raw=git(repo,"show",MANIFEST_RETRY_FAILED_MARKER+":"+REL+"gate-lock.json")
+    need(hashlib.sha256(prior_raw).hexdigest()==MANIFEST_RETRY_FAILED_LOCK_SHA,
+         "prior actual PJ04 repair marker lock differs")
+    prior=json.loads(prior_raw)
+    need(prior.get("bound") is True and prior.get("mode")=="functional_retry" and
+         prior["functional_chain"]==cfg.get("functional_chain") and
+         all(prior[key]==cfg[key] for key in ("actual_base","allowed_event_bases","desktop_cpp_tree",
+             "src_tree","workbox_tree","requirements_blob")),
+         "manifest retry does not inherit the exact prior functional/PJ04/main source contract")
+    verify_functional_retry_product(repo,prior)
+    need(parents(repo,MANIFEST_RETRY_FAILED_MARKER)==[prior["product_sha"]] and
+         g(repo,"rev-parse",MANIFEST_RETRY_FAILED_MARKER+"^{tree}")==MANIFEST_RETRY_FAILED_TREE,
+         "actual earlier manifest failure marker history differs")
+    need(parents(repo,MANIFEST_RETRY_FIX)==[MANIFEST_RETRY_FAILED_MARKER] and
+         g(repo,"rev-parse",MANIFEST_RETRY_FIX+"^{tree}")==MANIFEST_RETRY_FIX_TREE,
+         "manifest provenance fix is not the exact direct successor")
+    changed=set(git(repo,"diff","--no-renames","--name-only","-z",
+                    MANIFEST_RETRY_FAILED_MARKER,MANIFEST_RETRY_FIX,"--").decode("utf-8").split("\0"))-{""}
+    need(changed=={MANIFEST_RETRY_FIX_PATH},"manifest provenance fix changed another path")
+    need(git(repo,"ls-tree","-z",MANIFEST_RETRY_FIX,"--",MANIFEST_RETRY_FIX_PATH)==
+         ("100644 blob "+MANIFEST_RETRY_FIX_BLOB+"\t"+MANIFEST_RETRY_FIX_PATH+"\0").encode("utf-8"),
+         "reviewed canonical manifest admission gate bytes differ")
+    for name,expected in (("desktop-cpp",cfg["desktop_cpp_tree"]),("desktop-cpp/src",cfg["src_tree"])):
+        need(g(repo,"rev-parse",MANIFEST_RETRY_FAILED_MARKER+":"+name)==expected==
+             g(repo,"rev-parse",MANIFEST_RETRY_FIX+":"+name),"manifest retry changed native product/test source")
+
 def expected_names(mode,inventory=None):
     values=json_read(HERE/"ctest-expected.json") if inventory is None else inventory
     expected=values[mode]
@@ -217,17 +263,17 @@ def expected_names(mode,inventory=None):
     return expected
 
 def verify_same_default(mode,module,head,merge,env):
-    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode in ("functional","functional_retry") and module in ("xlsx","material","fluent","datagrid")
+    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode in ("functional","functional_retry","functional_manifest_retry") and module in ("xlsx","material","fluent","datagrid")
     need(allowed and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
          env.get("POST_R2_DEFAULT_MERGE")==merge and env.get("POST_R2_DEFAULT_HEAD")==head,
          "same-sha ordinary default job not verified")
-    if mode in ("merge_guard","functional","functional_retry"):
+    if mode in ("merge_guard","functional","functional_retry","functional_manifest_retry"):
         need(env.get("POST_R2_DEFAULT_MODE")==mode,"same exact default mode not verified")
 
 def suite_mode(feature,module=None):
     # Same exact existing six-new 50/52/52/51/52 inventories; mode and
     # actual bound receipt remain functional_retry and cannot use prior output.
-    if feature=="functional_retry":feature="functional"
+    if feature in ("functional_retry","functional_manifest_retry"):feature="functional"
     if module is None:
         return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default","functional":"functional_default"}[feature]
     allowed=module in ("xlsx","material") if feature in ("final","merge_guard") else feature=="functional" and module in ("xlsx","material","fluent","datagrid")
@@ -304,6 +350,7 @@ def inspect(kind, module=None):
     if mode=="merge_guard":verify_guard_product(repo,cfg)
     if mode=="functional":verify_functional_product(repo,cfg)
     if mode=="functional_retry":verify_functional_retry_product(repo,cfg)
+    if mode=="functional_manifest_retry":verify_functional_manifest_retry_product(repo,cfg)
     changed=set(git(repo,"diff","--no-renames","--name-only","-z",cfg["product_sha"],head,"--").decode("utf-8").split("\0"))-{""}
     need(changed==ALLOWED[mode],"marker changed outside exact test-only path set")
     for path in ALLOWED[mode]:
