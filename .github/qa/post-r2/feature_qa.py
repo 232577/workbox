@@ -21,12 +21,14 @@ TITLE = {
     "final": "test: verify #146 post-R2 optional native XLSX and materials",
     "merge_guard": "test: verify #146 post-B merge graph resource guard",
     "functional": "test: verify #146 three-function continuation native contracts",
+    "functional_retry": "test: retry #146 functional native contracts after PJ04 fixture close",
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
     "final": ("0ca657073229ab49bc16d153a030226c1f293cb9", "7a97e66960f7496f8e0217bd1ad7f17b8e3be610"),
     "merge_guard": ("df305f189968f696bb2d13691a9114eaf44961cb", "d818b923d78759449205bd7b6d532a75687badd3"),
     "functional": ("725aa1c711c53d8c868521fc6bb5c0a8538e19cb", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
+    "functional_retry": ("06904f657f32564a238273fe168a0af0972279b3", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
@@ -34,6 +36,7 @@ ALLOWED = {
               REL+"verify-xlsx-dependencies.py", REL+"official-source-files.tsv", REL+"xlsx-reader-wheel-lock.txt"},
     "merge_guard": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"ctest-expected.json"},
     "functional": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"ctest-expected.json", REL+"functional_ui_compat.py"},
+    "functional_retry": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"functional_ui_compat.py"},
 }
 GUARD_PREVIOUS_B = {'head': '428b9fd5aeca818e9321db6a5e4ff4622a77b933', 'head_tree': '62b26a24db6dd50971b7b852a146dfa61a7b89e3', 'signed_merge': '4977bb437c1eb0ff4fbca5a8407373a3894aea44', 'signed_merge_tree': '625df955528d087108d40785caac977dee7c2532'}
 GUARD_PRODUCT_TREE = "755607ad15f277cc20c73b6f96fb47d6e9ecdab4"
@@ -143,6 +146,42 @@ def verify_functional_product(repo,cfg):
             need(item==want,"functional stage raw blob differs: "+path)
         parent=commit
 
+# Retry only the already exercised real functional marker. No weakening
+# of the 50-test default receipt or the four independent opt-in suites.
+RETRY_FAILED_MARKER = '9e715b23a3d2720f1693656e96c5569364c62b89'
+RETRY_FAILED_TREE = '3767d91729e86edfe3511b29bbe48768edef7a5f'
+RETRY_FAILED_LOCK_SHA = '1b1440c8ab515be44eae85228e3ea04eaaf7c5995e71d7039c4e4dba7d12560c'
+RETRY_FIX_TREE = '8a21648bd5bfed97aa0ca325a364f3b36c87be05'
+RETRY_FIX_PATH = 'desktop-cpp/tests/run_pj04_due_filter.py'
+RETRY_FIX_BLOB = 'fdcba5776859e25701f6b6440802b1ce9e2f904e'
+def verify_functional_retry_product(repo,cfg):
+    need(cfg.get("previous_functional_marker")==RETRY_FAILED_MARKER and
+         cfg.get("previous_functional_lock_sha256")==RETRY_FAILED_LOCK_SHA and
+         cfg["product_parent_sha"]==RETRY_FAILED_MARKER and cfg["product_parent_tree"]==RETRY_FAILED_TREE and
+         cfg["product_tree"]==RETRY_FIX_TREE,"not the exact reviewed PJ04 fixture close successor")
+    prior_raw=git(repo,"show",RETRY_FAILED_MARKER+":"+REL+"gate-lock.json")
+    need(hashlib.sha256(prior_raw).hexdigest()==RETRY_FAILED_LOCK_SHA,"prior actual functional marker lock differs")
+    prior=json.loads(prior_raw)
+    need(prior.get("bound") is True and prior.get("mode")=="functional" and
+         prior["functional_chain"]==cfg.get("functional_chain") and
+         prior["actual_base"]==cfg["actual_base"] and prior["allowed_event_bases"]==cfg["allowed_event_bases"],
+         "retry does not inherit exact prior reviewed functional chain/main")
+    verify_functional_product(repo,prior)
+    need(parents(repo,RETRY_FAILED_MARKER)==[prior["product_sha"]] and
+         g(repo,"rev-parse",RETRY_FAILED_MARKER+"^{tree}")==RETRY_FAILED_TREE,
+         "earlier actual failed marker history differs")
+    need(parents(repo,cfg["product_sha"])==[RETRY_FAILED_MARKER] and
+         g(repo,"rev-parse",cfg["product_sha"]+"^{tree}")==RETRY_FIX_TREE,
+         "fixture cleanup fix is not the exact direct successor")
+    changed=set(git(repo,"diff","--no-renames","--name-only","-z",RETRY_FAILED_MARKER,cfg["product_sha"],"--").decode("utf-8").split("\0"))-{""}
+    need(changed=={RETRY_FIX_PATH},"fixture cleanup fix changed another path")
+    need(git(repo,"ls-tree","-z",cfg["product_sha"],"--",RETRY_FIX_PATH)==
+         ("100644 blob "+RETRY_FIX_BLOB+"\t"+RETRY_FIX_PATH+"\0").encode("utf-8"),
+         "reviewed actual fixture cleanup bytes differ")
+    need(g(repo,"rev-parse",RETRY_FAILED_MARKER+":desktop-cpp/src")==cfg["src_tree"]==
+         g(repo,"rev-parse",cfg["product_sha"]+":desktop-cpp/src"),
+         "fixture retry must not change product source")
+
 def expected_names(mode,inventory=None):
     values=json_read(HERE/"ctest-expected.json") if inventory is None else inventory
     expected=values[mode]
@@ -178,14 +217,17 @@ def expected_names(mode,inventory=None):
     return expected
 
 def verify_same_default(mode,module,head,merge,env):
-    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode=="functional" and module in ("xlsx","material","fluent","datagrid")
+    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode in ("functional","functional_retry") and module in ("xlsx","material","fluent","datagrid")
     need(allowed and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
          env.get("POST_R2_DEFAULT_MERGE")==merge and env.get("POST_R2_DEFAULT_HEAD")==head,
          "same-sha ordinary default job not verified")
-    if mode in ("merge_guard","functional"):
+    if mode in ("merge_guard","functional","functional_retry"):
         need(env.get("POST_R2_DEFAULT_MODE")==mode,"same exact default mode not verified")
 
 def suite_mode(feature,module=None):
+    # Same exact existing six-new 50/52/52/51/52 inventories; mode and
+    # actual bound receipt remain functional_retry and cannot use prior output.
+    if feature=="functional_retry":feature="functional"
     if module is None:
         return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default","functional":"functional_default"}[feature]
     allowed=module in ("xlsx","material") if feature in ("final","merge_guard") else feature=="functional" and module in ("xlsx","material","fluent","datagrid")
@@ -261,6 +303,7 @@ def inspect(kind, module=None):
          "real product/parent tree mismatch")
     if mode=="merge_guard":verify_guard_product(repo,cfg)
     if mode=="functional":verify_functional_product(repo,cfg)
+    if mode=="functional_retry":verify_functional_retry_product(repo,cfg)
     changed=set(git(repo,"diff","--no-renames","--name-only","-z",cfg["product_sha"],head,"--").decode("utf-8").split("\0"))-{""}
     need(changed==ALLOWED[mode],"marker changed outside exact test-only path set")
     for path in ALLOWED[mode]:

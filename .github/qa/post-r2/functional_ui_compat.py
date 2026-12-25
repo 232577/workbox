@@ -43,7 +43,7 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--module",choices=("fluent","datagrid"),required=True)
     a=ap.parse_args();state=gate.admitted("optin",a.module)
-    gate.need(state["mode"]=="functional","wrong feature marker for functional compatibility")
+    gate.need(state["mode"] in ("functional","functional_retry"),"wrong feature marker for functional compatibility")
     root=Path(state["root"]);evidence=Path(state["evidence"]);repo=Path(state["repo"])
     lock=gate.json_read(Path(__file__).resolve().parent/"xlsx-dependencies.json")
     qt,archive=native.fetch_qt(state,lock,native.tool("curl.exe"))
