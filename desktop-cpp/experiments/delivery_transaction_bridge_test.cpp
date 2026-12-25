@@ -14,6 +14,7 @@
 #include <QMessageBox>
 #include <QPixmap>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTimer>
 #include <QPushButton>
 #include <QSettings>
@@ -22,6 +23,7 @@
 #include <QTest>
 #include <QWidget>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -458,8 +460,33 @@ int exerciseInlineBoard(const QStringList& args, std::atomic_bool& start, const 
     return 0;
 }
 
+// Test-only failure witness: fixed anonymous IDs, no paths or receipt contents.
+enum class BoardWorkerPhase { notEntered, waitingGate, stoppedBeforeStart, starting, startFailed,
+    running, stopped, timedOut, processFailed, receiptInvalid, noEvent, intentionallyDropped, returnedEvent };
+using BoardWorkerPhases = std::array<std::atomic<BoardWorkerPhase>,3>;
+const char* boardWorkerPhaseName(BoardWorkerPhase phase)
+{
+    switch (phase) {
+    case BoardWorkerPhase::notEntered: return "not-entered";
+    case BoardWorkerPhase::waitingGate: return "waiting-gate";
+    case BoardWorkerPhase::stoppedBeforeStart: return "stopped-before-start";
+    case BoardWorkerPhase::starting: return "starting";
+    case BoardWorkerPhase::startFailed: return "start-failed";
+    case BoardWorkerPhase::running: return "running";
+    case BoardWorkerPhase::stopped: return "stopped";
+    case BoardWorkerPhase::timedOut: return "timed-out";
+    case BoardWorkerPhase::processFailed: return "process-failed";
+    case BoardWorkerPhase::receiptInvalid: return "receipt-invalid";
+    case BoardWorkerPhase::noEvent: return "no-event";
+    case BoardWorkerPhase::intentionallyDropped: return "intentional-receipt-drop";
+    case BoardWorkerPhase::returnedEvent: return "returned-event";
+    }
+    return "unknown";
+}
+
 int exerciseBoard(const QStringList& args, std::atomic_bool& start, const DeliveryQueue::Archive& archive,
-                  workbox::prototype::DeliveryTrialObserver observer = {}, QJsonArray* clicks = nullptr)
+                  workbox::prototype::DeliveryTrialObserver observer = {}, QJsonArray* clicks = nullptr,
+                  const BoardWorkerPhases* workerPhases = nullptr)
 {
     using workbox::prototype::DeliveryTrialWake;
     const auto mode = qgetenv("WORKBOX_CPP_DELIVERY_WAKE_TRIAL");
@@ -526,8 +553,31 @@ int exerciseBoard(const QStringList& args, std::atomic_bool& start, const Delive
     window->show();
     if (QGuiApplication::platformName() == "windows" && !QTest::qWaitForWindowExposed(window.get())) return 29;
     const auto failed = card(ready, 2);
-    if (!card(done, 1).isValid() || !card(done, 3).isValid() || !failed.isValid() || card(done, 2).isValid())
+    if (!card(done, 1).isValid() || !card(done, 3).isValid() || !failed.isValid() || card(done, 2).isValid()) {
+        // Reach the original failure first, with the original clock and assertions.
+        if (workerPhases) {
+            std::cerr << "fallback failure witness: done1=" << card(done, 1).isValid()
+                      << " done3=" << card(done, 3).isValid() << " ready2=" << failed.isValid()
+                      << " done2=" << card(done, 2).isValid() << " ready1=" << card(ready, 1).isValid()
+                      << " ready3=" << card(ready, 3).isValid() << " pendingCleared=" << pendingCleared()
+                      << " deadlineExpired=" << (std::chrono::steady_clock::now() >= deadline);
+            const QRegularExpression counters(QStringLiteral(
+                "^后台交付：处理中 ([0-9]+)，已核对 ([0-9]+)，失败 ([0-9]+)，待核对 ([0-9]+)。$"));
+            const auto summary=counters.match(notice->text());
+            if (summary.hasMatch())
+                std::cerr << " pending=" << summary.captured(1).toULongLong()
+                          << " verified=" << summary.captured(2).toULongLong()
+                          << " failed=" << summary.captured(3).toULongLong()
+                          << " review=" << summary.captured(4).toULongLong();
+            else
+                std::cerr << " counters=not-background-summary";
+            for (std::size_t i=0;i<workerPhases->size();++i)
+                std::cerr << " project" << i+1 << "_worker=" << boardWorkerPhaseName(
+                    (*workerPhases)[i].load(std::memory_order_relaxed));
+            std::cerr << '\n';
+        }
         return 17;
+    }
     const workbox::prototype::ProjectStore after(source);
     const auto event = after.currentZipDeliveryEvent(3, *pendingZip, precedingEvent);
     if (!event || after.currentZipDeliveryEvent(3, *pendingZip, *event) ||
@@ -632,19 +682,35 @@ int main(int argc, char** argv)
         return exerciseSupplemental(values,port,zip,event);
     }
     std::atomic_bool start{!ui};
+    const bool witnessFallback = ui && qgetenv("WORKBOX_CPP_DELIVERY_WAKE_TRIAL") == "fallback";
+    BoardWorkerPhases workerPhases{};
     const auto archive = [&](std::int64_t id, std::stop_token stop) -> std::optional<std::int64_t> {
+        const auto mark = [&](BoardWorkerPhase phase) {
+            if (witnessFallback && id >= 1 && id <= 3)
+                workerPhases[static_cast<std::size_t>(id-1)].store(phase,std::memory_order_relaxed);
+        };
+        mark(BoardWorkerPhase::waitingGate);
         while (!start.load() && !stop.stop_requested()) std::this_thread::sleep_for(5ms);
-        if (stop.stop_requested()) return std::nullopt;
+        if (stop.stop_requested()) {
+            mark(BoardWorkerPhase::stoppedBeforeStart);
+            return std::nullopt;
+        }
+        mark(BoardWorkerPhase::starting);
         QProcess process;
         process.setProgram(values[1]);
         process.setArguments({values[2], QStringLiteral("--worker"), values[3], values[4],
                               QString::number(static_cast<qlonglong>(id))});
         process.setWorkingDirectory(values[3]);
         process.start();
-        if (!process.waitForStarted(3000)) return std::nullopt;
+        if (!process.waitForStarted(3000)) {
+            mark(BoardWorkerPhase::startFailed);
+            return std::nullopt;
+        }
+        mark(BoardWorkerPhase::running);
         const auto deadline = std::chrono::steady_clock::now() + 10s;
         while (process.state() != QProcess::NotRunning) {
             if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) {
+                mark(stop.stop_requested() ? BoardWorkerPhase::stopped : BoardWorkerPhase::timedOut);
                 process.kill();
                 process.waitForFinished(1000);
                 throw DeliveryQueue::ReceiptUnavailable{};
@@ -652,16 +718,26 @@ int main(int argc, char** argv)
             process.waitForFinished(40);
         }
         if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+            mark(BoardWorkerPhase::processFailed);
             std::cerr << process.readAllStandardError().constData();
             throw DeliveryQueue::ReceiptUnavailable{};
         }
         const auto receipt = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
-        if (receipt.value(QStringLiteral("project")).toInteger() != id)
+        if (receipt.value(QStringLiteral("project")).toInteger() != id) {
+            mark(BoardWorkerPhase::receiptInvalid);
             throw DeliveryQueue::ReceiptUnavailable{};
-        if (receipt.value(QStringLiteral("event")).isNull()) return std::nullopt;
+        }
+        if (receipt.value(QStringLiteral("event")).isNull()) {
+            mark(BoardWorkerPhase::noEvent);
+            return std::nullopt;
+        }
         const auto event = receipt.value(QStringLiteral("event")).toInteger();
         // The test drops project 3's valid receipt after the actual worker commit.
-        if (event <= 0 || id == 3) throw DeliveryQueue::ReceiptUnavailable{};
+        if (event <= 0 || id == 3) {
+            mark(event <= 0 ? BoardWorkerPhase::receiptInvalid : BoardWorkerPhase::intentionallyDropped);
+            throw DeliveryQueue::ReceiptUnavailable{};
+        }
+        mark(BoardWorkerPhase::returnedEvent);
         return event;
     };
     if (logged) {
@@ -685,7 +761,7 @@ int main(int argc, char** argv)
     if (ui && (proofTrial == "verified" || proofTrial == "mismatch" || proofTrial == "deferred"))
         return exercisePerItemProof(values, start, archive, proofTrial);
     if (ui)
-        return exerciseBoard(values, start, archive);
+        return exerciseBoard(values, start, archive, {}, nullptr, witnessFallback ? &workerPhases : nullptr);
     DeliveryQueue queue(archive);
     using E = DeliveryQueue::Enqueue;
     using O = DeliveryQueue::Outcome;

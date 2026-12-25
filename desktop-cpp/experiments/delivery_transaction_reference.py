@@ -158,6 +158,34 @@ def exercise(executable: Path, *, ui: bool = False, diagnostic: bool = False) ->
             arguments.append("--ui")
         completed=subprocess.run(arguments,
                                  capture_output=True,text=True,timeout=40,env=env)
+        if (completed.returncode==17 and ui and not diagnostic
+                and env.get("WORKBOX_CPP_DELIVERY_WAKE_TRIAL")=="fallback"):
+            # Diagnose only the real failed anonymous case, after child exit;
+            # never turn missing/failed diagnostics or a nonzero exit into a pass.
+            try:
+                with closing(sqlite3.connect((root/"fixture.sqlite3").as_uri()+"?mode=ro", uri=True)) as conn:
+                    with closing(conn.execute("""
+                        SELECT p.id, p.status='待交付', p.status='已交付', p.delivered_zip_id IS NOT NULL,
+                          (SELECT count(*) FROM delivery_events e WHERE e.project_id=p.id AND e.kind='manual-zip'),
+                          (SELECT count(*) FROM original_site_deliveries s WHERE s.project_id=p.id AND s.status='pending')
+                        FROM projects p WHERE p.id IN (1,2,3) ORDER BY p.id
+                    """)) as cursor:
+                        rows=cursor.fetchall()
+                after={p:sha256(p.read_bytes()).digest() for p in root.glob("*.zip")}
+                source_hashes={}
+                for pid in (1,2,3):
+                    path=root/f"input-{pid}.zip"
+                    source_hashes[str(pid)]={
+                        "before":before[path].hex() if path in before else None,
+                        "after":after[path].hex() if path in after else None}
+                print("fallback fixture readback:", json.dumps({
+                    "fields":["anonymous_id","ready","delivered","has_delivered_zip","manual_zip_events","site_pending"],
+                    "rows":rows, "fixture_file_sha256":sha256((root/"fixture.sqlite3").read_bytes()).hexdigest(),
+                    "source_zip_sha256":source_hashes,"source_zip_bytes_unchanged":before==after
+                }), file=sys.stderr, flush=True)
+            except (sqlite3.Error,OSError) as exc:
+                print("fallback fixture readback unavailable:",type(exc).__name__,
+                      getattr(exc,"sqlite_errorcode",None),file=sys.stderr,flush=True)
         assert completed.returncode==0, (completed.returncode, completed.stdout, completed.stderr)
         proof_trial = env.get("WORKBOX_CPP_DELIVERY_PROOF_TRIAL") if ui and not diagnostic else None
         if proof_trial in ("verified", "mismatch", "deferred", "inline-id"):
