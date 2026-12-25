@@ -402,6 +402,17 @@ if(BUILD_TESTING)
     add_test(NAME cpp_project_store_intake_projection
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_store_intake_fixture.py"
                 "$<TARGET_FILE:project_store_intake_projection_test>")
+    add_executable(project_intake_round_storage_class_test tests/project_intake_round_storage_class_test.cpp)
+    target_link_libraries(project_intake_round_storage_class_test PRIVATE workbox_project_store)
+    if(WIN32)
+        target_link_libraries(project_intake_round_storage_class_test PRIVATE winsqlite3)
+    else()
+        target_link_libraries(project_intake_round_storage_class_test PRIVATE SQLite::SQLite3)
+    endif()
+    add_test(NAME cpp_project_intake_round_storage_class
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_project_intake_round_storage_class.py"
+                "$<TARGET_FILE:project_intake_round_storage_class_test>")
+    set_tests_properties(cpp_project_intake_round_storage_class PROPERTIES TIMEOUT 90)
     if(WORKBOX_CPP_XLSX_EXPORT_TRIAL)
         add_executable(project_table_export_test tests/project_table_export_test.cpp)
         target_link_libraries(project_table_export_test PRIVATE workbox_project_store)

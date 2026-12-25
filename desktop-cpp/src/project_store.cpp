@@ -1617,13 +1617,19 @@ std::optional<IntakeReviewProjection> exactIntakeReviewOn(
             const auto id=query.integer(0);
             if (id <= lastId) return std::nullopt; // duplicate active view row, or invalid id
             lastId=id;
-            if (query.integer(7)!=1 || query.text(2)!=current.account) continue;
+            if (query.text(2)!=current.account) continue;
             const auto entry=packet.find(query.text(3));
             if (entry==packet.end() || entry->second->title!=query.text(4) ||
                 entry->second->revision!=query.text(5)) continue;
-            const IntakeReviewId visible{id,query.integer(6)};
+            // Only the matched current identity may affect this decision.
+            // SQLite integer affinity and CHECK do not guarantee storage class.
+            if(query.columnType(6)!=SQLITE_INTEGER||query.columnType(8)!=SQLITE_INTEGER)
+                return std::nullopt;
+            const auto localRound=query.integer(6);
             const auto remoteRound=query.integer(8);
-            if(remoteRound<1)return std::nullopt;
+            if(localRound<1||remoteRound<1)return std::nullopt;
+            if(query.integer(7)!=1)continue;
+            const IntakeReviewId visible{id,localRound};
             out.visible.push_back(visible);
             out.bindings.push_back({visible,std::string(query.text(2)),std::string(query.text(3)),
                                     std::string(query.text(4)),std::string(query.text(5)),remoteRound});
@@ -1720,9 +1726,13 @@ bool filePacketMatches(sqlite3* db,const SiteBoardScope& current,
         const auto task=rows.text(2);const auto found=packet.find(task);
         if(found==packet.end())return false;
         const auto& b=*found->second;
+        if(rows.columnType(5)!=SQLITE_INTEGER||rows.columnType(6)!=SQLITE_INTEGER)return false;
+        const auto localRound=rows.integer(5);
+        const auto remoteRound=rows.integer(6);
+        if(localRound<1||remoteRound<1)return false;
         if(b.id.projectId!=rows.integer(0)||b.account!=rows.text(1)||
            b.title!=rows.text(3)||b.revision!=rows.text(4)||
-           b.id.localReworkRound!=rows.integer(5)||b.remoteRound!=rows.integer(6))return false;
+           b.id.localReworkRound!=localRound||b.remoteRound!=remoteRound)return false;
         ++count;packet.erase(found);
     }
     return count==expected.size()&&packet.empty();
