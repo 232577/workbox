@@ -1,0 +1,172 @@
+--- a/tests/team_delivery/test_live_site_gateway.py
++++ b/tests/team_delivery/test_live_site_gateway.py
+@@ -196,6 +196,8 @@
+ 
+         def do_GET(self):
+             requests.append(('GET', self.path))
++            if observe := backend.get('trace'):
++                observe('http-get', path=self.path)
+             if self.path == '/':
+                 content_type = 'text/html; charset=utf-8'
+                 body = _ANONYMOUS_PAGE.encode('utf-8')
+@@ -250,11 +252,13 @@
+ 
+ 
+ def test_desktop_timer_updates_own_tasks_without_manual_refresh(anonymous_site, tmp_path, monkeypatch):
++    from collections import deque
+     from concurrent.futures import Future
++    from threading import Lock, get_ident
+     from time import monotonic, sleep
+     from types import SimpleNamespace
+ 
+-    from PySide6.QtCore import Qt
++    from PySide6.QtCore import QEvent, QObject, Qt
+     from PySide6.QtWidgets import QApplication
+ 
+     from workbox.team_delivery.application import IntakeController
+@@ -281,6 +285,87 @@
+         window, address, tmp_path, tmp_path / 'journal.sqlite', settings=tmp_path / 'settings.json',
+         gateway=legacy_gateway)
+     signed_in = Future()
++    own_view_ready = Future()
++    trace_start = monotonic()
++    trace = deque(maxlen=240)
++    trace_lock = Lock()
++
++    def observe(event, **fields):
++        # Only anonymous fixture IDs, command names, state bits and monotonic
++        # elapsed time. No browser/session credentials or environment dumps.
++        with trace_lock:
++            trace.append((round((monotonic() - trace_start) * 1000, 3), get_ident(), event, fields))
++
++    def trace_copy():
++        with trace_lock:
++            return list(trace)
++
++    backend['trace'] = observe
++
++    def gui_state():
++        last = controller._last_refresh_started
++        remainder = getattr(controller, '_periodic_remainder', None)
++        return dict(busy=controller._busy, polling=controller._polling,
++                    on_idle=controller._poll_on_idle,
++                    periodic_on_idle=getattr(controller, '_periodic_poll_on_idle', None),
++                    since_admission_ms=round((monotonic() - last) * 1000, 3) if last != float('-inf') else None,
++                    login_check=bool(controller._login_check_until),
++                    thread_alive=controller._thread.is_alive(), queued=controller._commands.qsize(),
++                    timer_interval=controller._timer.interval(), timer_remaining=controller._timer.remainingTime(),
++                    remainder_remaining=remainder.remainingTime() if remainder is not None else None)
++
++    def displayed_ids():
++        return [window._tasks.item(row, 1).text() for row in range(window._tasks.rowCount())]
++
++    # Observe normal timer delivery immediately before and after the existing
++    # slot; do not replace the Qt timer, clock, admission, or browser.
++    class TimerTrace(QObject):
++        def eventFilter(self, watched, event):
++            if event.type() == QEvent.Type.Timer:
++                observe('timer-before', timer='periodic' if watched is controller._timer else 'remainder', **gui_state())
++            return False
++
++    timer_trace = TimerTrace(controller)
++    controller._timer.installEventFilter(timer_trace)
++    controller._timer.timeout.connect(lambda: observe('timer-after', timer='periodic', **gui_state()))
++    if remainder := getattr(controller, '_periodic_remainder', None):
++        remainder.installEventFilter(timer_trace)
++        remainder.timeout.connect(lambda: observe('timer-after', timer='remainder', **gui_state()))
++    window.shown.connect(lambda: observe('window-shown', **gui_state()))
++    def app_state_observer(state):
++        observe('app-state', state=str(state), **gui_state())
++    app.applicationStateChanged.connect(app_state_observer)
++    controller.snapshot_changed.connect(lambda _snapshot: observe('ui-snapshot', ids=displayed_ids(), **gui_state()))
++    controller._worker.snapshot_ready.connect(lambda snap: observe('worker-snapshot', ids=[t.id for t in snap.tasks]),
++                                              Qt.ConnectionType.DirectConnection)
++    controller._worker.read_deferred.connect(lambda _account, message: observe('worker-deferred', notice=message),
++                                              Qt.ConnectionType.DirectConnection)
++    controller._worker.read_failed.connect(lambda message: observe('worker-failure', notice=message),
++                                            Qt.ConnectionType.DirectConnection)
++    controller._worker.poll_finished.connect(lambda: observe('worker-poll-finished'), Qt.ConnectionType.DirectConnection)
++
++    original_put = controller._commands.put
++
++    def traced_put(command, *args, **kwargs):
++        if command is None:
++            return original_put(command, *args, **kwargs)
++        action, action_args = command
++        name = action.__name__
++        observe('command-enqueue', command=name, automatic=(action_args == (True,) if name == 'refresh' else None))
++
++        def traced_action(*values):
++            observe('command-begin', command=name)
++            try:
++                return action(*values)
++            except BaseException as error:
++                observe('command-exception', command=name, error=type(error).__name__)
++                raise
++            finally:
++                observe('command-end', command=name)
++
++        return original_put((traced_action, action_args), *args, **kwargs)
++
++    monkeypatch.setattr(controller._commands, 'put', traced_put)
+ 
+     def sign_in():
+         try:
+@@ -291,23 +376,34 @@
+             gateway._page.evaluate("refreshMode = 'backend'")
+             signed_in.set_result(gateway.current_account())
+         except Exception as error:
++            observe('signin-exception', error=type(error).__name__)
+             signed_in.set_exception(error)
+ 
+     def open_own_view():
+-        browser_page = controller._worker._gateway._page
+-        browser_page.get_by_role('button', name='材料清单', exact=True).click()
+-        browser_page.locator('#matMine').check()
++        try:
++            browser_page = controller._worker._gateway._page
++            browser_page.get_by_role('button', name='材料清单', exact=True).click()
++            observe('materials-navigation-complete')
++            browser_page.locator('#matMine').check()
++            seen = browser_page.evaluate("""() => ({visible: !document.querySelector('#matPane').hidden,
++                        checked: document.querySelector('#matMine').checked, refreshes: refreshCount})""")
++            own_view_ready.set_result(seen)
++            observe('mined-view-ready', **seen)
++        except Exception as error:
++            own_view_ready.set_exception(error)
++            observe('mined-view-exception', error=type(error).__name__)
++            raise
+ 
+     def wait_for(check, seconds, operation):
++        observe('wait-begin', operation=operation, seconds=seconds, **gui_state())
+         deadline = monotonic() + seconds
+         while not check() and monotonic() < deadline:
+             app.processEvents()
+             # Browser commands and the anonymous HTTP server run on Python threads.
+             sleep(0.01)
+-        assert check(), (operation, app.applicationState(), window._sync_notice.text(), displayed_ids(), requests)
+-
+-    def displayed_ids():
+-        return [window._tasks.item(row, 1).text() for row in range(window._tasks.rowCount())]
++        ok = check()
++        observe('wait-end', operation=operation, ok=ok, ids=displayed_ids(), own_view_done=own_view_ready.done(), **gui_state())
++        assert ok, (operation, app.applicationState(), window._sync_notice.text(), displayed_ids(), requests, trace_copy())
+ 
+     controller._commands.put((sign_in, ()))
+     controller.start()
+@@ -338,8 +434,13 @@
+         assert requests.count(('GET', '/fixture-tasks')) == 2
+         assert not any(method == 'POST' for method, _ in requests)
+     finally:
+-        controller.stop()
+-        window.close()
++        try:
++            controller.stop()
++            window.close()
++        finally:
++            app.applicationStateChanged.disconnect(app_state_observer)
++            backend.pop('trace', None)
++            print('ANONYMOUS_SYNC_TRACE', trace_copy(), flush=True)
+     assert not controller._thread.is_alive()
+     assert controller._worker._gateway._page is None
+     assert legacy_gateway._playwright is None

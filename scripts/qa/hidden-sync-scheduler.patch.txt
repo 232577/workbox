@@ -1,0 +1,273 @@
+--- a/workbox/team_delivery/application.py
++++ b/workbox/team_delivery/application.py
+@@ -2,6 +2,7 @@
+ 
+ from dataclasses import dataclass
+ import logging
++from math import ceil
+ from pathlib import Path
+ from queue import Queue
+ from threading import Thread
+@@ -507,6 +508,7 @@
+         self._busy = False
+         self._polling = False
+         self._poll_on_idle = False
++        self._periodic_poll_on_idle = False
+         self._last_refresh_started = float('-inf')
+         self._login_check_until = 0.0
+         self._waiting_workbox = False
+@@ -572,6 +574,13 @@
+         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+         self._timer.setInterval(_LIVE_REFRESH_MS)
+         self._timer.timeout.connect(self._poll)
++        # Qt's periodic timer and the monotonic admission clock can differ at
++        # the millisecond boundary. Wake at the remainder, without lowering
++        # the actual refresh interval or changing the login-check cadence.
++        self._periodic_remainder = QTimer(self)
++        self._periodic_remainder.setTimerType(Qt.TimerType.PreciseTimer)
++        self._periodic_remainder.setSingleShot(True)
++        self._periodic_remainder.timeout.connect(self._poll)
+ 
+     def start(self) -> None:
+         self._thread.start()
+@@ -625,6 +634,8 @@
+ 
+     def stop(self) -> None:
+         self._timer.stop()
++        self._periodic_remainder.stop()
++        self._periodic_poll_on_idle = self._poll_on_idle = False
+         self._personal_sync_account = None
+         self._personal_sync_uses_binding = False
+         self._personal_workspace = False
+@@ -791,12 +802,16 @@
+             return
+         if self._busy or self._polling:
+             self._poll_on_idle |= immediate
++            if not immediate and not self._login_check_until:
++                self._periodic_poll_on_idle = True
+             return
+         now = monotonic()
+         if self._login_check_until and now >= self._login_check_until:
+             self._finish_login_check()
+         gap = _MIN_REFRESH_GAP if immediate else _LIVE_REFRESH_MS / 1000
+         if now - self._last_refresh_started >= gap:
++            self._periodic_remainder.stop()
++            self._periodic_poll_on_idle = False
+             self._last_refresh_started = now
+             self._polling = True
+             self._commands.put((self._worker.refresh, (True,)))
+@@ -805,6 +820,9 @@
+         elif self._login_check_until:
+             self._polling = True
+             self._commands.put((self._worker.check_login, ()))
++        elif not immediate:
++            remaining = gap - (now - self._last_refresh_started)
++            self._periodic_remainder.start(max(1, ceil(remaining * 1000)))
+ 
+     @Slot()
+     def _poll_finished(self) -> None:
+@@ -815,6 +833,9 @@
+         if self._poll_on_idle and not (self._busy or self._polling):
+             self._poll_on_idle = False
+             self._poll(immediate=True)
++        if self._periodic_poll_on_idle and not (self._busy or self._polling):
++            self._periodic_poll_on_idle = False
++            self._poll()
+ 
+     def _finish_login_check(self) -> None:
+         if self._login_check_until:
+@@ -828,6 +849,8 @@
+             self._saved_login_expected = None
+             self._saved_login_ready = False
+             if self._snapshot.account is None:
++                self._periodic_remainder.stop()
++                self._periodic_poll_on_idle = False
+                 self._login_check_until = monotonic() + 120
+                 self._timer.setInterval(_LOGIN_CHECK_MS)
+             self._commands.put((self._worker.open_login, ()))
+--- /dev/null
++++ b/tests/team_delivery/test_periodic_deadline.py
+@@ -0,0 +1,183 @@
++"""Deterministic scheduler boundary regression: actual Qt timer/thread/queue/UI; fake read-only gateway and clock, no browser or network."""
++from threading import Event
++from time import monotonic,sleep
++from PySide6.QtWidgets import QApplication
++from PySide6.QtCore import Qt
++import pytest
++from workbox.team_delivery import application
++from workbox.team_delivery.contracts import Account,Snapshot,Task,Stage,RefreshDeferred
++from workbox.team_delivery.desktop import DesktopWindow
++
++class Gateway:
++    def __init__(self):
++        self.actor=Account('anonymous','匿名材料甲','material','anon-session','anon-a')
++        self.mine=False
++        self.rows=('301','302')
++        self.calls=[]
++        self.closed=False
++        self.entered=None
++        self.release=None
++    def current_account(self):return self.actor
++    def poll_snapshot(self):
++        self.calls.append(('poll',self.mine,self.rows))
++        actor=self.actor
++        if actor is None:return Snapshot(None)
++        if not self.mine:raise RefreshDeferred('本人视图：请勾选“只看我的”')
++        rows=self.rows
++        if self.entered is not None:
++            enter,release=self.entered,self.release;self.entered=self.release=None
++            enter.set();assert release.wait(3),'anonymous held poll not released'
++        return Snapshot(actor,tuple(Task(i,'匿名项目'+i,actor.id,Stage.READY,'r'+i) for i in rows))
++    def refresh_snapshot(self):raise AssertionError('manual refresh not allowed in automatic test')
++    def close(self):self.closed=True
++
++def pump(app,condition,limit=1.0):
++    deadline=monotonic()+limit
++    while not condition() and monotonic()<deadline:
++        app.processEvents();sleep(.001)
++    app.processEvents()
++    return condition()
++
++def displayed(window):return [window._tasks.item(i,1).text() for i in range(window._tasks.rowCount())]
++
++@pytest.fixture
++def lab(tmp_path,monkeypatch):
++    app=QApplication.instance() or QApplication([]);app.setQuitOnLastWindowClosed(False)
++    clock=[0.0];monkeypatch.setattr(application,'monotonic',lambda:clock[0])
++    window=DesktopWindow();g=Gateway()
++    controller=application.IntakeController(window,'http://127.0.0.1:1',tmp_path,tmp_path/'journal.sqlite',settings=tmp_path/'settings.json',gateway=g)
++    controller.start();window.show();window.activateWindow()
++    try:
++        yield app,window,g,controller,clock
++    finally:
++        if g.release is not None:g.release.set()
++        controller.stop();window.close();window.deleteLater();app.processEvents()
++        assert not controller._thread.is_alive() and g.closed
++
++def enter_mine(app,g,c):
++    ready=Event()
++    def own():g.mine=True;ready.set()
++    c._commands.put((own,()))
++    assert pump(app,ready.is_set)
++
++def test_first_regular_tick_just_short_of_elapsed_deadline_does_not_lose_cycle(lab):
++    app,window,g,c,clock=lab
++    assert pump(app,lambda:'只看我的' in window._sync_notice.text() and not c._polling)
++    assert displayed(window)==[] and len(g.calls)==1
++    enter_mine(app,g,c)
++    clock[0]=14.999
++    c._timer.timeout.emit()
++    # Do not permit an early network read; the exact remainder must wake it by itself.
++    assert len(g.calls)==1 and not c._polling and c._timer.interval()==15_000
++    clock[0]=15.001
++    assert pump(app,lambda:displayed(window)==['301','302'] and not c._polling), (g.calls,displayed(window))
++    assert len(g.calls)==2
++    assert c._timer.interval()==15_000
++
++@pytest.mark.parametrize('busy_kind',['manual-command','automatic-poll'])
++def test_hidden_regular_tick_while_worker_occupied_is_not_lost(lab,busy_kind):
++    app,window,g,c,clock=lab
++    assert pump(app,lambda:'只看我的' in window._sync_notice.text() and not c._polling)
++    enter_mine(app,g,c)
++    clock[0]=15.0;c._timer.timeout.emit()
++    assert pump(app,lambda:displayed(window)==['301','302'] and not c._polling)
++    window.hide()
++    entered=Event();release=Event()
++    try:
++        if busy_kind=='manual-command':
++            assert c._admit()
++            def command():
++                entered.set()
++                try:assert release.wait(3)
++                finally:c._worker.idle.emit()
++            c._commands.put((command,()))
++        else:
++            # Begin a real queued passive refresh at the due deadline and hold its response.
++            g.entered,g.release=entered,release
++            clock[0]=30.0;c._timer.timeout.emit()
++        assert pump(app,entered.is_set)
++        before=len(g.calls)
++        g.rows=('303',)
++        clock[0]=30.0 if busy_kind=='manual-command' else 45.0
++        c._timer.timeout.emit();c._timer.timeout.emit()
++        assert len(g.calls)==before and displayed(window)==['301','302']
++        release.set()
++        assert pump(app,lambda:displayed(window)==['303'] and not c._polling and not c._busy), (busy_kind,g.calls,displayed(window))
++        assert len(g.calls)==before+1 and c._timer.interval()==15_000
++    finally:
++        release.set()
++
++def test_immediate_refresh_satisfies_an_armed_periodic_remainder_without_double_poll(lab):
++    app,window,g,c,clock=lab
++    assert pump(app,lambda:'只看我的' in window._sync_notice.text() and not c._polling)
++    enter_mine(app,g,c)
++    clock[0]=14.950;c._timer.timeout.emit();assert len(g.calls)==1
++    c._page_shown()
++    assert pump(app,lambda:displayed(window)==['301','302'] and not c._polling)
++    clock[0]=15.100
++    deadline=monotonic()+.10
++    assert pump(app,lambda:monotonic()>=deadline)
++    assert len(g.calls)==2 and c._timer.interval()==15_000
++
++@pytest.mark.parametrize('mode',['logout','switch-account'])
++def test_deferred_periodic_read_uses_current_identity_after_busy_command(lab,mode):
++    app,window,g,c,clock=lab
++    assert pump(app,lambda:'只看我的' in window._sync_notice.text() and not c._polling)
++    enter_mine(app,g,c)
++    clock[0]=15.0;c._timer.timeout.emit()
++    assert pump(app,lambda:displayed(window)==['301','302'] and not c._polling)
++    c.enable_personal_workspace()
++    assert c.current_personal_snapshot().account==g.actor
++    window.hide();entered=Event();release=Event()
++    actor=None if mode=='logout' else Account('anonymous-b','匿名材料乙','material','anon-session-b','anon-b')
++    try:
++        assert c._admit()
++        def change_identity():
++            entered.set()
++            try:
++                assert release.wait(3)
++                g.actor=actor;g.rows=() if actor is None else ('303',)
++            finally:c._worker.idle.emit()
++        c._commands.put((change_identity,()))
++        assert pump(app,entered.is_set)
++        clock[0]=30.;c._timer.timeout.emit();c._timer.timeout.emit()
++        release.set()
++        expected=[] if actor is None else ['303']
++        assert pump(app,lambda:c._snapshot.account==actor and displayed(window)==expected and not c._polling and not c._busy), (mode,g.calls,displayed(window))
++        assert len(g.calls)==3
++        current=c.current_personal_snapshot()
++        if actor is None:assert current is None
++        else:assert current.account==actor and all(task.owner_id==actor.id for task in current.tasks)
++    finally:release.set()
++
++def test_stop_cancels_armed_remainder_without_late_read(lab):
++    app,window,g,c,clock=lab
++    assert pump(app,lambda:'只看我的' in window._sync_notice.text() and not c._polling)
++    enter_mine(app,g,c)
++    clock[0]=14.950;c._timer.timeout.emit()
++    assert len(g.calls)==1 and not c._polling
++    c.stop();clock[0]=15.100
++    deadline=monotonic()+.12
++    assert pump(app,lambda:monotonic()>=deadline)
++    assert len(g.calls)==1 and g.closed and not c._thread.is_alive()
++
++def test_unmocked_periodic_qt_clock_first_then_hidden_read_within_original_bounds(tmp_path):
++    # Same 18+18 s end-to-end bounds, real timer, no tick injection, no manual
++    # refresh. Read-only fake gateway is intentional: not a browser E2E pass.
++    app=QApplication.instance() or QApplication([]);app.setQuitOnLastWindowClosed(False)
++    window=DesktopWindow();g=Gateway()
++    c=application.IntakeController(window,'http://127.0.0.1:1',tmp_path,tmp_path/'journal.sqlite',settings=tmp_path/'settings.json',gateway=g)
++    try:
++        c.start();window.show();window.activateWindow()
++        assert pump(app,lambda:'只看我的' in window._sync_notice.text() and not c._polling,12)
++        assert displayed(window)==[] and len(g.calls)==1
++        start=monotonic();enter_mine(app,g,c)
++        assert pump(app,lambda:displayed(window)==['301','302'],max(0,18-(monotonic()-start))), (g.calls,displayed(window))
++        window.hide();g.rows=('303',);hidden_start=monotonic()
++        assert displayed(window)==['301','302']
++        assert pump(app,lambda:displayed(window)==['303'],max(0,18-(monotonic()-hidden_start))), (g.calls,displayed(window))
++        assert len(g.calls)==3 and sum(call[1] for call in g.calls)==2 and c._timer.interval()==15_000
++        print('ANONYMOUS_QT_DEADLINES',round(hidden_start-start,3),round(monotonic()-hidden_start,3),g.calls)
++    finally:
++        c.stop();window.close();window.deleteLater();app.processEvents()
++        assert g.closed and not c._thread.is_alive()

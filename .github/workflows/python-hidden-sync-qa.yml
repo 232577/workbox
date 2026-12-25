@@ -1,0 +1,52 @@
+name: WorkBox hidden sync deadline QA (Windows)
+
+on:
+  push:
+    branches: [qa/python-hidden-sync-20261225-5c4e289]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hidden-sync-qa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  exact-source-qa:
+    if: github.repository == '232577/workbox' && github.event_name == 'push' && github.ref == 'refs/heads/qa/python-hidden-sync-20261225-5c4e289'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QT_API: pyside6
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11.9'
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - name: Verify exact QA source and dependency lock before install
+        run: python -B -c "import os, runpy; from pathlib import Path; print(runpy.run_path('scripts/qa/hidden_sync_qa.py')['verify_branch'](Path.cwd(), os.environ))"
+      - name: Install exact official locked dependencies
+        run: python -m pip install -r requirements-lock.txt
+      - name: Exact base diagnostic, original candidate browser test, and targeted regression
+        run: python -B scripts/qa/hidden_sync_qa.py
+      - name: Preserve all test and diagnostic evidence, including failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hidden-sync-qa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .local/hidden-sync-qa-proof/*.json
+            .local/hidden-sync-qa-proof/*.xml
+            .local/hidden-sync-qa-proof/*.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
