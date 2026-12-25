@@ -1,0 +1,205 @@
+name: WorkBox H2.1 supplemental Windows fixtures
+
+on:
+  push:
+    branches: [qa/workbox-h21-native-fixtures-v1]
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-fixture:
+    if: github.repository == '232577/workbox' && github.ref == 'refs/heads/qa/workbox-h21-native-fixtures-v1'
+    name: H2.1 exact-source Windows fixture (${{ matrix.leg }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [unc, short]
+    env:
+      WB_LEG: ${{ matrix.leg }}
+      WB_SOURCE: 82caa2cc1739ed915064428741250769e64e6c8f
+      WORKBOX_TEST_LOCAL_UNC: ${{ matrix.leg == 'unc' && '1' || '0' }}
+      QT_QPA_PLATFORM: offscreen
+      QT_API: pyside6
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 82caa2cc1739ed915064428741250769e64e6c8f
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Verify frozen source and install its locked requirements
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -cne $env:WB_SOURCE -or (git status --porcelain)) {
+            throw 'Expected unmodified exact H2.1 source'
+          }
+          if ((git rev-parse HEAD:requirements-lock.txt).Trim() -cne 'd7e86456b55e591117d69e9e3cc6e7d9de8ae1d5') {
+            throw 'H2.1 requirements blob mismatch'
+          }
+          $v = Join-Path $env:RUNNER_TEMP 'wb-locked-venv'
+          if (Test-Path -LiteralPath $v) { throw 'Expected a fresh virtual environment' }
+          python -m venv $v
+          if ($LASTEXITCODE -ne 0) { throw 'Isolated environment creation failed' }
+          $py = Join-Path $v 'Scripts/python.exe'
+          & $py -m pip --isolated install --disable-pip-version-check -r requirements-lock.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency installation failed' }
+          & $py -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'Locked environment consistency failed' }
+          "WB_CASE_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Check native fixture and require every selected case to pass
+        shell: python
+        run: |
+          import ctypes, hashlib, json, os, platform, secrets, subprocess, sys, uuid
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path
+
+          leg = os.environ["WB_LEG"]
+          sha = os.environ["WB_SOURCE"]
+          expected = {
+              "unc": ("test_shared_file_support", [
+                  "test_real_unc_copy_uses_only_isolated_files_and_preserves_metadata[.docx]",
+                  "test_real_unc_copy_uses_only_isolated_files_and_preserves_metadata[.zip]"]),
+              "short": ("test_update_helper", [
+                  "test_full_install_report_accepts_same_temporary_directory_short_name"]),
+          }
+          module, names = expected[leg]
+          out = Path(os.environ["RUNNER_TEMP"]) / "wb-fixture-proof"
+          out.mkdir(exist_ok=False)
+          raw = out.parent / ("wb-raw-" + uuid.uuid4().hex + ".xml")
+          info = {"leg": leg, "source": sha, "workflow_sha": os.environ["GITHUB_SHA"],
+                  "run_id": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                  "python": platform.python_version(), "os_build": platform.version(), "expected": names,
+                  "stage": "identity", "passed": False}
+          def digest(b):
+              return hashlib.sha256(b).hexdigest()
+          def gate(condition, reason):
+              if not condition:
+                  raise RuntimeError(reason)
+          def ntfs_local(drive):
+              root = drive + ":\\"
+              if ctypes.windll.kernel32.GetDriveTypeW(root) != 3:
+                  return False
+              fs = ctypes.create_unicode_buffer(64)
+              return bool(ctypes.windll.kernel32.GetVolumeInformationW(
+                  root, None, 0, None, None, None, fs, len(fs))) and fs.value.upper() == "NTFS"
+          def short_name(path):
+              buffer = ctypes.create_unicode_buffer(32768)
+              n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+              return Path(buffer.value) if 0 < n < len(buffer) else None
+          def new_parent(drive):
+              p = Path(drive + ":/") / ("WorkBox Supplemental Fixture " + uuid.uuid4().hex)
+              p.mkdir(exist_ok=False)
+              return p
+          def verify_xml(src, out_junit, module, names):
+              parsed = ET.parse(src).getroot()
+              gate(parsed.tag in ("testsuites", "testsuite"), "unexpected JUnit root")
+              cases = list(parsed.iter("testcase"))
+              wanted = Counter(("tests." + module, n) for n in names)
+              actual = Counter((c.get("classname"), c.get("name")) for c in cases)
+              gate(actual == wanted, "unexpected, missing or duplicate testcase identity")
+              suites = list(parsed.iter("testsuite"))
+              gate(len(suites) == 1, "unexpected JUnit suite count")
+              suite = suites[0]
+              stats = {k: int(suite.attrib[k]) for k in ("tests", "failures", "errors", "skipped")}
+              gate(stats["tests"] == len(names), "unexpected JUnit total")
+              clean = ET.Element("testsuite", {"name": "WorkBox supplemental " + leg,
+                          **{k: str(v) for k,v in stats.items()}})
+              status = {}
+              for case in cases:
+                  q = ET.SubElement(clean, "testcase", {"classname":case.get("classname"), "name":case.get("name")})
+                  bad = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
+                  for tag in bad:
+                      ET.SubElement(q, tag, {"message":"See stage and counts in receipt; raw paths/messages omitted"})
+                  status[case.get("name")] = bad or ["passed"]
+              ET.ElementTree(clean).write(out_junit, encoding="utf-8", xml_declaration=True)
+              return stats, status
+          try:
+              git = lambda *args: subprocess.check_output(["git", *args]).strip().decode("ascii")
+              gate(os.name == "nt" and sys.version_info[:2] == (3, 11), "expected Windows and Python 3.11")
+              gate(git("rev-parse", "HEAD") == sha and not git("status", "--porcelain"),
+                   "source identity or clean worktree failed")
+              info["source_tree"] = git("rev-parse", "HEAD^{tree}")
+              gate(info["source_tree"] == "88473d07da71943f5e66850b89c04649943cba06", "H2.1 tree mismatch")
+              for path, blob in (
+                  ("tests/test_shared_file_support.py", "a10176050f8d439c5770e590e3c5b133937d7015"),
+                  ("tests/test_update_helper.py", "1be3f38a5a23057c6c1af510245d077514166396"),
+              ):
+                  gate(git("rev-parse", "HEAD:" + path) == blob, "original fixture test changed")
+              info["requirements_sha256"] = digest(subprocess.check_output(["git","show","HEAD:requirements-lock.txt"]))
+              gate(info["requirements_sha256"] == "cf34e294b3d03728fc0473b969d8eda4f91d4c2d06cc7d4260d0de9ad185ad85",
+                   "H2.1 lock mismatch")
+              info["stage"] = "filesystem-preflight"
+              if leg == "unc":
+                  gate(ntfs_local("D"), "D: is not an actual fixed NTFS volume")
+                  root = new_parent("D")
+                  probe = root / "synthetic-marker.bin"
+                  data, stream = secrets.token_bytes(24), b"WorkBox anonymous stream"
+                  probe.write_bytes(data)
+                  Path(str(probe) + ":WorkBoxFixture").write_bytes(stream)
+                  unc = Path("//localhost/D$/") / root.name / probe.name
+                  gate(unc.read_bytes() == data and Path(str(unc) + ":WorkBoxFixture").read_bytes() == stream,
+                       "existing loopback D$ could not read the same marker and ADS")
+                  info["preflight"] = "fixed D: NTFS; existing loopback administrative share; same marker+ADS read"
+              else:
+                  root = None
+                  for drive in ("C", "D"):
+                      if not ntfs_local(drive):
+                          continue
+                      try:
+                          trial = new_parent(drive)
+                          aliased = short_name(trial)
+                          if aliased and aliased != trial and os.path.samefile(trial, aliased):
+                              root = trial
+                              info["preflight"] = "real short alias on a newly created NTFS fixture ancestor"
+                              info["fixture_drive"] = drive
+                              break
+                      except OSError:
+                          continue
+                  gate(root is not None, "no actual distinct 8.3 ancestor on disposable C:/D: NTFS volumes")
+              base = root / "pytest-run"
+              gate(not base.exists(), "basetemp must be new")
+              info["stage"] = "pytest"
+              nodeids = ["tests/" + module + ".py::" + n for n in names]
+              run = subprocess.run([os.environ["WB_CASE_PYTHON"], "-m", "pytest", "-q", "-rs", "--tb=short",
+                                    "--basetemp", str(base), "--junitxml", str(raw), *nodeids],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+              info["pytest_exit"] = run.returncode
+              info["pytest_output_sha256"] = digest(run.stdout)
+              info["stage"] = "validate-genuine-results"
+              gate(raw.is_file(), "no pytest JUnit produced")
+              info["raw_junit_sha256"] = digest(raw.read_bytes())
+              stats, status = verify_xml(raw, out / "sanitized-junit.xml", module, names)
+              info["counts"], info["outcomes"] = stats, status
+              gate(run.returncode == 0 and not any(stats[k] for k in ("failures","errors","skipped"))
+                   and all(v == ["passed"] for v in status.values()), "not every required pytest case passed")
+              info["stage"], info["passed"] = "finished", True
+          except RuntimeError as exc:
+              # Only gate() above raises RuntimeError with fixed diagnostic text.
+              info["diagnostic"] = str(exc)
+          except Exception as exc:
+              # Never publish arbitrary paths, environment values, raw XML or tracebacks.
+              info["diagnostic"] = type(exc).__name__
+              info["winerror"] = getattr(exc, "winerror", None)
+          finally:
+              (out / "receipt.json").write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
+              print(json.dumps(info, sort_keys=True))
+          if not info["passed"]:
+              sys.exit(1)
+      - name: Keep sanitized fixture receipt only
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: workbox-h21-fixture-${{ matrix.leg }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wb-fixture-proof/
+          if-no-files-found: error
+          retention-days: 14
