@@ -20,20 +20,17 @@ TITLE = {
     "group1": "test: verify #146 post-R2 group1 native 43",
     "final": "test: verify #146 post-R2 optional native XLSX and materials",
     "merge_guard": "test: verify #146 post-B merge graph resource guard",
-    "registered_owner": 'test: verify #146 registered anonymous Windows owner A',
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
     "final": ("0ca657073229ab49bc16d153a030226c1f293cb9", "7a97e66960f7496f8e0217bd1ad7f17b8e3be610"),
     "merge_guard": ("df305f189968f696bb2d13691a9114eaf44961cb", "d818b923d78759449205bd7b6d532a75687badd3"),
-    "registered_owner": ('b707e12b2b8655d45b3e355e914c69ac6c07bdf6', '0122801105dbe5a69f5cb692e11cf987d94f45e6'),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
     "final": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"xlsx-dependencies.json",
               REL+"verify-xlsx-dependencies.py", REL+"official-source-files.tsv", REL+"xlsx-reader-wheel-lock.txt"},
     "merge_guard": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"ctest-expected.json"},
-    "registered_owner": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"ctest-expected.json"},
 }
 GUARD_PREVIOUS_B = {'head': '428b9fd5aeca818e9321db6a5e4ff4622a77b933', 'head_tree': '62b26a24db6dd50971b7b852a146dfa61a7b89e3', 'signed_merge': '4977bb437c1eb0ff4fbca5a8407373a3894aea44', 'signed_merge_tree': '625df955528d087108d40785caac977dee7c2532'}
 GUARD_PRODUCT_TREE = "755607ad15f277cc20c73b6f96fb47d6e9ecdab4"
@@ -42,11 +39,6 @@ GUARD_ACTUAL_BASE = "5c4e2897bcbcc919e767a0b2a877a17052826f89"
 GUARD_EVENT_BASES = ["5c4e2897bcbcc919e767a0b2a877a17052826f89", "c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8"]
 GUARD_CTEST = {"merge_guard_default": ("final_default", 44), "merge_guard_xlsx_on": ("final_xlsx_on", 46), "merge_guard_material_on": ("final_material_on", 46)}
 GUARD_OLD_INVENTORY_SHA256 = "c4412c61541a194565ccc6793e973c69ee78bc5a7c08c5ddbb3e908e918ee666"
-OWNER_PREVIOUS_GUARD = {'head': 'b101025592fe2f93d25b56576441d56a9a59fdf2', 'head_tree': 'c7c44907f01adaa726c1c66d8780946729e56d8a', 'signed_merge': '17cab448b3901e516b27a8982c46d8b4068ce578', 'signed_merge_tree': 'd3c3e0c3acefbb766074c9846b725021ee1ae3b7'}
-OWNER_PRODUCT_TREE = '59b27fc7835b7700297e270f2c68ee90700d7d24'
-OWNER_PRODUCT_PATHS = {'desktop-cpp/CMakeLists.txt': '3de2184cad79b2830595a518df407a780ed45597', 'desktop-cpp/src/main.cpp': 'e2a4148800e91e3a25e06495f55c3881a66361b6', 'desktop-cpp/src/project_store.cpp': 'd1e9789f7d9185c658774183a7a1e1173b55f76f', 'desktop-cpp/src/project_store.hpp': '7ad34faab00cde5e3cc84c607f723e6ed4f3b00d', 'desktop-cpp/src/prototype_window.cpp': 'e1dcbea2313f6d5d29e115e8b9cb3f3e1f6236b1', 'desktop-cpp/src/prototype_window.hpp': '8b314268b529fed8fa04148a6170c4992db992df', 'desktop-cpp/src/registered_workspace_manifest.cpp': 'a3de1eb1c675be605dedb1395fe66c77d37407da', 'desktop-cpp/src/registered_workspace_manifest.hpp': '7d4cfbc757c5bb36d7638fb11f554538ac0b66b1', 'desktop-cpp/src/registered_workspace_win.cpp': 'de35912941b6a3a4b9f2acdd74c59d323e45b539', 'desktop-cpp/src/registered_workspace_win.hpp': 'dc8c9c5e4a8714432fa70dc1cb18db10bbcad2d6', 'desktop-cpp/src/registered_workspace_win_config.hpp.in': '5707dd13bc2df9c1997ae7b7d457bdf961ef46a2', 'desktop-cpp/tests/registered_workspace_manifest_test.cpp': '3fbd924ea969125413315e83967ef4d09ca2f2b9', 'desktop-cpp/tests/registered_workspace_win_window_test.cpp': '0c50f5088d8a8605ddeac30f97ef6a9140aba4ad', 'desktop-cpp/tests/run_registered_workspace_win_entry.py': 'c461445b33f986d574b8605e7b0e59a59cc85695'}
-OWNER_CTEST = {'registered_owner_default': ('merge_guard_default', 44, []), 'registered_owner_xlsx_on': ('merge_guard_xlsx_on', 46, []), 'registered_owner_material_on': ('merge_guard_material_on', 46, []), 'registered_owner_owner_on': ('merge_guard_default', 46, ['cpp_registered_workspace_manifest_contract', 'cpp_registered_workspace_win_owner'])}
-OWNER_OLD_INVENTORY_SHA256 = 'e2001d50526988459a3e0f84be05642bdcc1d11bfaf745046bc1ebb2e30fdbb9'
 QT_SHA = "41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f"
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 SHA64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -105,39 +97,9 @@ def verify_guard_product(repo,cfg):
         need(git(repo,"ls-tree","-z",cfg["product_sha"],"--",path)==
              ("100644 blob "+oid+"\t"+path+"\0").encode("utf-8"),"guard product blob differs: "+path)
 
-def verify_registered_owner_product(repo,cfg):
-    need(cfg.get("previous_guard")==OWNER_PREVIOUS_GUARD and
-         cfg["actual_base"]==GUARD_ACTUAL_BASE and
-         sorted(cfg["allowed_event_bases"])==sorted(GUARD_EVENT_BASES),
-         "registered owner previous actual guard identity differs")
-    need(cfg["product_parent_sha"]==OWNER_PREVIOUS_GUARD["head"] and
-         cfg["product_parent_tree"]==OWNER_PREVIOUS_GUARD["head_tree"] and
-         cfg["product_tree"]==OWNER_PRODUCT_TREE,
-         "registered owner exact previous parent/product tree differs")
-    need(parents(repo,cfg["product_sha"])==[OWNER_PREVIOUS_GUARD["head"]] and
-         g(repo,"rev-parse",cfg["product_sha"]+"^{tree}")==OWNER_PRODUCT_TREE and
-         g(repo,"rev-parse",OWNER_PREVIOUS_GUARD["head"]+"^{tree}")==OWNER_PREVIOUS_GUARD["head_tree"],
-         "registered owner raw product/actual guard parent differs")
-    changed=set(git(repo,"diff","--no-renames","--name-only","-z",
-                    OWNER_PREVIOUS_GUARD["head"],cfg["product_sha"],"--").decode("utf-8").split("\0"))-{""}
-    need(changed==set(OWNER_PRODUCT_PATHS),"registered owner exact fourteen product paths differ")
-    for path,oid in OWNER_PRODUCT_PATHS.items():
-        need(git(repo,"ls-tree","-z",cfg["product_sha"],"--",path)==
-             ("100644 blob "+oid+"\t"+path+"\0").encode("utf-8"),"registered owner product blob differs: "+path)
-
 def expected_names(mode,inventory=None):
     values=json_read(HERE/"ctest-expected.json") if inventory is None else inventory
     expected=values[mode]
-    if mode in OWNER_CTEST:
-        old={k:v for k,v in values.items() if k not in OWNER_CTEST}
-        need(hashlib.sha256(json.dumps(old,sort_keys=True,separators=(",",":")).encode()).hexdigest()==OWNER_OLD_INVENTORY_SHA256,
-             "prior actual guard and historical inventories differ")
-        need(set(values)==set(old)|set(OWNER_CTEST),"missing independent registered owner inventories")
-        prior,count,added=OWNER_CTEST[mode]
-        before=expected_names(prior,old)
-        need(not (set(before)&set(added)) and len(expected)==len(set(expected))==count and
-             set(expected)==set(before)|set(added),"registered owner must retain every prior test and exact new names")
-        return expected
     if mode in GUARD_CTEST:
         baseline_values={k:v for k,v in values.items() if k not in GUARD_CTEST}
         need(hashlib.sha256(json.dumps(baseline_values,sort_keys=True,separators=(",",":")).encode()).hexdigest()==GUARD_OLD_INVENTORY_SHA256,
@@ -156,21 +118,16 @@ def expected_names(mode,inventory=None):
     return expected
 
 def verify_same_default(mode,module,head,merge,env):
-    allowed=(mode in ("final","merge_guard","registered_owner") and module in ("xlsx","material")) or (
-             mode=="registered_owner" and module=="owner")
-    need(allowed and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
+    need(mode in ("final","merge_guard") and module in ("xlsx","material") and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
          env.get("POST_R2_DEFAULT_MERGE")==merge and env.get("POST_R2_DEFAULT_HEAD")==head,
          "same-sha ordinary default job not verified")
     if mode=="merge_guard":
         need(env.get("POST_R2_DEFAULT_MODE")=="merge_guard","same exact guard default 44 mode not verified")
-    if mode=="registered_owner":
-        need(env.get("POST_R2_DEFAULT_MODE")=="registered_owner","same exact registered owner default 44 mode not verified")
 
 def suite_mode(feature,module=None):
     if module is None:
-        return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default","registered_owner":"registered_owner_default"}[feature]
-    need((feature in ("final","merge_guard","registered_owner") and module in ("xlsx","material")) or
-         (feature=="registered_owner" and module=="owner"),"invalid independent opt-in mode")
+        return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default"}[feature]
+    need(feature in ("final","merge_guard") and module in ("xlsx","material"),"invalid independent opt-in mode")
     return feature+"_"+module+"_on"
 
 def plain_directory(path):
@@ -241,9 +198,6 @@ def inspect(kind, module=None):
          g(repo,"rev-parse",cfg["product_parent_sha"]+"^{tree}")==cfg["product_parent_tree"],
          "real product/parent tree mismatch")
     if mode=="merge_guard":verify_guard_product(repo,cfg)
-    if mode=="registered_owner":
-        need(sys.getwindowsversion().build==26100,"expected hosted Windows Server 2025 family")
-        verify_registered_owner_product(repo,cfg)
     changed=set(git(repo,"diff","--no-renames","--name-only","-z",cfg["product_sha"],head,"--").decode("utf-8").split("\0"))-{""}
     need(changed==ALLOWED[mode],"marker changed outside exact test-only path set")
     for path in ALLOWED[mode]:
@@ -315,19 +269,8 @@ def validate_cache(build,repo,qt,python,mode):
         need(vals.get(option,"OFF")=="OFF","unexpected active Fluent switch "+option)
     for x in ("PROFILE_INCLUDE","SPDLOG_INCLUDE"):
         need(not vals.get("WORKBOX_CPP_"+x),"unexpected extra include "+x)
-    for option,enabled in (("XLSX_EXPORT_TRIAL",mode in ("final_xlsx_on","merge_guard_xlsx_on","registered_owner_xlsx_on")),("MATERIAL_CHECK_TRIAL",mode in ("final_material_on","merge_guard_material_on","registered_owner_material_on"))):
+    for option,enabled in (("XLSX_EXPORT_TRIAL",mode in ("final_xlsx_on","merge_guard_xlsx_on")),("MATERIAL_CHECK_TRIAL",mode in ("final_material_on","merge_guard_material_on"))):
         need(vals.get("WORKBOX_CPP_"+option,"OFF")==("ON" if enabled else "OFF"),"wrong actual trial switch "+option)
-    owner_on=mode=="registered_owner_owner_on"
-    need(vals.get("WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA","OFF")==("ON" if owner_on else "OFF"),
-         "wrong registered owner QA switch")
-    qa=vals.get("WORKBOX_CPP_REGISTERED_WIN_QA_ROOT","")
-    if owner_on:
-        qa_path=Path(qa)
-        need(qa_path.is_absolute() and qa_path.parent.resolve(strict=True)==Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
-             and re.fullmatch(r"wb-native-owner-qa-[0-9a-f]{32}",qa_path.name) and not qa_path.exists(),
-             "registered owner fresh root differs")
-    else:
-        need(not qa,"unexpected registered owner root in default/B trial")
     need(same_path(vals.get("Python3_EXECUTABLE") or vals["_Python3_EXECUTABLE"],python),"unexpected CTest Python")
     for module in ("Qt6","Qt6Core","Qt6Gui","Qt6Widgets","Qt6Test","Qt6Network"):
         need(same_path(vals[module+"_DIR"],qt/"lib"/"cmake"/module),"actual Qt package fallback "+module)
@@ -348,11 +291,9 @@ def exe_hashes(build,mode):
     names={p.name.lower() for p in paths}
     required={"workboxcppprototype.exe","project_window_test.exe","delivery_history_test.exe",
               "delivery_history_window_test.exe","word_material_tail_test.exe","board_cross_lane_selection_test.exe"}
-    if mode in GUARD_CTEST or mode in OWNER_CTEST:required.add("project_store_merge_cycle_test.exe")
-    if mode=="registered_owner_owner_on":
-        required|={"registered_workspace_manifest_test.exe","registered_workspace_win_window_test.exe"}
-    if mode in ("final_xlsx_on","merge_guard_xlsx_on","registered_owner_xlsx_on"):required|={"project_table_export_test.exe","project_table_export_window_test.exe"}
-    if mode in ("final_material_on","merge_guard_material_on","registered_owner_material_on"):required|={"material_check_window_test.exe","empty_delivery_review_window_test.exe"}
+    if mode in GUARD_CTEST:required.add("project_store_merge_cycle_test.exe")
+    if mode in ("final_xlsx_on","merge_guard_xlsx_on"):required|={"project_table_export_test.exe","project_table_export_window_test.exe"}
+    if mode in ("final_material_on","merge_guard_material_on"):required|={"material_check_window_test.exe","empty_delivery_review_window_test.exe"}
     need(required<=names,"native target executables missing: "+str(sorted(required-names)))
     return {p.name:sha(p) for p in paths}
 
@@ -414,7 +355,7 @@ def default_run():
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("action",choices=("admit-default","default","admit-optin"))
-    p.add_argument("--module",choices=("xlsx","material","owner"))
+    p.add_argument("--module",choices=("xlsx","material"))
     a=p.parse_args()
     if a.action=="admit-default":admit("default")
     elif a.action=="default":default_run()

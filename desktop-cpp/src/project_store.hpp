@@ -399,10 +399,6 @@ public:
                           std::span<const std::int64_t> confirmedDelivered = {});
 
 private:
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-    friend class RegisteredWorkspaceWin;
-    ProjectStore(const std::filesystem::path& source,bool registeredReadOnly);
-#endif
     struct CloseDatabase {
         void operator()(sqlite3* connection) const noexcept;
     };

@@ -1,7 +1,4 @@
 #include "prototype_window.hpp"
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-#include "registered_workspace_win.hpp"
-#endif
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
 #include "material_check_dialog.hpp"
 #include "material_check_trial.hpp"
@@ -877,24 +874,12 @@ public:
                              PrototypeLayout layoutMode = PrototypeLayout::projectList,
                              bool importTrial = false, DeliveryTrialContinuation afterVerified = {},
                              SupplementalTrialActions supplemental = {},
-                             std::optional<SiteBoardScopeTrial> siteBoardTrial = std::nullopt
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-                             ,std::unique_ptr<ProjectStore> registeredReadOnly={}
-#endif
-                             )
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-        : store_(registeredReadOnly?std::move(*registeredReadOnly):ProjectStore(source)),
-#else
-        : store_(source),
-#endif
-          source_(source), observeDelivery_(std::move(observer)),
+                             std::optional<SiteBoardScopeTrial> siteBoardTrial = std::nullopt)
+        : store_(source), source_(source), observeDelivery_(std::move(observer)),
           afterVerified_(std::move(afterVerified)), supplemental_(std::move(supplemental)),
           boardFirst_(layoutMode == PrototypeLayout::boardFirst),
           importTrial_(importTrial || siteBoardTrial.has_value()), siteBoardTrial_(std::move(siteBoardTrial)),
           newestSiteBoardGeneration_(siteBoardTrial_ ? siteBoardTrial_->sessionGeneration : std::nullopt)
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-          ,registeredReadOnly_(static_cast<bool>(registeredReadOnly))
-#endif
     {
 #ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
     workbox::startup_perf::mark(workbox::startup_perf::Event::widgetBegin);
@@ -1296,9 +1281,6 @@ public:
         message_ = new QLabel(store_.canEdit() && !importTrial_
             ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
             : QStringLiteral("此数据库未标记版本，暂仅浏览；不会修改原文件。"));
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-        if(registeredReadOnly_)message_->setText(QStringLiteral("已登记匿名工作区（只读）。不会修改源数据或保存偏好。"));
-#endif
 #ifdef WORKBOX_CPP_MATERIAL_CHECK_TRIAL
         message_->setObjectName("emptyDeliveryReviewStatus");
 #endif
@@ -1352,12 +1334,7 @@ public:
             if (!scale_->isSliderDown()) scaleTimer_.start();
         });
         bool valid = false;
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-        const int saved = registeredReadOnly_ ? defaultFontScale :
-            settings_.value(QLatin1String(fontScaleKey), defaultFontScale).toInt(&valid);
-#else
         const int saved = settings_.value(QLatin1String(fontScaleKey), defaultFontScale).toInt(&valid);
-#endif
         const int initial = valid && saved >= minFontScale && saved <= maxFontScale ? saved : defaultFontScale;
         {
             const QSignalBlocker blockScale(scale_);
@@ -1974,11 +1951,7 @@ private:
             scroll->setValue(scroll->value() + rect.top() - target);
         }
         activeScale_ = percent;
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-        if (persist&&!registeredReadOnly_) settings_.setValue(QLatin1String(fontScaleKey), percent);
-#else
         if (persist) settings_.setValue(QLatin1String(fontScaleKey), percent);
-#endif
     }
 
     bool archivedView() const { return archiveFilter_->currentIndex() == 1; }
@@ -3153,9 +3126,6 @@ private:
     QTimer searchTimer_;
     QSettings settings_{QSettings::IniFormat, QSettings::UserScope,
                         QStringLiteral("WorkBox"), QStringLiteral("CppPrototype")};
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-    const bool registeredReadOnly_=false;
-#endif
     QTimer scaleTimer_;
     QFont baseFont_;
     int baseRowHeight_{};
@@ -3274,19 +3244,6 @@ std::unique_ptr<QWidget> createPrototypeWindow(const std::filesystem::path& sour
         throw std::invalid_argument("Word intake needs the board layout");
     return window;
 }
-
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-std::unique_ptr<QWidget> createRegisteredWinReadOnlyWorkspaceWindow(RegisteredWorkspaceWin& owner,PrototypeLayout layout)
-{
-    auto store=owner.readOnlyStore();
-    if(!store||store->canEdit())throw std::runtime_error("Registered Windows workspace is not read-only.");
-    auto window=std::make_unique<PrototypeWindow>(owner.databasePath(),DeliveryQueue::Archive{},DeliveryTrialObserver{},
-        DeliveryTrialWake::poll,nullptr,layout,false,DeliveryTrialContinuation{},
-        SupplementalTrialActions{},std::nullopt,std::move(store));
-    window->setWindowTitle(QStringLiteral("WorkBox · 已登记 Windows 匿名工作区（只读）"));
-    return window;
-}
-#endif
 
 std::unique_ptr<QWidget> createImportTrialWindow(const std::filesystem::path& source)
 {

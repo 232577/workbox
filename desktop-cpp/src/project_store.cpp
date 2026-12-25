@@ -586,12 +586,7 @@ void ProjectStore::denyAnonymousBoardProjectReadForTest() {
 }
 #endif
 
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-ProjectStore::ProjectStore(const std::filesystem::path& source):ProjectStore(source,false) {}
-ProjectStore::ProjectStore(const std::filesystem::path& source,bool registeredReadOnly) {
-#else
 ProjectStore::ProjectStore(const std::filesystem::path& source) {
-#endif
 #ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
     workbox::startup_perf::mark(workbox::startup_perf::Event::sourceOpenStart);
 #endif
@@ -622,37 +617,14 @@ ProjectStore::ProjectStore(const std::filesystem::path& source) {
     workbox::startup_perf::mark(workbox::startup_perf::Event::backupDone);
 #endif
     execute(snapshot, "PRAGMA foreign_keys=ON");
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-    if(registeredReadOnly) {
-        // No disk staging, no migration or write to the admitted source.
-        execute(snapshot,"PRAGMA temp_store=MEMORY");
-        execute(snapshot,"PRAGMA query_only=ON");
-        Statement readonly(snapshot,"PRAGMA query_only");
-        if(!readonly.next()||readonly.integer(0)!=1)
-            throw std::runtime_error("Registered anonymous copy is not read-only.");
-        Statement temporary(snapshot,"PRAGMA temp_store");
-        if(!temporary.next()||temporary.integer(0)!=2)
-            throw std::runtime_error("Registered anonymous copy has unsafe temporary storage.");
-        Statement integrity(snapshot,"PRAGMA quick_check");
-        if(!integrity.next()||integrity.text(0)!="ok"||integrity.next())
-            throw std::runtime_error("Registered anonymous copy failed integrity check.");
-        Statement relations(snapshot,"PRAGMA foreign_key_check");
-        if(relations.next())throw std::runtime_error("Registered anonymous copy has invalid relations.");
-    }
-#endif
     Statement version(snapshot, "PRAGMA user_version");
     if (!version.next() || (version.integer(0) != 0 && version.integer(0) != 1)) {
         throw std::runtime_error("此数据库版本尚未在 C++ 原型中验证。");
     }
-    const bool versioned=version.integer(0)==1;
-#ifdef WORKBOX_CPP_REGISTERED_WORKSPACE_WIN_QA
-    editable_=versioned&&!registeredReadOnly;
-#else
-    editable_=versioned;
-#endif
+    editable_ = version.integer(0) == 1;
     rejectReachableMergeCycle(snapshot);
     const Statement schema(snapshot, listingSql);
-    if (versioned) {
+    if (editable_) {
         const Statement statusFields(snapshot,
                                      "SELECT delivered_at, delivered_zip_id, updated_at FROM projects LIMIT 0");
     }

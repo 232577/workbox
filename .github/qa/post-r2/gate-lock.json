@@ -5,21 +5,21 @@
     "c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8"
   ],
   "bound": true,
-  "desktop_cpp_tree": "b707e12b2b8655d45b3e355e914c69ac6c07bdf6",
-  "merged_payload_sha256": "898e266948e13ab261a018504b4a8a83ca0ff72bd88fe76032ec814f5864c155",
-  "mode": "registered_owner",
-  "previous_guard": {
-    "head": "b101025592fe2f93d25b56576441d56a9a59fdf2",
-    "head_tree": "c7c44907f01adaa726c1c66d8780946729e56d8a",
-    "signed_merge": "17cab448b3901e516b27a8982c46d8b4068ce578",
-    "signed_merge_tree": "d3c3e0c3acefbb766074c9846b725021ee1ae3b7"
+  "desktop_cpp_tree": "df305f189968f696bb2d13691a9114eaf44961cb",
+  "merged_payload_sha256": "df01becd972fe3d1b164f32c345b6ecb74fbba19bea227ff01042479848e31d3",
+  "mode": "merge_guard",
+  "previous_b": {
+    "head": "428b9fd5aeca818e9321db6a5e4ff4622a77b933",
+    "head_tree": "62b26a24db6dd50971b7b852a146dfa61a7b89e3",
+    "signed_merge": "4977bb437c1eb0ff4fbca5a8407373a3894aea44",
+    "signed_merge_tree": "625df955528d087108d40785caac977dee7c2532"
   },
-  "product_parent_sha": "b101025592fe2f93d25b56576441d56a9a59fdf2",
-  "product_parent_tree": "c7c44907f01adaa726c1c66d8780946729e56d8a",
-  "product_sha": "159c3a62be8d51c482fab0cdb88b53ef6d4ed042",
-  "product_tree": "59b27fc7835b7700297e270f2c68ee90700d7d24",
+  "product_parent_sha": "428b9fd5aeca818e9321db6a5e4ff4622a77b933",
+  "product_parent_tree": "62b26a24db6dd50971b7b852a146dfa61a7b89e3",
+  "product_sha": "a352a33f3bdd36113303ce9c65a282f4ba5874d4",
+  "product_tree": "755607ad15f277cc20c73b6f96fb47d6e9ecdab4",
   "requirements_blob": "d7e86456b55e591117d69e9e3cc6e7d9de8ae1d5",
   "schema": 1,
-  "src_tree": "0122801105dbe5a69f5cb692e11cf987d94f45e6",
+  "src_tree": "d818b923d78759449205bd7b6d532a75687badd3",
   "workbox_tree": "c2e118fd37184bd00069e9ab416f694a453e2515"
 }
