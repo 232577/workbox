@@ -23,6 +23,7 @@ TITLE = {
     "functional": "test: verify #146 three-function continuation native contracts",
     "functional_retry": "test: retry #146 functional native contracts after PJ04 fixture close",
     "functional_manifest_retry": "test: retry #146 functional native contracts with canonical FluentQt manifest",
+    "functional_delivery_diagnostic": "test: diagnose #146 native delivery fallback failure only",
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
@@ -31,6 +32,7 @@ NATIVE = {
     "functional": ("725aa1c711c53d8c868521fc6bb5c0a8538e19cb", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
     "functional_retry": ("06904f657f32564a238273fe168a0af0972279b3", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
     "functional_manifest_retry": ("06904f657f32564a238273fe168a0af0972279b3", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
+    "functional_delivery_diagnostic": ("224fc5e6a329d76b8c59e65a20b9b245ffa5cace", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
@@ -40,6 +42,7 @@ ALLOWED = {
     "functional": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"ctest-expected.json", REL+"functional_ui_compat.py"},
     "functional_retry": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"functional_ui_compat.py"},
     "functional_manifest_retry": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py"},
+    "functional_delivery_diagnostic": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"functional_ui_compat.py"},
 }
 GUARD_PREVIOUS_B = {'head': '428b9fd5aeca818e9321db6a5e4ff4622a77b933', 'head_tree': '62b26a24db6dd50971b7b852a146dfa61a7b89e3', 'signed_merge': '4977bb437c1eb0ff4fbca5a8407373a3894aea44', 'signed_merge_tree': '625df955528d087108d40785caac977dee7c2532'}
 GUARD_PRODUCT_TREE = "755607ad15f277cc20c73b6f96fb47d6e9ecdab4"
@@ -228,6 +231,78 @@ def verify_functional_manifest_retry_product(repo,cfg):
         need(g(repo,"rev-parse",MANIFEST_RETRY_FAILED_MARKER+":"+name)==expected==
              g(repo,"rev-parse",MANIFEST_RETRY_FIX+":"+name),"manifest retry changed native product/test source")
 
+# Diagnostic only: the actual b84fe material-ON fallback failed after the old
+# 25-second window, and the separate Python timer case failed. Do not treat
+# a repeat success as a repair or move any product/A2 code in this gate.
+DELIVERY_DIAGNOSTIC_PREVIOUS = {
+    "head": "b84fe65ebdad145e6191aa7555a8d047e1f87693",
+    "head_tree": "4bb47e7bcf31885e4081fa5d78e5fcaaa02550f6",
+    "signed_merge": "849fc57159b8ba6a1651eef028a55741b5329220",
+    "signed_merge_tree": "c87f1d1c587c73e8f10d50f5ee68d3169ffc5447",
+    "gate_lock_sha256": "5045e54865b98c2bf1110e3f295a0c458d9e82f525bc2960d22f66539608216a",
+    "native_run": "51700935745",
+    "native_job": "159826952849",
+    "native_artifact": "17816476310",
+    "native_artifact_sha256": "64150f86a2e60644b02dd28b2334e39c943c11f7ba18e4ec52d0760cc4a17881",
+    "native_raw_log_sha256": "4cf5a7097216734c1f927e9b174b0f6d7d829a97419e8d4c0ed4cfbf63c523b5",
+    "native_failed_case": "cpp_delivery_board_fallback",
+    "native_returncode": 17,
+    "native_actual_passed": 51,
+    "native_actual_total": 52,
+    "ordinary_run": "51700935744",
+    "ordinary_failed_job": "159821902626",
+    "ordinary_failed_case": "tests/team_delivery/test_live_site_gateway.py::test_desktop_timer_updates_own_tasks_without_manual_refresh",
+    "ordinary_artifact_sha256": "c316e92c740e51908453546e5d1003c90a9e1ec6bb7930a48eca780bc4fc59b2",
+    "native_artifact_bytes": 28103,
+    "ordinary_artifact": "17815281900",
+    "ordinary_artifact_bytes": 28244,
+    "ordinary_raw_log_sha256": "78f9d6fca20d45edf3437c9fd2b8a61dc4120e5f530bdb6a1bff4d985ae64ffd",
+    "ordinary_actual_passed": 1157,
+    "ordinary_actual_total": 1158
+}
+DELIVERY_DIAGNOSTIC_PRODUCT_TREE = '6c25fae91ad26751b4d54305e568780988c5c6d1'
+DELIVERY_DIAGNOSTIC_PRODUCT_PATHS = {
+    "desktop-cpp/experiments/delivery_transaction_bridge_test.cpp": (
+        "b24606d62ae16bac8f2673493dc7d2e25bc42214", "16d75d1f9d76a48905bdafd55bc0743271f5eb6d"),
+    "desktop-cpp/experiments/delivery_transaction_reference.py": (
+        "99b146517bc78dbc72011b00c8648ac5987830c9", "6ab4fcf7544e97c77d07ff38e9f9404fd7bad078"),
+}
+def verify_functional_delivery_diagnostic_product(repo,cfg):
+    before=DELIVERY_DIAGNOSTIC_PREVIOUS
+    product=cfg["product_sha"]
+    need(cfg.get("diagnostic_only") is True and cfg.get("previous_actual_failure")==before and
+         cfg["product_parent_sha"]==before["head"] and cfg["product_parent_tree"]==before["head_tree"] and
+         cfg["product_tree"]==DELIVERY_DIAGNOSTIC_PRODUCT_TREE,
+         "not the exact reviewed diagnostic-only successor of the actual native/ordinary failures")
+    prior_raw=git(repo,"show",before["head"]+":"+REL+"gate-lock.json")
+    need(hashlib.sha256(prior_raw).hexdigest()==before["gate_lock_sha256"],
+         "prior actual b84fe functional manifest marker lock differs")
+    prior=json.loads(prior_raw)
+    need(prior.get("bound") is True and prior.get("mode")=="functional_manifest_retry" and
+         prior["functional_chain"]==cfg.get("functional_chain") and
+         all(prior[key]==cfg[key] for key in ("actual_base","allowed_event_bases","src_tree","workbox_tree","requirements_blob")),
+         "diagnostic must inherit exact prior functional/PJ04/manifest and Python source")
+    verify_functional_manifest_retry_product(repo,prior)
+    need(parents(repo,before["head"])==[prior["product_sha"]] and
+         g(repo,"rev-parse",before["head"]+"^{tree}")==before["head_tree"],
+         "actual earlier b84fe marker history differs")
+    need(parents(repo,product)==[before["head"]] and
+         g(repo,"rev-parse",product+"^{tree}")==DELIVERY_DIAGNOSTIC_PRODUCT_TREE,
+         "delivery diagnostic not exact direct test-only successor")
+    changed=set(git(repo,"diff","--no-renames","--name-only","-z",before["head"],product,"--").decode("utf-8").split("\0"))-{""}
+    need(changed==set(DELIVERY_DIAGNOSTIC_PRODUCT_PATHS),"delivery diagnostic changed any other path")
+    for path,(old_blob,new_blob) in DELIVERY_DIAGNOSTIC_PRODUCT_PATHS.items():
+        for ref,oid in ((before["head"],old_blob),(product,new_blob)):
+            need(git(repo,"ls-tree","-z",ref,"--",path)==
+                 ("100644 blob "+oid+"\t"+path+"\0").encode("utf-8"),
+                 "reviewed original/diagnostic test bytes differ: "+path)
+    need(g(repo,"rev-parse",before["head"]+":desktop-cpp")==prior["desktop_cpp_tree"] and
+         g(repo,"rev-parse",product+":desktop-cpp")==cfg["desktop_cpp_tree"],
+         "diagnostic must change only the two exact native test blobs")
+    for name in ("desktop-cpp/src","desktop-cpp/CMakeLists.txt","workbox","requirements-lock.txt"):
+        need(g(repo,"rev-parse",before["head"]+":"+name)==g(repo,"rev-parse",product+":"+name),
+             "delivery diagnostic changed product/Python path: "+name)
+
 def expected_names(mode,inventory=None):
     values=json_read(HERE/"ctest-expected.json") if inventory is None else inventory
     expected=values[mode]
@@ -263,17 +338,17 @@ def expected_names(mode,inventory=None):
     return expected
 
 def verify_same_default(mode,module,head,merge,env):
-    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode in ("functional","functional_retry","functional_manifest_retry") and module in ("xlsx","material","fluent","datagrid")
+    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode in ("functional","functional_retry","functional_manifest_retry","functional_delivery_diagnostic") and module in ("xlsx","material","fluent","datagrid")
     need(allowed and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
          env.get("POST_R2_DEFAULT_MERGE")==merge and env.get("POST_R2_DEFAULT_HEAD")==head,
          "same-sha ordinary default job not verified")
-    if mode in ("merge_guard","functional","functional_retry","functional_manifest_retry"):
+    if mode in ("merge_guard","functional","functional_retry","functional_manifest_retry","functional_delivery_diagnostic"):
         need(env.get("POST_R2_DEFAULT_MODE")==mode,"same exact default mode not verified")
 
 def suite_mode(feature,module=None):
     # Same exact existing six-new 50/52/52/51/52 inventories; mode and
     # actual bound receipt remain functional_retry and cannot use prior output.
-    if feature in ("functional_retry","functional_manifest_retry"):feature="functional"
+    if feature in ("functional_retry","functional_manifest_retry","functional_delivery_diagnostic"):feature="functional"
     if module is None:
         return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default","functional":"functional_default"}[feature]
     allowed=module in ("xlsx","material") if feature in ("final","merge_guard") else feature=="functional" and module in ("xlsx","material","fluent","datagrid")
@@ -351,6 +426,7 @@ def inspect(kind, module=None):
     if mode=="functional":verify_functional_product(repo,cfg)
     if mode=="functional_retry":verify_functional_retry_product(repo,cfg)
     if mode=="functional_manifest_retry":verify_functional_manifest_retry_product(repo,cfg)
+    if mode=="functional_delivery_diagnostic":verify_functional_delivery_diagnostic_product(repo,cfg)
     changed=set(git(repo,"diff","--no-renames","--name-only","-z",cfg["product_sha"],head,"--").decode("utf-8").split("\0"))-{""}
     need(changed==ALLOWED[mode],"marker changed outside exact test-only path set")
     for path in ALLOWED[mode]:
@@ -373,13 +449,17 @@ def inspect(kind, module=None):
     else:need(kind=="default" and module is None,"invalid mode")
     rt=fixed_ntfs(os.environ["RUNNER_TEMP"])
     root=rt/("workbox-post-r2-default" if kind=="default" else "workbox-post-r2-optin-"+module)
-    return {"mode":mode,"kind":kind,"module":module,"head":head,"merge":merge,"merge_tree":g(repo,"rev-parse","HEAD^{tree}"),
+    state={"mode":mode,"kind":kind,"module":module,"head":head,"merge":merge,"merge_tree":g(repo,"rev-parse","HEAD^{tree}"),
             "product":cfg["product_sha"],"product_tree":cfg["product_tree"],"actual_base":cfg["actual_base"],"event_base":event_base,
             "desktop_cpp_tree":cfg["desktop_cpp_tree"],"src_tree":cfg["src_tree"],"workbox_tree":cfg["workbox_tree"],
             "requirements_blob":cfg["requirements_blob"],"merged_payload_sha256":cfg["merged_payload_sha256"],
             "marker_test_tree":g(repo,"rev-parse",head+":"+REL.rstrip("/")),"marker_workflow_blob":g(repo,"rev-parse",head+":"+WORKFLOW),
             "run_id":os.environ["GITHUB_RUN_ID"],"run_attempt":1,"lock_sha256":sha(HERE/"gate-lock.json"),
             "repo":str(repo),"root":str(root),"evidence":str(root/"evidence")}
+    if mode=="functional_delivery_diagnostic":
+        state.update(diagnostic_only=True,previous_actual_failure=DELIVERY_DIAGNOSTIC_PREVIOUS,
+                     diagnostic_scope="A repeat success alone does not prove a fix of either prior failure.")
+    return state
 
 def output(**values):
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as file:
