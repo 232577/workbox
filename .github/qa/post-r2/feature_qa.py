@@ -20,17 +20,20 @@ TITLE = {
     "group1": "test: verify #146 post-R2 group1 native 43",
     "final": "test: verify #146 post-R2 optional native XLSX and materials",
     "merge_guard": "test: verify #146 post-B merge graph resource guard",
+    "functional": "test: verify #146 three-function continuation native contracts",
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
     "final": ("0ca657073229ab49bc16d153a030226c1f293cb9", "7a97e66960f7496f8e0217bd1ad7f17b8e3be610"),
     "merge_guard": ("df305f189968f696bb2d13691a9114eaf44961cb", "d818b923d78759449205bd7b6d532a75687badd3"),
+    "functional": ("725aa1c711c53d8c868521fc6bb5c0a8538e19cb", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
     "final": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"xlsx-dependencies.json",
               REL+"verify-xlsx-dependencies.py", REL+"official-source-files.tsv", REL+"xlsx-reader-wheel-lock.txt"},
     "merge_guard": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"optin_qa.py", REL+"ctest-expected.json"},
+    "functional": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"ctest-expected.json", REL+"functional_ui_compat.py"},
 }
 GUARD_PREVIOUS_B = {'head': '428b9fd5aeca818e9321db6a5e4ff4622a77b933', 'head_tree': '62b26a24db6dd50971b7b852a146dfa61a7b89e3', 'signed_merge': '4977bb437c1eb0ff4fbca5a8407373a3894aea44', 'signed_merge_tree': '625df955528d087108d40785caac977dee7c2532'}
 GUARD_PRODUCT_TREE = "755607ad15f277cc20c73b6f96fb47d6e9ecdab4"
@@ -39,6 +42,22 @@ GUARD_ACTUAL_BASE = "5c4e2897bcbcc919e767a0b2a877a17052826f89"
 GUARD_EVENT_BASES = ["5c4e2897bcbcc919e767a0b2a877a17052826f89", "c298e53d6a46f22f8ebfb28ca781f11bd7bd19e8"]
 GUARD_CTEST = {"merge_guard_default": ("final_default", 44), "merge_guard_xlsx_on": ("final_xlsx_on", 46), "merge_guard_material_on": ("final_material_on", 46)}
 GUARD_OLD_INVENTORY_SHA256 = "c4412c61541a194565ccc6793e973c69ee78bc5a7c08c5ddbb3e908e918ee666"
+# Exact reviewed local chain, including the forward-only restoration of the failed A.
+FUNCTIONAL_A_HEAD = '50d12b89eaa034342b1000b017453dd275bbbf11'
+FUNCTIONAL_A_PRODUCT = '159c3a62be8d51c482fab0cdb88b53ef6d4ed042'
+FUNCTIONAL_A_TREE = 'dc63af9b4f73112a15a97ace700054a53b4de897'
+FUNCTIONAL_B101 = 'b101025592fe2f93d25b56576441d56a9a59fdf2'
+FUNCTIONAL_TREES = ['c7c44907f01adaa726c1c66d8780946729e56d8a', 'f3584e008ec4e3831f1496b040b7253ac79f927d', '60f5c6bacb75803323f9915cf974113277c0465b', 'd8f55df68556d79691de88148a97fa9c7afb0fa1']
+FUNCTIONAL_PATHS = [{'.github/qa/post-r2/ctest-expected.json': '8b70a09e09d12ddd897f9237aecac1a730ee45e2', '.github/qa/post-r2/feature_qa.py': '02a48b81c624f79f1ef8ac4fa37a28fa2bc3a9fe', '.github/qa/post-r2/gate-lock.json': '44385d84df8496a21e6fc28ce0d1fc4529cf9179', '.github/qa/post-r2/optin_qa.py': '6a582f3e9ee087a3eb71bb8d5b19ebf38b639fa0', '.github/workflows/cpp-prototype.yml': 'c75aff8668f006ec2d056cb3ac6a388a95dc892f', 'desktop-cpp/CMakeLists.txt': '6312083fbb0c148a5aa3299ee00d69b09dc00a4e', 'desktop-cpp/src/main.cpp': '5765d4c41b0e534db36e22fcb79d8e6d79f7c2fd', 'desktop-cpp/src/project_store.cpp': '276290f1db15944ada6c31c0e3d628ae508201e0', 'desktop-cpp/src/project_store.hpp': 'fa4860d0052795e4d6bf741aae320804429f5386', 'desktop-cpp/src/prototype_window.cpp': '38f0c2cd0060c8de808f7a7e3d30e535f1939b52', 'desktop-cpp/src/prototype_window.hpp': 'ee42c2ad09352e079c15052404e8254bee71e965', 'desktop-cpp/src/registered_workspace_manifest.cpp': None, 'desktop-cpp/src/registered_workspace_manifest.hpp': None, 'desktop-cpp/src/registered_workspace_win.cpp': None, 'desktop-cpp/src/registered_workspace_win.hpp': None, 'desktop-cpp/src/registered_workspace_win_config.hpp.in': None, 'desktop-cpp/tests/registered_workspace_manifest_test.cpp': None, 'desktop-cpp/tests/registered_workspace_win_window_test.cpp': None, 'desktop-cpp/tests/run_registered_workspace_win_entry.py': None}, {'desktop-cpp/CMakeLists.txt': 'f4c4e1009cc1bde112f3093784421a66f06c5af1', 'desktop-cpp/src/anonymous_word_drop_widget.cpp': 'ebb51a99d7a82df15158d1ef3efe6ef81222ac3e', 'desktop-cpp/src/project_store.cpp': '6f87a044189ba032ba8110a8e4e6e4cd33c8e977', 'desktop-cpp/src/project_store.hpp': '1569034889bd429c85446a817aa74b69e27c0f15', 'desktop-cpp/src/word_material_name.hpp': '6170147337669ca7fe39e1ca869c0dde87ab710b', 'desktop-cpp/tests/anonymous_word_board_test.cpp': '42c8ce77c3cc1c844a0d9bd4c1477874a7fc821f', 'desktop-cpp/tests/run_anonymous_word_board.py': '4be347d3c94d93820982e0e211d4705688ed49b4', 'desktop-cpp/tests/run_word_annotation.py': '2d4a8df5d60db7607f40286e06824f4dff1e1852', 'desktop-cpp/tests/word_annotation_test.cpp': '456670a7c394c9e6a3b62ff232e065a360605f37'}, {'desktop-cpp/CMakeLists.txt': '48647ed41ba7baab80ef6c93afe6d398d00647b2', 'desktop-cpp/src/anonymous_word_board.cpp': '6b576a83133fe963a798e0bec9eb8ff588195ced', 'desktop-cpp/src/anonymous_word_board.hpp': 'b7ec59413f08667d34a368f31cb677a982c2f1c3', 'desktop-cpp/src/anonymous_word_drop_widget.cpp': 'a23a457c388a83aa7ce397dd1af954cab91a7ea9', 'desktop-cpp/src/anonymous_word_drop_widget.hpp': '31c0370b5eff7d1bb71e9819e596c9273277eadc', 'desktop-cpp/src/durable_ordinary_intake.cpp': '98ec8d76a4e55382bbdefdd0ce3aa6f1178eb411', 'desktop-cpp/src/durable_ordinary_intake.hpp': '4c1f0ce8ea2fe92090a64c559a1b4eda95d3a9f2', 'desktop-cpp/src/project_store.cpp': '2b571f939ca2f2abc923d5ad9b73d3293254c6ae', 'desktop-cpp/src/project_store.hpp': '574502eecc6204718a27bf4b1e7b235fcf7dc86c', 'desktop-cpp/tests/anonymous_word_board_test.cpp': '6684dca8efc17632711a82bb9204427917d2d08a', 'desktop-cpp/tests/durable_ordinary_intake_test.cpp': 'faf6649cdc00b9e7bc51e660d7d322a047ef0ce3', 'desktop-cpp/tests/durable_word_two_slots_test.cpp': '69e0bd9f1ede31f4b3d2d8abd2e821c2992633c8', 'desktop-cpp/tests/run_anonymous_word_board.py': '797a56e8b5366f5bda07637aadaa006140a62313', 'desktop-cpp/tests/run_durable_ordinary_intake.py': '5b9a5a44c9e4874a5add27e049213e1846c37a17'}, {'desktop-cpp/CMakeLists.txt': 'c460622f08d994bb3139ff355399868d570f8606', 'desktop-cpp/src/project_store.cpp': '7d654e0e7cfa1bfc8855146c8426b21d44ce0509', 'desktop-cpp/src/project_store.hpp': '8c692956a8b53dd33ee7e0c8f43ddecc47741ec4', 'desktop-cpp/src/prototype_window.cpp': '77722a719b8c6c52de66c955a3f017d14f49139f', 'desktop-cpp/tests/fluent_workspace_product_test.cpp': 'cf5fdf1b7751af7e76074bbda2cf9d7c4ad77c6e', 'desktop-cpp/tests/pj04_due_filter_store_test.cpp': 'cbe13b8e8722eed41d2b8b994a9e8ac57c94b95f', 'desktop-cpp/tests/pj04_due_filter_window_test.cpp': 'bc3c36830f99cb3e7de39b3d1e2b3ff3ca5c75e3', 'desktop-cpp/tests/run_pj04_due_filter.py': 'c4c0f9a06564980e8d9347a41e98e776c8209944'}]
+FUNCTIONAL_OLD_INVENTORY = 'e2001d50526988459a3e0f84be05642bdcc1d11bfaf745046bc1ebb2e30fdbb9'
+FUNCTIONAL_NEW = set(['cpp_board_multiple_words_restart', 'cpp_board_open_word_annotation_restart', 'cpp_durable_two_word_slot_contract', 'cpp_native_durable_multiple_words', 'cpp_open_word_annotation_projection', 'cpp_project_due_filter_contract'])
+FUNCTIONAL_CTEST = {
+    "functional_default": ("merge_guard_default", 50, set()),
+    "functional_xlsx_on": ("merge_guard_xlsx_on", 52, set()),
+    "functional_material_on": ("merge_guard_material_on", 52, set()),
+    "functional_fluent_on": ("merge_guard_default", 51, {"cpp_fluent_workspace_product"}),
+    "functional_datagrid_on": ("merge_guard_default", 52, {"cpp_fluent_workspace_product","cpp_fluent_datagrid_product"}),
+}
 QT_SHA = "41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f"
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 SHA64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -97,9 +116,50 @@ def verify_guard_product(repo,cfg):
         need(git(repo,"ls-tree","-z",cfg["product_sha"],"--",path)==
              ("100644 blob "+oid+"\t"+path+"\0").encode("utf-8"),"guard product blob differs: "+path)
 
+def verify_functional_product(repo,cfg):
+    need(cfg["actual_base"]==GUARD_ACTUAL_BASE and sorted(cfg["allowed_event_bases"])==sorted(GUARD_EVENT_BASES),
+         "functional exact original main/event metadata mismatch")
+    chain=cfg.get("functional_chain")
+    need(isinstance(chain,list) and len(chain)==4 and
+         all(isinstance(x,str) and SHA40.fullmatch(x) for x in chain) and len(set(chain))==4,
+         "unbound functional commit chain")
+    need(cfg["product_sha"]==chain[-1] and cfg["product_parent_sha"]==chain[-2] and
+         cfg["product_tree"]==FUNCTIONAL_TREES[-1] and cfg["product_parent_tree"]==FUNCTIONAL_TREES[-2],
+         "functional final product differs from admitted chain")
+    need(parents(repo,FUNCTIONAL_A_HEAD)==[FUNCTIONAL_A_PRODUCT] and
+         parents(repo,FUNCTIONAL_A_PRODUCT)==[FUNCTIONAL_B101] and
+         g(repo,"rev-parse",FUNCTIONAL_A_HEAD+"^{tree}")==FUNCTIONAL_A_TREE and
+         g(repo,"rev-parse",FUNCTIONAL_B101+"^{tree}")==FUNCTIONAL_TREES[0],
+         "actual failed A history or last green stable ancestor differs")
+    parent=FUNCTIONAL_A_HEAD
+    for commit,tree,paths in zip(chain,FUNCTIONAL_TREES,FUNCTIONAL_PATHS):
+        need(parents(repo,commit)==[parent] and g(repo,"rev-parse",commit+"^{tree}")==tree,
+             "functional restoration or stage direct parent/tree differs")
+        changed=set(git(repo,"diff","--no-renames","--name-only","-z",parent,commit,"--").decode("utf-8").split("\0"))-{""}
+        need(changed==set(paths),"functional stage path set differs")
+        for path,oid in paths.items():
+            item=git(repo,"ls-tree","-z",commit,"--",path)
+            want=b"" if oid is None else ("100644 blob "+oid+"\t"+path+"\0").encode("utf-8")
+            need(item==want,"functional stage raw blob differs: "+path)
+        parent=commit
+
 def expected_names(mode,inventory=None):
     values=json_read(HERE/"ctest-expected.json") if inventory is None else inventory
     expected=values[mode]
+    if mode in FUNCTIONAL_CTEST:
+        prior={k:v for k,v in values.items() if k not in FUNCTIONAL_CTEST}
+        need(hashlib.sha256(json.dumps(prior,sort_keys=True,separators=(",",":")).encode()).hexdigest()==FUNCTIONAL_OLD_INVENTORY,
+             "exact old guard and B CTest inventories changed")
+        need(set(values)==set(prior)|set(FUNCTIONAL_CTEST),"missing independent functional inventories")
+        baseline,count,extra=FUNCTIONAL_CTEST[mode]
+        before=prior[baseline]
+        need(len(before)==len(set(before))==count-len(FUNCTIONAL_NEW)-len(extra) and
+             not (set(before)&(FUNCTIONAL_NEW|extra)) and len(expected)==len(set(expected))==count and
+             set(expected)==set(before)|FUNCTIONAL_NEW|extra,
+             "functional must retain all actual guard names and add exactly the six reviewed tests")
+        return expected
+    # Existing modes retain their original exact checks without new inventory entries.
+    values={k:v for k,v in values.items() if k not in FUNCTIONAL_CTEST}
     if mode in GUARD_CTEST:
         baseline_values={k:v for k,v in values.items() if k not in GUARD_CTEST}
         need(hashlib.sha256(json.dumps(baseline_values,sort_keys=True,separators=(",",":")).encode()).hexdigest()==GUARD_OLD_INVENTORY_SHA256,
@@ -118,16 +178,18 @@ def expected_names(mode,inventory=None):
     return expected
 
 def verify_same_default(mode,module,head,merge,env):
-    need(mode in ("final","merge_guard") and module in ("xlsx","material") and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
+    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode=="functional" and module in ("xlsx","material","fluent","datagrid")
+    need(allowed and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
          env.get("POST_R2_DEFAULT_MERGE")==merge and env.get("POST_R2_DEFAULT_HEAD")==head,
          "same-sha ordinary default job not verified")
-    if mode=="merge_guard":
-        need(env.get("POST_R2_DEFAULT_MODE")=="merge_guard","same exact guard default 44 mode not verified")
+    if mode in ("merge_guard","functional"):
+        need(env.get("POST_R2_DEFAULT_MODE")==mode,"same exact default mode not verified")
 
 def suite_mode(feature,module=None):
     if module is None:
-        return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default"}[feature]
-    need(feature in ("final","merge_guard") and module in ("xlsx","material"),"invalid independent opt-in mode")
+        return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default","functional":"functional_default"}[feature]
+    allowed=module in ("xlsx","material") if feature in ("final","merge_guard") else feature=="functional" and module in ("xlsx","material","fluent","datagrid")
+    need(allowed,"invalid independent opt-in mode")
     return feature+"_"+module+"_on"
 
 def plain_directory(path):
@@ -198,6 +260,7 @@ def inspect(kind, module=None):
          g(repo,"rev-parse",cfg["product_parent_sha"]+"^{tree}")==cfg["product_parent_tree"],
          "real product/parent tree mismatch")
     if mode=="merge_guard":verify_guard_product(repo,cfg)
+    if mode=="functional":verify_functional_product(repo,cfg)
     changed=set(git(repo,"diff","--no-renames","--name-only","-z",cfg["product_sha"],head,"--").decode("utf-8").split("\0"))-{""}
     need(changed==ALLOWED[mode],"marker changed outside exact test-only path set")
     for path in ALLOWED[mode]:
@@ -265,11 +328,13 @@ def validate_cache(build,repo,qt,python,mode):
          vals.get("WORKBOX_CPP_BUILD_GUI")=="ON","actual configured native build differs")
     for x in ("STARTUP_PERF_FIXTURE","ZIP_METADATA_CHECKER","LIBARCHIVE_PROBE","WEBENGINE_PROBE"):
         need(vals.get("WORKBOX_CPP_"+x,"OFF")=="OFF","unexpected extra trial "+x)
-    for option in ("WORKBOX_CPP_FLUENT_STYLE","WORKBOX_CPP_FLUENT_DATAGRID","WORKBOX_CPP_FLUENT_QA"):
-        need(vals.get(option,"OFF")=="OFF","unexpected active Fluent switch "+option)
+    fluent_mode=mode in ("functional_fluent_on","functional_datagrid_on")
+    grid_mode=mode=="functional_datagrid_on"
+    for option,enabled in (("WORKBOX_CPP_FLUENT_STYLE",fluent_mode),("WORKBOX_CPP_FLUENT_DATAGRID",grid_mode),("WORKBOX_CPP_FLUENT_QA",False)):
+        need(vals.get(option,"OFF")==("ON" if enabled else "OFF"),"wrong actual Fluent switch "+option)
     for x in ("PROFILE_INCLUDE","SPDLOG_INCLUDE"):
         need(not vals.get("WORKBOX_CPP_"+x),"unexpected extra include "+x)
-    for option,enabled in (("XLSX_EXPORT_TRIAL",mode in ("final_xlsx_on","merge_guard_xlsx_on")),("MATERIAL_CHECK_TRIAL",mode in ("final_material_on","merge_guard_material_on"))):
+    for option,enabled in (("XLSX_EXPORT_TRIAL",mode in ("final_xlsx_on","merge_guard_xlsx_on","functional_xlsx_on")),("MATERIAL_CHECK_TRIAL",mode in ("final_material_on","merge_guard_material_on","functional_material_on"))):
         need(vals.get("WORKBOX_CPP_"+option,"OFF")==("ON" if enabled else "OFF"),"wrong actual trial switch "+option)
     need(same_path(vals.get("Python3_EXECUTABLE") or vals["_Python3_EXECUTABLE"],python),"unexpected CTest Python")
     for module in ("Qt6","Qt6Core","Qt6Gui","Qt6Widgets","Qt6Test","Qt6Network"):
@@ -291,9 +356,14 @@ def exe_hashes(build,mode):
     names={p.name.lower() for p in paths}
     required={"workboxcppprototype.exe","project_window_test.exe","delivery_history_test.exe",
               "delivery_history_window_test.exe","word_material_tail_test.exe","board_cross_lane_selection_test.exe"}
-    if mode in GUARD_CTEST:required.add("project_store_merge_cycle_test.exe")
-    if mode in ("final_xlsx_on","merge_guard_xlsx_on"):required|={"project_table_export_test.exe","project_table_export_window_test.exe"}
-    if mode in ("final_material_on","merge_guard_material_on"):required|={"material_check_window_test.exe","empty_delivery_review_window_test.exe"}
+    if mode in GUARD_CTEST or mode in FUNCTIONAL_CTEST:required.add("project_store_merge_cycle_test.exe")
+    if mode in FUNCTIONAL_CTEST:
+        required|={"word_annotation_test.exe","durable_word_two_slots_test.exe","durable_ordinary_intake_test.exe",
+                   "anonymous_word_board_test.exe","pj04_due_filter_store_test.exe","pj04_due_filter_window_test.exe"}
+    if mode in ("final_xlsx_on","merge_guard_xlsx_on","functional_xlsx_on"):required|={"project_table_export_test.exe","project_table_export_window_test.exe"}
+    if mode in ("final_material_on","merge_guard_material_on","functional_material_on"):required|={"material_check_window_test.exe","empty_delivery_review_window_test.exe"}
+    if mode in ("functional_fluent_on","functional_datagrid_on"):required.add("fluent_workspace_product_test.exe")
+    if mode=="functional_datagrid_on":required.add("fluent_datagrid_product_test.exe")
     need(required<=names,"native target executables missing: "+str(sorted(required-names)))
     return {p.name:sha(p) for p in paths}
 
@@ -305,6 +375,8 @@ def verify_inventory(raw,expected):
          f"CTest name/count mismatch missing={sorted(set(expected)-set(names))} extra={sorted(set(names)-set(expected))}")
     need(all(isinstance(x.get("command"),list) and x["command"] and Path(x["command"][0]).is_file() for x in tests),
          "missing command/executable in actual built CTest inventory")
+    need(all(not any(p.get("name")=="DISABLED" and p.get("value") for p in x.get("properties",[])) for x in tests),
+         "disabled configured CTest")
 
 def verify_junit(path,expected):
     root=ET.parse(path).getroot();cases=root.findall(".//testcase");names=[c.get("name") for c in cases]
@@ -355,7 +427,7 @@ def default_run():
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("action",choices=("admit-default","default","admit-optin"))
-    p.add_argument("--module",choices=("xlsx","material"))
+    p.add_argument("--module",choices=("xlsx","material","fluent","datagrid"))
     a=p.parse_args()
     if a.action=="admit-default":admit("default")
     elif a.action=="default":default_run()
