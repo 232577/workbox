@@ -285,7 +285,8 @@ public:
     bool canEdit() const noexcept { return editable_; }
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
     bool verifiesAnonymousWordReceipt(const AnonymousIntakeChoice&,const OrdinaryStageRequest&,
-        const DurableIntakeReceipt&,const OrdinarySourceFingerprint&) const;
+        const DurableIntakeReceipt&,const OrdinarySourceFingerprint&,
+        std::span<const RetainedOrdinaryMaterial> siblings={}) const;
     // Failure injection only: deny actual SQLite reads of projects in the
     // private fixture copy; no source writes. Causes real reload exception.
     void denyAnonymousBoardProjectReadForTest();

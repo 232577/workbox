@@ -259,7 +259,8 @@ int main(int argc,char** argv) try {
     if(argc==2) {
         const auto mode=QString::fromLocal8Bit(argv[1]);
         const bool folderMode=mode=="--folder-write" || mode=="--folder-reopen";
-        CHECK(folderMode || materialMode || annotationMode || mode=="--picker-write" || mode=="--picker-reopen");
+        const bool twoMode=mode=="--two-write" || mode=="--two-reopen";
+        CHECK(twoMode || folderMode || materialMode || annotationMode || mode=="--picker-write" || mode=="--picker-reopen");
         Db db;
         auto closed=createPrototypeWindow(root/"fixture.sqlite",PrototypeLayout::boardFirst);
         CHECK(!closed->findChild<QToolButton*>("boardWordFilePicker"));
@@ -280,7 +281,62 @@ int main(int argc,char** argv) try {
         const auto folder=root/"incoming-folders"/L"同名材料";
         const auto source=(folderMode?folder:root/"incoming")/(annotationMode?L"同名材料_任意附注.docx":
             materialMode?L"同名材料_用户手册.docx":L"同名材料.docx");
-        if(mode=="--annotation-write"){
+        if(twoMode){
+            auto views=lanes(*window);
+            const auto first=root/"incoming"/L"同名材料.docx",
+                       second=root/"incoming"/L"同名材料_用户手册.docx",
+                       third=root/"incoming"/L"同名材料_申请表.docx";
+            auto review=[&](const fs::path& path){
+                CHECK(drop(*views[0],{url(path)}));until([&]{return panel.phase()==P::choosing;});
+                CHECK(list->count()==2&&list->currentRow()==-1&&!confirm->isEnabled());
+                CHECK(!list->item(0)->text().contains("[项目 8]")&&!list->item(1)->text().contains("[项目 8]"));
+                choose(*list,3);
+            };
+            auto complete=[&](const fs::path& path,int file,int event,IntakeReceiptKind kind,bool replay=false){
+                review(path);QTest::mouseClick(confirm,Qt::LeftButton);
+                until([&]{return panel.phase()==P::completed;});
+                const auto receipt=panel.visibleReceipt();
+                CHECK(receipt&&receipt->kind==kind&&receipt->workFileId==file&&receipt->intakeEventId==event&&
+                      receipt->state==(replay?DurableIntakeState::replayed_receipt:DurableIntakeState::committed));
+            };
+            const auto expectedFiles=[&](std::initializer_list<fs::path> paths){
+                CHECK(cards(*views[1])==QStringList{QStringLiteral("同名材料")});
+                CHECK(cards(*views[0]).count(QStringLiteral("同名材料"))==1);
+                openCard(*views[1],QStringLiteral("同名材料"));
+                auto* files=window->findChild<QTreeWidget*>("registeredMaterials");
+                until([&]{return files&&files->isVisible()&&files->topLevelItemCount()==static_cast<int>(paths.size());});
+                QStringList actual,expected;
+                for(int i=0;i<files->topLevelItemCount();++i)actual.push_back(files->topLevelItem(i)->text(0));
+                for(const auto& path:paths){
+                    expected.push_back(QString::fromStdWString(path.filename().wstring()));
+                    CHECK(bytes(path)==bytes(root/"work"/"WB-3"/path.filename()));
+                }
+                actual.sort();expected.sort();CHECK(actual==expected);
+            };
+            if(mode=="--two-write"){
+                verifyEmpty();
+                complete(first,1,1,IntakeReceiptKind::copied);expectedFiles({first});
+                review(second);QTest::mouseClick(cancel,Qt::LeftButton);CHECK(panel.phase()==P::cancelled);
+                CHECK(db.scalar("SELECT count(*) FROM work_files")==1&&db.scalar("SELECT count(*) FROM file_intake_events")==1);
+                // Actual second durable commit, lost readback: the original
+                // ready card/one-row detail remains until exact replay adoption.
+                loseReadback=true;review(second);QTest::mouseClick(confirm,Qt::LeftButton);
+                until([&]{return panel.phase()==P::pending;});
+                CHECK(!panel.visibleReceipt()&&db.scalar("SELECT count(*) FROM work_files")==2&&
+                      db.scalar("SELECT count(*) FROM file_intake_events")==2);
+                complete(second,2,2,IntakeReceiptKind::copied,true);expectedFiles({first,second});
+                complete(third,3,3,IntakeReceiptKind::copied);expectedFiles({first,second,third});
+                complete(first,1,4,IntakeReceiptKind::duplicate);expectedFiles({first,second,third});
+                complete(second,2,5,IntakeReceiptKind::duplicate);expectedFiles({first,second,third});
+            }else{
+                CHECK(!panel.visibleReceipt());expectedFiles({first,second,third});
+            }
+            CHECK(db.scalar("SELECT count(*) FROM work_files WHERE project_id=3")==3&&
+                  db.scalar("SELECT count(*) FROM work_files")==3&&
+                  db.scalar("SELECT count(*) FROM file_intake_events")==5&&
+                  db.scalar("SELECT count(*) FROM projects")==10&&fs::is_empty(root/"work"/"WB-2"));
+            board.reset();workers.drain();return 0;
+        }else if(mode=="--annotation-write"){
             auto views=lanes(*window);auto* lane=views[0];
             // Existing literal full title remains its old ordinary route.
             CHECK(drop(*lane,{url(root/"incoming"/L"长材料_客户备注.docx")}));

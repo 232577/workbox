@@ -64,8 +64,9 @@ AnonymousWordBoard::AnonymousWordBoard(std::filesystem::path root,ScopeProvider 
     }
     panel_=new AnonymousWordDropWidget(root_,[this]{return activeScope();},workers_,board_.get(),
         [this](const auto& packet,const auto& selected,const auto& request,const auto& receipt,
-               ProjectStore&& snapshot,const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof){
-            return adopt(packet,selected,request,receipt,std::move(snapshot),held,proof);
+               ProjectStore&& snapshot,const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof,
+               std::span<const RetainedOrdinaryMaterial> siblings){
+            return adopt(packet,selected,request,receipt,std::move(snapshot),held,proof,siblings);
         },[this](const auto& packet,bool recover){invalidate(packet,recover);});
     panel_->setWindowFlag(Qt::Tool,true);
     panel_->setWindowTitle(QStringLiteral("匿名材料收件"));
@@ -98,8 +99,9 @@ std::unique_ptr<AnonymousWordDropWidget> AnonymousWordBoard::peerIntakeForTest()
             return owner?owner->activeScope():std::optional<AnonymousDropScope>{};
         },workers_,nullptr,
         [owner](const auto& scope,const auto& selected,const auto& request,const auto& receipt,
-               ProjectStore&& snapshot,const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof){
-            return owner&&owner->adopt(scope,selected,request,receipt,std::move(snapshot),held,proof);
+               ProjectStore&& snapshot,const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof,
+               std::span<const RetainedOrdinaryMaterial> siblings){
+            return owner&&owner->adopt(scope,selected,request,receipt,std::move(snapshot),held,proof,siblings);
         },[owner](const auto& scope,bool recover){if(owner)owner->invalidate(scope,recover);});
 }
 AnonymousWordBoard::~AnonymousWordBoard() {
@@ -407,10 +409,11 @@ bool AnonymousWordBoard::install(const AnonymousDropScope& scope,ProjectStore&& 
 }
 bool AnonymousWordBoard::adopt(const AnonymousDropScope& scope,const AnonymousIntakeChoice& choice,
     const OrdinaryStageRequest& request,const DurableIntakeReceipt& receipt,ProjectStore&& snapshot,
-    const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof) {
+    const VerifiedOrdinaryWord& held,const OrdinarySourceFingerprint& proof,
+    std::span<const RetainedOrdinaryMaterial> siblings) {
     const auto current=activeScope();
     if(!current||!sameAnonymousDropScope(*current,scope)||!exactPending(scope,choice,request,receipt)||
-        !held.matches(proof))return false;
+        !held.matches(proof)||!retainedOrdinaryMaterialsMatch(siblings))return false;
     // Only this exact pending op can be exempted. All other unresolved projects
     // are masked from the fresh board and its material/details/filter views.
     const auto masked=blocked(scope,choice.projectId);
@@ -421,8 +424,13 @@ bool AnonymousWordBoard::adopt(const AnonymousDropScope& scope,const AnonymousIn
     const auto requestEpoch=++epoch_;
     if(snapshotStop_)snapshotStop_->request_stop();
     latest_.reset();recovery_.reset();
-    if(!install(scope,std::move(snapshot),requestEpoch,masked,&held,&proof))return false;
-    if(epoch_!=requestEpoch||!scopeReady()||!held.matches(proof)||!exactPending(scope,choice,request,receipt)) {
+    // The install checks this observer both before and after synchronous
+    // model changes, while painting is still suspended. All physical siblings
+    // must remain held before the newly verified full list can be presented.
+    const std::function<bool()> allSiblingProofs=[siblings]{return retainedOrdinaryMaterialsMatch(siblings);};
+    if(!install(scope,std::move(snapshot),requestEpoch,masked,&held,&proof,&allSiblingProofs))return false;
+    if(epoch_!=requestEpoch||!scopeReady()||!held.matches(proof)||
+       !retainedOrdinaryMaterialsMatch(siblings)||!exactPending(scope,choice,request,receipt)) {
         invalidate(scope);return false;
     }
     announceBlocked(masked.size());return true;

@@ -13,6 +13,7 @@
 #include <charconv>
 #include <vector>
 #include <initializer_list>
+#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -243,10 +244,18 @@ bool fresh(sqlite3* db, const AnonymousIntakeChoice& c, const OrdinaryStageReque
 }
 constexpr auto basis="explicit existing project (anonymous native fixture)";
 
-struct Slot {
+// The native material list itself has a 128-row display/verification bound.
+// This anonymous slice never silently drops a row beyond that bound. It does
+// not impose a two-file limit; full Python unbounded history remains separate.
+constexpr std::size_t maximumVisibleOrdinaryFiles=128;
+struct CopiedAnchor {
+    std::int64_t fileId{},mtimeNs{},bytes{};
+    std::string anchorOp, originalEvidence, directoryId, payloadId, finalPath, filename, sha256;
+    bool operator==(const CopiedAnchor&) const = default;
+};
+struct Slot : CopiedAnchor {
     bool duplicate{};
-    std::int64_t fileId{},mtimeNs{};
-    std::string anchorOp, originalEvidence, directoryId, payloadId;
+    std::vector<CopiedAnchor> siblings;
     bool operator==(const Slot&) const = default;
 };
 
@@ -270,19 +279,33 @@ std::optional<std::vector<std::string_view>> decodeFields(std::string_view key,s
     return fields;
 }
 
-std::optional<Slot> selectSlot(sqlite3* db,const AnonymousIntakeChoice& c,const OrdinaryStageRequest& r,const Paths& p)
+bool recordedIdentity(std::string_view key)
 {
-    Query cardinality(db,"SELECT count(*) FROM work_files WHERE project_id=? OR path=? COLLATE NOCASE");
-    if (!cardinality.bind(c.projectId,p.final).row()) return std::nullopt;
-    const auto count=cardinality.number(0);
-    if (!count) return Slot{};
-    if (count!=1) return std::nullopt; // no name/metadata-only guess among multiple rows
+    const auto colon=key.find(':');
+    if(colon==key.npos || colon==0 || key.size()-colon!=33)return false;
+    std::uint64_t volume{};
+    const auto result=std::from_chars(key.data(),key.data()+colon,volume);
+    return result.ec==std::errc{} && result.ptr==key.data()+colon &&
+        lowerHex(std::string(key.substr(colon+1)),32);
+}
+std::optional<CopiedAnchor> selectCopiedAnchor(sqlite3* db,const AnonymousIntakeChoice& c,
+    const fs::path& directory,const std::string& workspace,std::int64_t id,const std::string& final,
+    const std::string& filename,const std::string& sha,std::int64_t bytes)
+{
+    const auto part=fromUtf8(filename);
+    auto ext=utf8(part.extension());
+    for(auto& ch:ext)if(ch>='A'&&ch<='Z')ch+='a'-'A';
+    if(id<=0 || filename.empty() || part!=part.filename() || part=="." || part==".." ||
+       filename.starts_with("~$") || ext!=".docx" || bytes<=0 || !lowerHex(sha,64) ||
+       final!=utf8(directory/part))return std::nullopt;
+    Query pathCount(db,"SELECT count(*) FROM work_files WHERE path=? COLLATE NOCASE");
+    if(!pathCount.bind(final).row() || pathCount.number(0)!=1)return std::nullopt;
     Query q(db,R"sql(
 SELECT w.id,o.op_id,o.evidence,w.mtime_ns,o.source_path,o.stage_path
 FROM work_files w
 JOIN wb_cpp_ordinary_intake_ops o ON o.file_id=w.id AND o.kind='copied' AND o.phase='committed'
 JOIN file_intake_events e ON e.id=o.event_id AND e.work_file_id=w.id AND e.status='copied'
-WHERE w.project_id=? AND w.path=? COLLATE BINARY AND w.filename=? COLLATE BINARY
+WHERE w.id=? AND w.project_id=? AND w.path=? COLLATE BINARY AND w.filename=? COLLATE BINARY
   AND w.sha256=? COLLATE BINARY AND w.size=?
   AND o.project_id=w.project_id AND o.anchor_op_id='' AND o.workspace=? COLLATE BINARY
   AND o.source_path=w.source_path COLLATE BINARY AND o.final_path=w.path COLLATE BINARY
@@ -295,17 +318,132 @@ WHERE w.project_id=? AND w.path=? COLLATE BINARY AND w.filename=? COLLATE BINARY
   AND e.manual=1 AND e.basis=? AND e.candidate_ids=('['||o.project_id||']')
   AND NOT EXISTS(SELECT 1 FROM work_file_supersessions WHERE old_file_id=w.id)
 )sql");
-    if (!q.bind(c.projectId,p.final,p.filename,r.sha256,r.bytes,p.workspace,c.account,c.task,c.title,
+    if (!q.bind(id,c.projectId,final,filename,sha,bytes,workspace,c.account,c.task,c.title,
                 c.revision,c.remoteRound,c.localRound,basis).row()) return std::nullopt;
     const auto fileId=q.number(0),mtime=q.number(3);
     const auto op=q.text(1),encoding=q.text(2),src=q.text(4),stage=q.text(5);
-    if (fileId<=0 || q.row()) return std::nullopt;
+    if (fileId!=id || !lowerHex(op,32) || q.row()) return std::nullopt;
     const auto fields=decodeFields(encoding,10);
     if (!fields || (*fields)[0]!=op || (*fields)[1]!=src || (*fields)[2]!=stage ||
-        (*fields)[3]!=p.final || (*fields)[7]!=std::to_string(r.bytes) || (*fields)[8]!=r.sha256 ||
-        (*fields)[9]!=std::to_string(mtime) || utf8(fromUtf8(src).filename())!=p.filename ||
-        stage!=utf8(r.directory/fromUtf8("~$workbox-intake-"+op+".partial"))) return std::nullopt;
-    return Slot{true,fileId,mtime,op,encoding,std::string((*fields)[5]),std::string((*fields)[6])};
+        (*fields)[3]!=final || !recordedIdentity((*fields)[4]) || !recordedIdentity((*fields)[5]) ||
+        !recordedIdentity((*fields)[6]) || (*fields)[7]!=std::to_string(bytes) || (*fields)[8]!=sha ||
+        (*fields)[9]!=std::to_string(mtime) || utf8(fromUtf8(src).filename())!=filename ||
+        stage!=utf8(directory/fromUtf8("~$workbox-intake-"+op+".partial"))) return std::nullopt;
+    return CopiedAnchor{fileId,mtime,bytes,op,encoding,std::string((*fields)[5]),std::string((*fields)[6]),
+                        final,filename,sha};
+}
+#ifdef _WIN32
+// SQLite NOCASE is ASCII-only; NTFS path spelling can additionally differ by
+// Unicode ordinal case. The old path-count guard stays, and this metadata-only
+// check rejects collisions in that broader *native* spelling domain. It never
+// opens a foreign registered path or grants permission from it.
+bool nativePathCardinality(sqlite3* db,const Paths& paths,const Slot& slot)
+{
+    const auto ordinalLess=[](const std::wstring& a,const std::wstring& b){
+        require(a.size()<32767 && b.size()<32767);
+        const auto result=CompareStringOrdinal(a.data(),static_cast<int>(a.size()),
+                                               b.data(),static_cast<int>(b.size()),TRUE);
+        require(result!=0);
+        return result==CSTR_LESS_THAN;
+    };
+    auto spelling=[](std::string_view text){
+        auto p=fromUtf8(text).lexically_normal();
+        p.make_preferred();
+        auto native=p.native();
+        // Also block a registered device-prefix spelling of the same local
+        // path. It is never an allowed source or target in the actual backend.
+        if(native.starts_with(L"\\\\?\\") && native.size()>6 &&
+           native[5]==L':' && native[6]==L'\\')native.erase(0,4);
+        return native;
+    };
+    struct Count{int expected{},seen{};};
+    std::map<std::wstring,Count,decltype(ordinalLess)> targets(ordinalLess);
+    targets.emplace(spelling(paths.final),Count{slot.duplicate?1:0,0});
+    for(const auto& sibling:slot.siblings)
+        if(!targets.emplace(spelling(sibling.finalPath),Count{1,0}).second)return false;
+    Query rows(db,"SELECT path FROM work_files");
+    while(rows.row()){
+        const auto path=spelling(rows.text(0));
+        const auto found=targets.find(path);
+        if(found!=targets.end() && ++found->second.seen>found->second.expected)return false;
+    }
+    return std::all_of(targets.begin(),targets.end(),[](const auto& item){return item.second.expected==item.second.seen;});
+}
+#endif
+std::optional<Slot> selectSlot(sqlite3* db,const AnonymousIntakeChoice& c,const OrdinaryStageRequest& r,const Paths& p)
+{
+    // A path collision is not a project collision. Every existing row in
+    // the chosen project must independently prove its copied anchor, scope,
+    // exact workspace and receipt; never hide an ambiguous/unproven row.
+    Query rows(db,"SELECT id,path,filename,sha256,size FROM work_files WHERE project_id=? ORDER BY id");
+    Query target(db,"SELECT count(*) FROM work_files WHERE path=? COLLATE NOCASE");
+    if(!target.bind(p.final).row())return std::nullopt;
+    const auto targetCount=target.number(0);
+    if(targetCount<0 || targetCount>1)return std::nullopt;
+    Slot slot;
+    std::size_t count=0;
+    std::vector<std::string> payloads;
+    std::string directory;
+    rows.bind(c.projectId);
+    while(rows.row()){
+        if(++count>maximumVisibleOrdinaryFiles)return std::nullopt;
+        const auto anchor=selectCopiedAnchor(db,c,r.directory,p.workspace,rows.number(0),rows.text(1),
+                                             rows.text(2),rows.text(3),rows.number(4));
+        if(!anchor || (!directory.empty() && directory!=anchor->directoryId) ||
+           std::find(payloads.begin(),payloads.end(),anchor->payloadId)!=payloads.end())return std::nullopt;
+        directory=anchor->directoryId;payloads.push_back(anchor->payloadId);
+        if(anchor->finalPath==p.final){
+            if(slot.duplicate || targetCount!=1 || anchor->filename!=p.filename ||
+               anchor->sha256!=r.sha256 || anchor->bytes!=r.bytes)return std::nullopt;
+            static_cast<CopiedAnchor&>(slot)=*anchor;
+            slot.duplicate=true;
+        }else slot.siblings.push_back(*anchor);
+    }
+    // A case-insensitive match to another path/project, or an over-limit
+    // new row, is not a deduplication proof and cannot authorize copying.
+    if((targetCount!=0)!=slot.duplicate || (!slot.duplicate && count==maximumVisibleOrdinaryFiles))
+        return std::nullopt;
+#ifdef _WIN32
+    if(!nativePathCardinality(db,p,slot))return std::nullopt;
+#endif
+    return slot;
+}
+
+bool anchorMatches(const CopiedAnchor& anchor,const OrdinarySourceFingerprint& proof)
+{
+    return proof.bytes==anchor.bytes && proof.sha256==anchor.sha256 && proof.mtimeNs==anchor.mtimeNs &&
+        identityKey(proof.identity)==anchor.payloadId && identityKey(proof.directoryIdentity)==anchor.directoryId;
+}
+std::optional<std::vector<RetainedOrdinaryMaterial>> retainSiblings(const Slot& slot,std::stop_token stop)
+{
+    std::vector<RetainedOrdinaryMaterial> held;
+    held.reserve(slot.siblings.size());
+    for(const auto& anchor:slot.siblings){
+        if(stop.stop_requested())return std::nullopt;
+        auto path=fromUtf8(anchor.finalPath);
+        VerifiedOrdinaryWord lease;
+        if(!lease.retain(path,stop))return std::nullopt;
+        const auto proof=lease.fingerprint();
+        if(!proof || !anchorMatches(anchor,*proof) || !lease.matches(*proof))return std::nullopt;
+        held.push_back({anchor.fileId,std::move(path),*proof,std::move(lease)});
+    }
+    return held;
+}
+bool siblingsMatch(const Slot& slot,std::span<const RetainedOrdinaryMaterial> held)
+{
+    if(slot.siblings.size()!=held.size())return false;
+    for(std::size_t i=0;i<held.size();++i){
+        const auto& anchor=slot.siblings[i];
+        const auto& material=held[i];
+        if(anchor.fileId!=material.workFileId || anchor.finalPath!=utf8(material.path) ||
+           !anchorMatches(anchor,material.proof) || !material.matches())return false;
+    }
+    return true;
+}
+bool hasUnresolved(sqlite3* db,std::int64_t project)
+{
+    Query q(db,"SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE project_id=? AND phase!='committed'");
+    return q.bind(project).row();
 }
 
 std::string pairEvidenceKey(const OrdinaryPairEvidence& e,const OrdinaryStageRequest& r,const Slot& slot)
@@ -363,6 +501,11 @@ WHERE o.op_id=? AND o.phase='committed' AND o.request_key=? AND o.evidence IS NO
 }
 }
 
+bool retainedOrdinaryMaterialsMatch(std::span<const RetainedOrdinaryMaterial> held) noexcept
+{
+    return std::all_of(held.begin(),held.end(),[](const auto& material){return material.matches();});
+}
+
 namespace {
 DurableIntakeReceipt intakeImpl(
     sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input,std::stop_token stop,
@@ -390,10 +533,7 @@ DurableIntakeReceipt intakeImpl(
                 possibleReservation=true;
                 return readReceipt(db,choice,r,p,State::replayed_receipt);
             }
-            {
-                Query unresolved(db,"SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE project_id=? AND phase!='committed'");
-                if (unresolved.bind(choice.projectId).row()) return {State::pending,0,0};
-            }
+            if(hasUnresolved(db,choice.projectId))return {State::pending,0,0};
             const auto candidate=selectSlot(db,choice,r,p);
             if (!candidate) return {}; // same name different bytes or ambiguous/unproven history
             selected=*candidate;
@@ -411,6 +551,13 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved')
             tx.commit();
         }
         const auto pending=DurableIntakeReceipt{State::pending,0,0};
+        // The reserved per-project intent remains exclusive while all previously
+        // copied siblings are hashed, with no SQLite writer held. If one is
+        // missing, tampered, replaced or ambiguously registered, retain the
+        // reservation for reconciliation instead of publishing another material.
+        if(!sqlite3_get_autocommit(db)||stop.stop_requested())return pending;
+        auto heldSiblings=retainSiblings(selected,stop);
+        if(!heldSiblings || !siblingsMatch(selected,*heldSiblings))return pending;
         auto requestMatches=[&](const OrdinaryStageRequest& staged) {
             return staged.source==r.source && staged.directory==r.directory &&
                 staged.operationId==r.operationId && staged.bytes==r.bytes && staged.sha256==r.sha256 &&
@@ -418,7 +565,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved')
         };
         auto current=[&](const char* phase) {
             if (!freshForReview() || existing(db,choice,r,p)!=Existing::samePending ||
-                selectSlot(db,choice,r,p)!=selected) return false;
+                selectSlot(db,choice,r,p)!=selected || !siblingsMatch(selected,*heldSiblings)) return false;
             Query q(db,"SELECT 1 FROM wb_cpp_ordinary_intake_ops WHERE op_id=? AND request_key=? AND phase=? AND kind=? AND anchor_op_id=?");
             return q.bind(r.operationId,p.key,phase,selected.duplicate?"duplicate":"copied",selected.anchorOp).row();
         };
@@ -464,7 +611,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved')
             intent=stage.intent();
             if (!intent || intent->operationId!=r.operationId || utf8(intent->stagedPath)!=p.stage ||
                 utf8(intent->sourcePath)!=p.source || utf8(intent->finalPath)!=p.final ||
-                intent->verifiedBytes!=r.bytes || intent->verifiedSha256!=r.sha256) return pending;
+                intent->verifiedBytes!=r.bytes || intent->verifiedSha256!=r.sha256 ||
+                (!selected.siblings.empty()&&identityKey(intent->directoryIdentity)!=selected.siblings.front().directoryId)) return pending;
             verifiedEvidence=evidenceKey(*intent);
             mtimeNs=intent->mtimeNs;
         }
@@ -528,10 +676,17 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=?,event_id=?
             commitReceipt.bind(fileId,eventId,r.operationId,p.key,verifiedEvidence).done();
             require(sqlite3_changes(db)==1);
             const auto heldVerified=[&] {
+                if(!siblingsMatch(selected,*heldSiblings))return false;
                 if (selected.duplicate) return pairProof && pair.matches(*pairProof) && !stop.stop_requested();
                 return intent && stage.recheckPublishedIntent(*intent)==OrdinaryStageResult::published;
             };
-            if (!freshForReview() || !heldVerified()) return pending;
+            const auto completeAnchors=[&] {
+                const auto now=selectSlot(db,choice,r,p);
+                return now && now->duplicate && now->fileId==fileId && now->siblings==selected.siblings &&
+                    (selected.duplicate ? static_cast<const CopiedAnchor&>(*now)==static_cast<const CopiedAnchor&>(selected)
+                                        : now->anchorOp==r.operationId && now->originalEvidence==verifiedEvidence);
+            };
+            if (!freshForReview() || !heldVerified() || !completeAnchors()) return pending;
             // Triggers can silently suppress/alter an INSERT or status UPDATE.
             // Validate exact metadata plus pending status before committing all rows.
             const auto checked=readReceipt(db,choice,r,p,State::committed);
@@ -539,15 +694,22 @@ UPDATE wb_cpp_ordinary_intake_ops SET phase='committed',file_id=?,event_id=?
                 checked.intakeEventId!=eventId || checked.kind!=(selected.duplicate?IntakeReceiptKind::duplicate:IntakeReceiptKind::copied))
                 return pending;
             // One last held-handle ADS/identity/mtime check immediately before commit.
-            if (!freshForReview() || !heldVerified()) return pending;
+            if (!freshForReview() || !heldVerified() || !completeAnchors()) return pending;
             tx.commit();
         }
         // Fresh readback of exactly one matching committed file and log receipt.
         // Holds stage's published handle through this boundary.
         {
             Transaction readback(db,false);
-            if (!freshForReview()) return pending;
+            if (!freshForReview() || !siblingsMatch(selected,*heldSiblings)) return pending;
+            const auto now=selectSlot(db,choice,r,p);
             const auto receipt=readReceipt(db,choice,r,p,State::committed);
+            if(!now || !now->duplicate || now->siblings!=selected.siblings ||
+               (selected.duplicate ? static_cast<const CopiedAnchor&>(*now)!=static_cast<const CopiedAnchor&>(selected)
+                                   : now->anchorOp!=r.operationId || now->originalEvidence!=verifiedEvidence) ||
+               !siblingsMatch(selected,*heldSiblings) ||
+               (selected.duplicate ? !pairProof||!pair.matches(*pairProof)
+                   : !intent||stage.recheckPublishedIntent(*intent)!=OrdinaryStageResult::published))return pending;
             readback.commit();
             return receipt;
         }
@@ -578,9 +740,10 @@ DurableIntakeReceipt intakeAnonymousRegisteredWord(
 
 DurableIntakeReceipt lookupAnonymousRegisteredWord(
     sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input,
-    const AnonymousFileReviewCheck& checkedReview)
+    const AnonymousFileReviewCheck& checkedReview,const OrdinarySourceFingerprint* targetProof,
+    std::span<const RetainedOrdinaryMaterial> siblings)
 {
-    if(!db || !sqlite3_get_autocommit(db)) return {};
+    if(!db || !sqlite3_get_autocommit(db) || (!targetProof&&!siblings.empty())) return {};
     for(auto* q=sqlite3_next_stmt(db,nullptr);q;q=sqlite3_next_stmt(db,q))
         if(sqlite3_stmt_busy(q)) return {};
     try {
@@ -593,7 +756,15 @@ DurableIntakeReceipt lookupAnonymousRegisteredWord(
             if(fresh(db,choice,r,p)&&(!checkedReview||checkedReview(db,choice,r))) {
                 const auto stored=existing(db,choice,r,p);
                 if(stored==Existing::samePending)receipt={State::pending,0,0};
-                else if(stored==Existing::sameCommitted)receipt=readReceipt(db,choice,r,p,State::replayed_receipt);
+                else if(stored==Existing::sameCommitted){
+                    receipt=readReceipt(db,choice,r,p,State::replayed_receipt);
+                    if(targetProof){
+                        const auto slot=selectSlot(db,choice,r,p);
+                        if(!slot||!slot->duplicate||hasUnresolved(db,choice.projectId)||
+                           !anchorMatches(*slot,*targetProof)||!siblingsMatch(*slot,siblings))
+                            receipt={State::pending,0,0};
+                    }
+                }
             }
             snapshot.commit();
         }
@@ -605,8 +776,9 @@ DurableIntakeReceipt lookupAnonymousRegisteredWord(
 
 std::optional<VerifiedOrdinaryWord> retainAnonymousWordReceiptPayload(
     sqlite3* db,const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& input,
-    const DurableIntakeReceipt& expected,std::stop_token stop)
+    const DurableIntakeReceipt& expected,std::stop_token stop,std::vector<RetainedOrdinaryMaterial>* siblings)
 {
+    if(siblings)siblings->clear();
     if(!db || !sqlite3_get_autocommit(db) || stop.stop_requested())return std::nullopt;
     for(auto* q=sqlite3_next_stmt(db,nullptr);q;q=sqlite3_next_stmt(db,q))
         if(sqlite3_stmt_busy(q))return std::nullopt;
@@ -616,7 +788,7 @@ std::optional<VerifiedOrdinaryWord> retainAnonymousWordReceiptPayload(
            (expected.state!=State::committed && expected.state!=State::replayed_receipt))return std::nullopt;
         const auto p=paths(choice,r);
         auto inspect=[&]()->std::optional<Slot>{
-            if(!fresh(db,choice,r,p))return std::nullopt;
+            if(!fresh(db,choice,r,p)||hasUnresolved(db,choice.projectId))return std::nullopt;
             const auto actual=readReceipt(db,choice,r,p,State::replayed_receipt);
             if(actual.state!=State::replayed_receipt || actual.workFileId!=expected.workFileId ||
                 actual.intakeEventId!=expected.intakeEventId || actual.kind!=expected.kind)return std::nullopt;
@@ -628,25 +800,27 @@ std::optional<VerifiedOrdinaryWord> retainAnonymousWordReceiptPayload(
             prior=inspect();
             snapshot.commit();
         }
-        if(!prior || !prior->duplicate || stop.stop_requested())return std::nullopt;
+        if(!prior || !prior->duplicate || (!siblings&&!prior->siblings.empty()) || stop.stop_requested())return std::nullopt;
+        auto other=retainSiblings(*prior,stop);
+        if(!other)return std::nullopt;
         VerifiedOrdinaryWord held;
         if(!held.retain(r.directory/r.source.filename(),stop))return std::nullopt;
         const auto proof=held.fingerprint();
-        if(!proof||proof->bytes!=r.bytes||proof->sha256!=r.sha256||proof->mtimeNs!=prior->mtimeNs||
-            identityKey(proof->identity)!=prior->payloadId||
-            identityKey(proof->directoryIdentity)!=prior->directoryId)return std::nullopt;
+        if(!proof||!anchorMatches(*prior,*proof))return std::nullopt;
         {
             Transaction snapshot(db,false);
-            if(inspect()!=prior || !held.matches(*proof) || stop.stop_requested())return std::nullopt;
+            if(inspect()!=prior || !held.matches(*proof) || !siblingsMatch(*prior,*other) ||
+               stop.stop_requested())return std::nullopt;
             snapshot.commit();
         }
+        if(siblings)*siblings=std::move(*other);
         return std::optional<VerifiedOrdinaryWord>{std::move(held)};
     }catch(...){return std::nullopt;}
 }
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
 bool verifyAnonymousWordReceiptSnapshot(sqlite3* db,const fs::path& fixtureOrigin,
     const AnonymousIntakeChoice& c,const OrdinaryStageRequest& input,const DurableIntakeReceipt& expected,
-    const OrdinarySourceFingerprint& proof) try {
+    const OrdinarySourceFingerprint& proof,std::span<const RetainedOrdinaryMaterial> siblings) try {
     if(!db||!sqlite3_get_autocommit(db)||
        (expected.state!=State::committed&&expected.state!=State::replayed_receipt)||
        expected.kind==IntakeReceiptKind::none)return false;
@@ -667,14 +841,13 @@ bool verifyAnonymousWordReceiptSnapshot(sqlite3* db,const fs::path& fixtureOrigi
            AND generation=? AND serial=? AND complete=1)sql");
       if(!marker.bind(c.account,c.sessionGeneration,c.observationSerial).row())return false;
       root=fromUtf8(marker.text(0));if(marker.row())return false; }
-    if(fixtureOrigin!=root/"fixture.sqlite"||!registeredFixtureFacts(db,c,r,p,root))return false;
+    if(fixtureOrigin!=root/"fixture.sqlite"||!registeredFixtureFacts(db,c,r,p,root)||hasUnresolved(db,c.projectId))return false;
     const auto actual=readReceipt(db,c,r,p,State::replayed_receipt);
     const auto slot=selectSlot(db,c,r,p);
     if(actual.state!=State::replayed_receipt||actual.kind!=expected.kind||
        actual.workFileId!=expected.workFileId||actual.intakeEventId!=expected.intakeEventId||
        !slot||!slot->duplicate||slot->fileId!=expected.workFileId||
-       proof.bytes!=r.bytes||proof.sha256!=r.sha256||proof.mtimeNs!=slot->mtimeNs||
-       identityKey(proof.identity)!=slot->payloadId||identityKey(proof.directoryIdentity)!=slot->directoryId)
+       !anchorMatches(*slot,proof)||!siblingsMatch(*slot,siblings))
         return false;
     // This specific op's immutable evidence, not only its copied anchor.
     // A duplicate is an independent event referencing the exact copied file.

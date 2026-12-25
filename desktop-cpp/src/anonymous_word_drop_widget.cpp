@@ -399,6 +399,9 @@ struct Work {
     // Hold actual registered target through board validation and completion
     // delivery; do not retain a default-stream lease in the UI indefinitely.
     std::shared_ptr<VerifiedOrdinaryWord> heldPayload;
+    // Keep the actual verified sibling payloads too, until the exact board
+    // snapshot and the GUI ACK are accepted. No material-only inferred list.
+    std::vector<RetainedOrdinaryMaterial> heldSiblings;
     std::unique_ptr<ProjectStore> verifiedBoard;
     // Worker owns this FULLMUTEX/no-wait connection until finished, then
     // hands it exclusively to GUI. No active txn/statement across handoff.
@@ -416,13 +419,14 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
         // displaying/acknowledging it; the helper does no SQL writes.
         Db db(root,true);
         if(stop.stop_requested()||!db.marker(root,s))return;
-        auto lease=retainAnonymousWordReceiptPayload(db.db,selected,*result.request,result.receipt,stop);
+        auto lease=retainAnonymousWordReceiptPayload(db.db,selected,*result.request,result.receipt,stop,&result.heldSiblings);
         if(!lease)return;
         result.heldPayload=std::make_shared<VerifiedOrdinaryWord>(std::move(*lease));
     }
     const auto proof=result.heldPayload->fingerprint();
     if(!proof)return;
-    result.payloadVerified=result.heldPayload->matches(*proof);
+    result.payloadVerified=result.heldPayload->matches(*proof) &&
+        retainedOrdinaryMaterialsMatch(result.heldSiblings);
     if(!result.payloadVerified || stop.stop_requested())return;
     // Start the SAME dedicated observer before constructing the whole board
     // snapshot. A disjoint receipt may commit/ACK while this read is paused.
@@ -445,7 +449,7 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
     if(!route||route->projection.ordinalNeedsProof||route->fenceKey!=result.request->reviewFenceKey)return;
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
     if(requireCompleteBoard && !board->verifiesAnonymousWordReceipt(
-        selected,*result.request,result.receipt,*proof))return;
+        selected,*result.request,result.receipt,*proof,result.heldSiblings))return;
 #else
     if(requireCompleteBoard)return; // no same-board fixture hook in old independent target
 #endif
@@ -456,11 +460,21 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
     if(found==rows.projects.end())return;
     const auto materials=board->listRegisteredMaterials(selected.projectId);
     result.materialCount=materials.files.size();
+    // Every registered ordinary row is in the exact verified receipt/anchor
+    // set. The board may display the full list, not simply its newest row.
+    auto exactMaterialCount=[&](std::string_view filename,std::int64_t bytes){
+        return std::count_if(materials.files.begin(),materials.files.end(),[&](const auto& f){
+            return !f.zipArchive && f.filename==filename && f.bytes==bytes;
+        })==1;
+    };
     result.boardReadBack=!materials.incomplete && !materials.unavailable &&
-        materials.files.size()==1 && !materials.files.front().zipArchive &&
-        materials.files.front().filename==utf8(result.request->source.filename()) &&
-        materials.files.front().bytes==result.request->bytes;
-    result.payloadVerified=result.heldPayload->matches(*proof);
+        materials.files.size()==1+result.heldSiblings.size() &&
+        exactMaterialCount(utf8(result.request->source.filename()),result.request->bytes) &&
+        std::all_of(result.heldSiblings.begin(),result.heldSiblings.end(),[&](const auto& sibling){
+            return exactMaterialCount(utf8(sibling.path.filename()),sibling.proof.bytes);
+        });
+    result.payloadVerified=result.heldPayload->matches(*proof) &&
+        retainedOrdinaryMaterialsMatch(result.heldSiblings);
     result.boardReadBack=result.boardReadBack && result.payloadVerified && !stop.stop_requested();
     if(!result.boardReadBack)return;
     // Reconfirm current live receipt and exact review proof on the observer
@@ -472,12 +486,12 @@ void readBoard(Work& result,const fs::path& root,const AnonymousDropScope& s,con
         result.boardReadBack=false;return;
     }
     const auto actual=lookupAnonymousRegisteredWord(ack->db,selected,*result.request,
-                                                     reviewCheck(root,s,result.request->source,memo));
+        reviewCheck(root,s,result.request->source,memo),&*proof,result.heldSiblings);
     const auto after=dataVersion(ack->db);
     if(!before||after!=before||!sqlite3_get_autocommit(ack->db)||actual.connectionMustClose||
        actual.state!=DurableIntakeState::replayed_receipt||actual.kind!=result.receipt.kind||
        actual.workFileId!=result.receipt.workFileId||actual.intakeEventId!=result.receipt.intakeEventId||
-       !result.heldPayload->matches(*proof)||stop.stop_requested()) {
+       !result.heldPayload->matches(*proof)||!retainedOrdinaryMaterialsMatch(result.heldSiblings)||stop.stop_requested()) {
         result.boardReadBack=false;return;
     }
     result.ackVersion=after;
@@ -828,10 +842,10 @@ void AnonymousWordDropWidget::selectCurrent() {
                 try {
                     const auto proof=result->heldPayload?result->heldPayload->fingerprint():std::nullopt;
                     if(!result->verifiedBoard || !result->request || !proof ||
-                       !result->heldPayload->matches(*proof) ||
+                       !result->heldPayload->matches(*proof) || !retainedOrdinaryMaterialsMatch(result->heldSiblings) ||
                        !boardAdopter_(scope,choice,*result->request,r,std::move(*result->verifiedBoard),
-                                      *result->heldPayload,*proof) ||
-                       !result->heldPayload->matches(*proof)) {
+                                      *result->heldPayload,*proof,result->heldSiblings) ||
+                       !result->heldPayload->matches(*proof) || !retainedOrdinaryMaterialsMatch(result->heldSiblings)) {
                         if(boardInvalidator_)boardInvalidator_(scope,false);
                         setPhase(AnonymousDropPhase::pending,QStringLiteral("收件已登记，原看板尚未核对；请勿重复提交"));return;
                     }
@@ -866,7 +880,8 @@ void AnonymousWordDropWidget::selectCurrent() {
                     const auto proof=result->heldPayload?result->heldPayload->fingerprint():std::nullopt;
                     const auto live=currentScope();
                     if(dataVersion(ack)==result->ackVersion&&result->ackDb->marker(root_,scope)&&
-                       live&&samePacket(*live,scope)&&proof&&result->heldPayload->matches(*proof)) {
+                       live&&samePacket(*live,scope)&&proof&&result->heldPayload->matches(*proof)&&
+                       retainedOrdinaryMaterialsMatch(result->heldSiblings)) {
                         // Linearization point. Only private in-memory ACK, no Qt
                         // status signals and no writes to the source/fixture DB.
                         visibleReceipt_=r;

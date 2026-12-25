@@ -569,8 +569,9 @@ void ProjectStore::CloseDatabase::operator()(sqlite3* connection) const noexcept
 
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
 bool ProjectStore::verifiesAnonymousWordReceipt(const AnonymousIntakeChoice& choice,const OrdinaryStageRequest& request,
-    const DurableIntakeReceipt& receipt,const OrdinarySourceFingerprint& proof) const {
-    return verifyAnonymousWordReceiptSnapshot(connection_.get(),anonymousFixtureOrigin_,choice,request,receipt,proof);
+    const DurableIntakeReceipt& receipt,const OrdinarySourceFingerprint& proof,
+    std::span<const RetainedOrdinaryMaterial> siblings) const {
+    return verifyAnonymousWordReceiptSnapshot(connection_.get(),anonymousFixtureOrigin_,choice,request,receipt,proof,siblings);
 }
 void ProjectStore::denyAnonymousBoardProjectReadForTest() {
     auto* db=connection_.get();

@@ -104,7 +104,7 @@ public:
     using ScopeProvider=std::function<std::optional<AnonymousDropScope>()>;
     using BoardAdopter=std::function<bool(const AnonymousDropScope&,const AnonymousIntakeChoice&,
         const OrdinaryStageRequest&,const DurableIntakeReceipt&,ProjectStore&&,
-        const VerifiedOrdinaryWord&,const OrdinarySourceFingerprint&)>;
+        const VerifiedOrdinaryWord&,const OrdinarySourceFingerprint&,std::span<const RetainedOrdinaryMaterial>)>;
     // On failed post-render ACK, rebuild only from a fresh trusted snapshot
     // with all unresolved receipts masked, never display the rejected store.
     using BoardInvalidator=std::function<void(const AnonymousDropScope&,bool recoverSafeOthers)>;

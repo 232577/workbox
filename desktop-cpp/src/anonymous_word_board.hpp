@@ -55,7 +55,8 @@ private:
                  const VerifiedOrdinaryWord* held=nullptr,const OrdinarySourceFingerprint* proof=nullptr,
                  const std::function<bool()>* observer=nullptr);
     bool adopt(const AnonymousDropScope&,const AnonymousIntakeChoice&,const OrdinaryStageRequest&,
-        const DurableIntakeReceipt&,ProjectStore&&,const VerifiedOrdinaryWord&,const OrdinarySourceFingerprint&);
+        const DurableIntakeReceipt&,ProjectStore&&,const VerifiedOrdinaryWord&,const OrdinarySourceFingerprint&,
+        std::span<const RetainedOrdinaryMaterial>);
     void invalidate(const AnonymousDropScope&,bool recoverSafeOthers=false);
     std::filesystem::path root_,db_;
     ScopeProvider provider_;

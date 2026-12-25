@@ -104,8 +104,10 @@ static void afterDuplicateEvent(sqlite3_context* context,int,sqlite3_value**) no
 
 int main(int argc, char** argv) try {
     CHECK(argc==8);
-    const bool repeat=std::string_view(argv[1])=="replay";
-    CHECK(repeat || std::string_view(argv[1])=="exercise");
+    const auto mode=std::string_view(argv[1]);
+    const bool two=mode=="two-exercise" || mode=="two-replay";
+    const bool repeat=mode=="replay" || mode=="two-replay";
+    CHECK(repeat || two || mode=="exercise");
     const std::string digest=argv[2];
     const auto bytes=std::stoll(argv[3]);
     const auto root=fs::current_path();
@@ -135,6 +137,122 @@ int main(int argc, char** argv) try {
     auto intake=[&](Database& db,int project,unsigned op) {
         return intakeAnonymousRegisteredWord(db.db,choice(project),req(project,op));
     };
+    if(two){
+        // Separate actual NTFS fixture mode; do not alter any old scenarios.
+        Database db;
+        const auto a=req(1,1), b=longReq(1,2);
+        auto c=req(1,3);c.source=root/"incoming"/L"Änonyme.docx";
+        const auto targetA=a.directory/a.source.filename(),targetB=b.directory/b.source.filename(),
+                   targetC=c.directory/c.source.filename();
+        const auto checkHeld=[&](const OrdinaryStageRequest& request,const DurableIntakeReceipt& receipt,
+                                std::int64_t firstSibling,std::int64_t secondSibling){
+            std::vector<RetainedOrdinaryMaterial> others;
+            auto held=retainAnonymousWordReceiptPayload(db.db,choice(1),request,receipt,{},&others);
+            CHECK(held&&others.size()==2&&others[0].workFileId==firstSibling&&others[1].workFileId==secondSibling);
+            const auto proof=held->fingerprint();CHECK(proof&&held->matches(*proof)&&retainedOrdinaryMaterialsMatch(others));
+            const auto reread=lookupAnonymousRegisteredWord(db.db,choice(1),request,{},&*proof,others);
+            CHECK(reread.state==S::replayed_receipt&&reread.workFileId==receipt.workFileId&&reread.intakeEventId==receipt.intakeEventId);
+            CHECK(!retainAnonymousWordReceiptPayload(db.db,choice(1),request,receipt)); // cannot silently forget siblings
+        };
+        const auto first=intakeAnonymousRegisteredWord(db.db,choice(1),a);
+        CHECK(first.state==(repeat?S::replayed_receipt:S::committed)&&first.workFileId==1&&first.intakeEventId==1);
+        if(!repeat){
+            std::stop_source cancel;cancel.request_stop();
+            CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),b,cancel.get_token()).state==S::refused&&!fs::exists(targetB));
+            auto wrong=choice(1);wrong.remoteRound=2;CHECK(intakeAnonymousRegisteredWord(db.db,wrong,b).state==S::refused);
+            wrong=choice(1);wrong.account="fixture-other";CHECK(intakeAnonymousRegisteredWord(db.db,wrong,b).state==S::refused);
+            auto conflictReq=a;conflictReq.source=conflict;conflictReq.sha256=conflictDigest;
+            conflictReq.bytes=conflictBytes;conflictReq.operationId=id(30);
+            CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),conflictReq).state==S::refused);
+            db.sql("INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns) "
+                   "SELECT 2,source_path,path,filename,size,sha256,mtime_ns FROM work_files WHERE id=1");
+            CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),b).state==S::refused);
+            db.sql("DELETE FROM work_files WHERE project_id=2"); // explicit anonymous fixture metadata only
+        }
+        Database other;
+        bool copyHook=false;
+        if(!repeat)duringCopy=[&]{
+            copyHook=true;
+            CHECK(sqlite3_get_autocommit(db.db)&&sqlite3_get_autocommit(other.db));
+            CHECK(intakeAnonymousRegisteredWord(other.db,choice(1),c).state==S::pending);
+            HANDLE forbidden=CreateFileW(targetA.c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                                         nullptr,OPEN_EXISTING,0,nullptr);
+            const auto result=GetLastError();
+            if(forbidden!=INVALID_HANDLE_VALUE)CloseHandle(forbidden);
+            CHECK(forbidden==INVALID_HANDLE_VALUE&&result==ERROR_SHARING_VIOLATION);
+        };
+        const auto second=intakeAnonymousRegisteredWord(db.db,choice(1),b);duringCopy={};
+        CHECK((repeat||copyHook)&&second.state==(repeat?S::replayed_receipt:S::committed)&&
+              second.workFileId==2&&second.intakeEventId==2);
+        const auto third=intakeAnonymousRegisteredWord(db.db,choice(1),c);
+        CHECK(third.state==(repeat?S::replayed_receipt:S::committed)&&third.workFileId==3&&third.intakeEventId==3);
+        CHECK(data(targetA)==original&&data(targetB)==longOriginal&&data(targetC)==original);
+        const auto p1=fixtureIdentity(targetA),p2=fixtureIdentity(targetB),p3=fixtureIdentity(targetC);
+        CHECK(std::memcmp(p1.FileId.Identifier,p2.FileId.Identifier,16)!=0&&
+              std::memcmp(p1.FileId.Identifier,p3.FileId.Identifier,16)!=0&&
+              std::memcmp(p2.FileId.Identifier,p3.FileId.Identifier,16)!=0);
+        if(!repeat){
+            // SQLite NOCASE does not equate Ä/ä; actual NTFS ordinal case
+            // comparison must nevertheless block this foreign path collision.
+            db.sql("INSERT INTO work_files(project_id,source_path,path,filename,size,sha256,mtime_ns) "
+                   "SELECT 2,source_path,replace(path,'Ä','ä'),filename,size,sha256,mtime_ns FROM work_files WHERE id=3");
+            CHECK(intakeAnonymousRegisteredWord(db.db,choice(1),redropReq(1,41)).state==S::refused);
+            db.sql("DELETE FROM work_files WHERE project_id=2");
+        }
+        const auto dupA=intakeAnonymousRegisteredWord(db.db,choice(1),redropReq(1,42));
+        const auto dupB=intakeAnonymousRegisteredWord(db.db,choice(1),longReq(1,43));
+        CHECK(dupA.state==(repeat?S::replayed_receipt:S::committed)&&dupA.kind==IntakeReceiptKind::duplicate&&
+              dupA.workFileId==1&&dupA.intakeEventId==4);
+        CHECK(dupB.state==(repeat?S::replayed_receipt:S::committed)&&dupB.kind==IntakeReceiptKind::duplicate&&
+              dupB.workFileId==2&&dupB.intakeEventId==5);
+        checkHeld(a,first,2,3);checkHeld(b,second,1,3);checkHeld(c,third,1,2);
+        checkHeld(redropReq(1,42),dupA,2,3);checkHeld(longReq(1,43),dupB,1,3);
+        if(repeat)return 0;
+        // Fault after second publication: first receipt/material stays intact,
+        // second exact prepared intent blocks every retry; no fake rollback of rename.
+        CHECK(intake(db,7,70).state==S::committed);
+        db.sql("CREATE TRIGGER second_fault BEFORE INSERT ON file_intake_events "
+               "WHEN NEW.project_id=7 AND NEW.filename='long-copy.docx' "
+               "BEGIN SELECT RAISE(ABORT,'second filename fault'); END");
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(7),longReq(7,71)).state==S::pending);
+        CHECK(data(req(7,70).directory/src.filename())==original&&data(longReq(7,71).directory/longSource.filename())==longOriginal);
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(7),longReq(7,72)).state==S::pending);
+        auto old=intake(db,7,70);CHECK(old.state==S::replayed_receipt);
+        CHECK(!retainAnonymousWordReceiptPayload(db.db,choice(7),req(7,70),old)); // unresolved sibling masks presentation
+        // Current scope changes during actual second file copy; no stale publish.
+        CHECK(intake(db,16,160).state==S::committed);
+        duringCopy=[&]{other.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=8 WHERE singleton=1");};
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(16),longReq(16,161)).state==S::pending);
+        duringCopy={};other.sql("UPDATE wb_cpp_intake_fixture_scope SET serial=7 WHERE singleton=1");
+        CHECK(!fs::exists(longReq(16,161).directory/longSource.filename()));
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(16),longReq(16,162)).state==S::pending);
+        // Existing sibling's actual bytes differ despite same ID/size/mtime.
+        CHECK(intake(db,17,170).state==S::committed);
+        const auto damaged=req(17,170).directory/src.filename();
+        auto corrupt=original;corrupt.back()^=1;
+        const auto time=filetime(damaged);fixtureWrite(damaged,corrupt);setFiletime(damaged,time);
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(17),longReq(17,171)).state==S::pending);
+        CHECK(!fs::exists(longReq(17,171).directory/longSource.filename())&&data(damaged)==corrupt);
+        // Same bytes/mtime but replacement identity cannot satisfy sibling anchor.
+        CHECK(intake(db,18,180).state==S::committed);
+        const auto replaced=req(18,180).directory/src.filename(),replacement=replaced.parent_path()/"replacement.tmp";
+        const auto oldTime=filetime(replaced);fixtureWrite(replacement,original);setFiletime(replacement,oldTime);
+        CHECK(fs::remove(replaced));fs::rename(replacement,replaced);
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(18),longReq(18,181)).state==S::pending);
+        CHECK(!fs::exists(longReq(18,181).directory/longSource.filename())&&data(replaced)==original);
+        // A late ADS on a sibling during the *new* real copy must fail the
+        // held-sibling recheck, even if the source and new target are perfect.
+        CHECK(intake(db,19,190).state==S::committed);
+        const auto sibling=req(19,190).directory/src.filename();
+        const auto ads=fs::path(sibling.native()+L":late_sibling");
+        bool adsCreated=false;duringCopy=[&]{adsCreated=fixtureAddAds(ads);CHECK(adsCreated);};
+        CHECK(intakeAnonymousRegisteredWord(db.db,choice(19),longReq(19,191)).state==S::pending);
+        duringCopy={};
+        CHECK(adsCreated&&data(ads)=="late"&&data(sibling)==original&&!fs::exists(longReq(19,191).directory/longSource.filename()));
+        CHECK(data(src)==original&&data(redrop)==original&&data(longSource)==longOriginal&&data(c.source)==original);
+        std::cout<<"independent NTFS material anchors, copies, duplicates, late faults and unresolved fence exercised\n";
+        return 0;
+    }
     {
         Database db;
         auto first=intake(db,1,1);

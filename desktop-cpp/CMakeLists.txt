@@ -354,6 +354,19 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/experiments/test_delivery_attempt_journal.py"
                 "$<TARGET_FILE:delivery_attempt_journal_test>")
     set_tests_properties(cpp_durable_attempt_journal PROPERTIES TIMEOUT 20)
+    add_executable(durable_word_two_slots_test tests/durable_word_two_slots_test.cpp src/zip_source_integrity.cpp)
+    target_compile_features(durable_word_two_slots_test PRIVATE cxx_std_20)
+    if(WIN32)
+        target_link_libraries(durable_word_two_slots_test PRIVATE winsqlite3 bcrypt)
+    else()
+        target_link_libraries(durable_word_two_slots_test PRIVATE SQLite::SQLite3)
+    endif()
+    if(MSVC)
+        target_compile_options(durable_word_two_slots_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME cpp_durable_two_word_slot_contract COMMAND durable_word_two_slots_test "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    set_tests_properties(cpp_durable_two_word_slot_contract PROPERTIES TIMEOUT 45)
+
     if(WIN32)
         add_executable(ordinary_file_stage_test tests/ordinary_file_stage_test.cpp src/zip_source_integrity.cpp)
         target_include_directories(ordinary_file_stage_test PRIVATE src)
@@ -379,6 +392,9 @@ if(BUILD_TESTING)
         add_test(NAME cpp_native_durable_word_first_copy COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_durable_ordinary_intake.py" "$<TARGET_FILE:durable_ordinary_intake_test>")
         set_tests_properties(cpp_native_durable_word_first_copy PROPERTIES TIMEOUT 120)
+        add_test(NAME cpp_native_durable_multiple_words COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_durable_ordinary_intake.py" "$<TARGET_FILE:durable_ordinary_intake_test>" --two-materials)
+        set_tests_properties(cpp_native_durable_multiple_words PROPERTIES TIMEOUT 180)
     endif()
 
     add_executable(project_store_intake_projection_test tests/project_store_intake_projection_test.cpp)
@@ -495,6 +511,9 @@ if(BUILD_TESTING)
             add_test(NAME cpp_board_word_picker_restart COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>" --picker-cycle)
             set_tests_properties(cpp_board_word_picker_restart PROPERTIES TIMEOUT 90)
+            add_test(NAME cpp_board_multiple_words_restart COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>" --two-cycle)
+            set_tests_properties(cpp_board_multiple_words_restart PROPERTIES TIMEOUT 150)
             add_test(NAME cpp_board_single_word_folder_restart COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_anonymous_word_board.py" "$<TARGET_FILE:anonymous_word_board_test>" --folder-cycle)
             set_tests_properties(cpp_board_single_word_folder_restart PROPERTIES TIMEOUT 110)

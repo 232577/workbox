@@ -23,9 +23,11 @@ material_cycle=len(sys.argv)==3 and sys.argv[2]=="--material-cycle"
 material_fixture_only=len(sys.argv)==2 and sys.argv[1]=="--material-fixture-only"
 annotation_cycle=len(sys.argv)==3 and sys.argv[2]=="--annotation-cycle"
 annotation_fixture_only=len(sys.argv)==2 and sys.argv[1]=="--annotation-fixture-only"
-if len(sys.argv)!=2 and not (picker_cycle or folder_cycle or material_cycle or annotation_cycle):
+two_cycle=len(sys.argv)==3 and sys.argv[2]=="--two-cycle"
+two_fixture_only=len(sys.argv)==2 and sys.argv[1]=="--two-fixture-only"
+if len(sys.argv)!=2 and not (picker_cycle or folder_cycle or material_cycle or annotation_cycle or two_cycle):
     raise SystemExit("Usage: run_anonymous_word_board.py <native-exe> OR --fixture-only")
-exe=None if sys.argv[1] in ("--fixture-only","--folder-fixture-only","--material-fixture-only","--annotation-fixture-only") else pathlib.Path(sys.argv[1]).resolve(strict=True)
+exe=None if sys.argv[1] in ("--fixture-only","--folder-fixture-only","--material-fixture-only","--annotation-fixture-only","--two-fixture-only") else pathlib.Path(sys.argv[1]).resolve(strict=True)
 with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.cwd()) as folder:
     root=pathlib.Path(folder).resolve()
     incoming=root/"incoming";incoming.mkdir()
@@ -42,6 +44,9 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
         titles.update({12:"长材料_操作手册",13:"版本系统 V1.0",14:"版本系统 V2.0",15:"版本系统 V1.0（2）",16:"未收件_申请书"})
     if annotation_cycle or annotation_fixture_only:
         titles.update({17:"长材料_移动端",18:"未收件_移动端",19:"长材料_客户备注"})
+    if two_cycle or two_fixture_only:
+        # Two visible same-name IDs; keep foreign namesake as a separate task.
+        titles[8]="外部另项目"
     sources={}
     for title in dict.fromkeys(titles.values()):
         src=incoming/(("长材料(1)" if title=="长材料" else title)+".docx")
@@ -80,6 +85,19 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
             "同名材料_任意附注.docx":"同名材料.docx"}.items():
             dest=incoming/name;dest.write_bytes((incoming/original).read_bytes())
             sources[dest.name]=(hashlib.sha256(dest.read_bytes()).hexdigest(),dest.stat().st_size,dest.stat().st_mtime_ns)
+    if two_cycle or two_fixture_only:
+        first=incoming/"同名材料.docx"
+        second=incoming/"同名材料_用户手册.docx"
+        third=incoming/"同名材料_申请表.docx"
+        with ZipFile(first,"r") as reference,ZipFile(second,"w",ZIP_STORED) as doc:
+            for name in reference.namelist():
+                data=reference.read(name)
+                if name=="word/document.xml":data=data.replace(b"Anonymous Word material ",b"Second independent manual ")
+                doc.writestr(name,data)
+        third.write_bytes(first.read_bytes())
+        assert second.read_bytes()!=first.read_bytes()==third.read_bytes()
+        for material in (second,third):
+            sources[material.name]=(hashlib.sha256(material.read_bytes()).hexdigest(),material.stat().st_size,material.stat().st_mtime_ns)
     folder_sources={}
     if folder_cycle or folder_fixture_only:
         folders=root/"incoming-folders";folders.mkdir()
@@ -127,7 +145,36 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
         db.commit()
         assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    if picker_cycle or folder_cycle or material_cycle or annotation_cycle:
+    if two_cycle:
+        assert exe is not None
+        env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"
+        subprocess.run([str(exe),"--two-write"],cwd=root,env=env,check=True,timeout=100)
+        before=hashlib.sha256(dbfile.read_bytes()).digest()
+        subprocess.run([str(exe),"--two-reopen"],cwd=root,env=env,check=True,timeout=35)
+        assert hashlib.sha256(dbfile.read_bytes()).digest()==before
+        with contextlib.closing(sqlite3.connect(dbfile)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            expected=[first,second,third]
+            files=db.execute("SELECT id,project_id,filename,source_path,path,size,sha256,mtime_ns FROM work_files ORDER BY id").fetchall()
+            assert len(files)==3
+            for index,(row,source) in enumerate(zip(files,expected),1):
+                target=work/"WB-3"/source.name
+                assert row[:5]==(index,3,source.name,str(source),str(target))
+                assert row[5:]==(sources[source.name][1],sources[source.name][0],sources[source.name][2])
+                assert target.read_bytes()==source.read_bytes() and target.stat().st_mtime_ns==sources[source.name][2]
+            assert db.execute("SELECT project_id,work_file_id,status FROM file_intake_events ORDER BY id").fetchall()==[
+                (3,1,"copied"),(3,2,"copied"),(3,3,"copied"),(3,1,"duplicate"),(3,2,"duplicate")]
+            assert db.execute("SELECT project_id,file_id,event_id,phase FROM wb_cpp_ordinary_intake_ops ORDER BY event_id").fetchall()==[
+                (3,1,1,"committed"),(3,2,2,"committed"),(3,3,3,"committed"),(3,1,4,"committed"),(3,2,5,"committed")]
+            for table in ("delivery_events","original_site_deliveries","document_version_commits","work_file_supersessions","zips"):
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone()==(0,)
+        for name,proof in sources.items():
+            src=incoming/name
+            assert (hashlib.sha256(src.read_bytes()).hexdigest(),src.stat().st_size,src.stat().st_mtime_ns)==proof
+        assert sorted(p.relative_to(work).as_posix() for p in work.rglob("*") if p.is_file())==sorted("WB-3/"+p.name for p in expected)
+        print("actual ordinary Qt stable-ID sequential multi-material copy, lost receipt recovery, duplicate and independent reopen verified")
+    elif picker_cycle or folder_cycle or material_cycle or annotation_cycle:
         if exe is None: raise SystemExit("picker cycle requires the native executable")
         env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"
         kind="annotation" if annotation_cycle else "material" if material_cycle else "folder" if folder_cycle else "picker"
@@ -158,7 +205,7 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-",dir=pathlib.Path.c
         assert [p.relative_to(work).as_posix() for p in work.rglob("*") if p.is_file()]==["WB-3/"+basename]
         print(f"single-Word {kind}, zero-write refusals, explicit ID, bytes and independent process readback verified")
     elif exe is None:
-        print("native same-board "+("open annotation " if annotation_fixture_only else "known material tail " if material_fixture_only else "single-word folder " if folder_fixture_only else "")+
+        print("native same-board "+("sequential multiple Word " if two_fixture_only else "open annotation " if annotation_fixture_only else "known material tail " if material_fixture_only else "single-word folder " if folder_fixture_only else "")+
               "exact-schema fixture creation only, not Qt execution")
     else:
         env=os.environ.copy();env["QT_QPA_PLATFORM"]="offscreen"

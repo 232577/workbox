@@ -9,7 +9,11 @@ import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 HERE = pathlib.Path(__file__).resolve().parent
-exe = pathlib.Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) > 1 else None
+two = len(sys.argv)==3 and sys.argv[2]=="--two-materials"
+two_fixture_only = len(sys.argv)==2 and sys.argv[1]=="--two-fixture-only"
+exe = pathlib.Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) > 1 and not two_fixture_only else None
+if len(sys.argv)>2 and not two: raise SystemExit("unknown native durable test mode")
+if not __debug__: raise RuntimeError("fixture assertions must not be disabled")
 with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-", dir=pathlib.Path.cwd()) as folder:
     root = pathlib.Path(folder).resolve()
     incoming = root / "incoming"
@@ -39,6 +43,7 @@ with tempfile.TemporaryDirectory(prefix="cpp-intake-fixture-", dir=pathlib.Path.
     redrop=root/"incoming-redrop"/source.name
     redrop.write_bytes(original)
     (incoming/"late-event.docx").write_bytes(original)
+    if two or two_fixture_only: (incoming/"Änonyme.docx").write_bytes(original)
     late_event_source=root/"incoming-redrop"/"late-event.docx"
     late_event_source.write_bytes(original)
     # Legitimate same-byte drop can have a different source mtime.
@@ -101,6 +106,44 @@ WHEN NEW.id=11 BEGIN SELECT RAISE(IGNORE); END;
     # No executable argument: SQL-only preflight for schema authoring, not C++ test.
     if exe is None:
         print("anonymous real-schema DDL and fixture preflight only")
+    elif two:
+        tracked=(source,redrop,conflict,long_source,incoming/"Änonyme.docx",late_event_source)
+        proofs={p:(hashlib.sha256(p.read_bytes()).hexdigest(),p.stat().st_size,p.stat().st_mtime_ns) for p in tracked}
+        for mode in ("two-exercise","two-replay"):
+            if mode=="two-replay": frozen=hashlib.sha256((root/"fixture.sqlite").read_bytes()).digest()
+            subprocess.run([str(exe),mode,digest,str(len(original)),long_digest,str(len(long_original)),conflict_digest,str(len(conflict_bytes))],
+                           cwd=root,check=True,timeout=80)
+        assert hashlib.sha256((root/"fixture.sqlite").read_bytes()).digest()==frozen
+        with contextlib.closing(sqlite3.connect(root/"fixture.sqlite")) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            files=db.execute("SELECT id,project_id,filename,size,sha256,path,source_path,mtime_ns FROM work_files ORDER BY id").fetchall()
+            assert [(i,p,n) for i,p,n,*_ in files]==[(1,1,source.name),(2,1,long_source.name),(3,1,"Änonyme.docx"),
+                (4,7,source.name),(5,16,source.name),(6,17,source.name),(7,18,source.name),(8,19,source.name)]
+            for _,pid,name,n,digest_,path,src,mtime in files:
+                target=work/f"WB-{pid}"/name;origin=incoming/name
+                assert str(target)==path and str(origin)==src
+                assert (digest_,n,mtime)==proofs[origin]
+                if pid!=17: assert target.read_bytes()==origin.read_bytes()
+                if pid!=19: assert target.stat().st_mtime_ns==mtime
+            events=db.execute("SELECT project_id,work_file_id,status FROM file_intake_events ORDER BY id").fetchall()
+            assert events==[(1,1,"copied"),(1,2,"copied"),(1,3,"copied"),(1,1,"duplicate"),(1,2,"duplicate"),
+                (7,4,"copied"),(16,5,"copied"),(17,6,"copied"),(18,7,"copied"),(19,8,"copied")]
+            assert db.execute("SELECT project_id,phase FROM wb_cpp_ordinary_intake_ops WHERE phase!='committed' ORDER BY project_id").fetchall()==[
+                (7,"prepared"),(16,"reserved"),(17,"reserved"),(18,"reserved"),(19,"reserved")]
+            assert db.execute("SELECT file_id,event_id FROM wb_cpp_ordinary_intake_ops WHERE phase='committed' ORDER BY event_id").fetchall()==[
+                (f,i) for i,(_,f,_) in enumerate(events,1)]
+            for table in ("delivery_events","original_site_deliveries","document_version_commits","work_file_supersessions","zips"):
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone()==(0,)
+            assert db.execute("SELECT count(*) FROM projects").fetchone()==(21,)
+        assert (work/"WB-7"/long_source.name).read_bytes()==long_original # real rename, unregistered on purpose
+        for pid in (16,17,18,19): assert not (work/f"WB-{pid}"/long_source.name).exists()
+        corrupt=bytearray(original);corrupt[-1]^=1
+        assert (work/"WB-17"/source.name).read_bytes()==bytes(corrupt)
+        assert pathlib.Path(str(work/"WB-19"/source.name)+":late_sibling").read_bytes()==b"late"
+        for path,proof in proofs.items():
+            assert (hashlib.sha256(path.read_bytes()).hexdigest(),path.stat().st_size,path.stat().st_mtime_ns)==proof
+        print("actual three independent Word anchors, first/second duplicate, late fault, scope and restart checks passed")
     else:
         for mode in ("exercise", "replay"):
             subprocess.run([str(exe),mode,digest,str(len(original)),long_digest,str(len(long_original)),conflict_digest,str(len(conflict_bytes))],
