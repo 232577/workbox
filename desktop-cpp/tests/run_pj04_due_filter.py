@@ -1,6 +1,7 @@
 """Actual Python main 5c4e due-date query oracle and anonymous native PJ04 runner."""
 from __future__ import annotations
 import argparse,datetime as dt,hashlib,json,os,sqlite3,subprocess,sys,tempfile
+from contextlib import closing
 from pathlib import Path
 if not __debug__:
  raise RuntimeError("PJ04 exact source and fixture assertions must remain enabled")
@@ -8,6 +9,13 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from workbox.desktop.desktop_service import DesktopService
 from workbox.projects.database import STATUSES
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+def checkpoint_fixture(dbpath):
+ # sqlite3.Connection's context manager ends a transaction, not its handle.
+ # Close the actual cursor and connection on success or any SQL/check failure.
+ with closing(sqlite3.connect(dbpath)) as connection:
+  with closing(connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')) as cursor:
+   result=cursor.fetchall()
+   if result!=[(0,0,0)]:raise RuntimeError(f'Anonymous WAL checkpoint did not truncate: {result}')
 def create(frozen):
  frozen.mkdir(parents=True,exist_ok=False);dbpath=frozen/'pj04-anonymous.db';service=DesktopService(dbpath)
  today=dt.date.today(); day=lambda offset:(today+dt.timedelta(days=offset)).isoformat()
@@ -69,7 +77,7 @@ def create(frozen):
  assert 6 not in out['today']['ids'] and 8 not in out['archive_today']['ids'] and out['receipt_week']['ids']
  assert all(11 not in v['ids'] and 12 not in v['ids'] for v in out.values())
  # Finish actual writer and freeze only the safe anonymous database file.
- with sqlite3.connect(dbpath) as c:c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+ checkpoint_fixture(dbpath)
  reference['fixture_sha256']=sha(dbpath)
  (frozen/'oracle.json').write_text(json.dumps(reference,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
  print('actual Python exact due oracle',json.dumps(out,ensure_ascii=False),flush=True)
@@ -89,4 +97,14 @@ def main():
    assert sha(db)==expected['fixture_sha256'],'anonymous source database changed'
    if result.returncode:raise SystemExit(result.returncode)
   print('PJ04 exact Python fixture and source digest unchanged:',expected['fixture_sha256'])
+  if not a.frozen:
+   # Only the runner's own temporary fixture: verify the OS releases all DB
+   # handles after both native processes and the exact original-byte checks.
+   renamed=db.with_name('pj04-cleanup-proof.db')
+   assert not renamed.exists()
+   db.rename(renamed)
+   assert not db.exists() and sha(renamed)==expected['fixture_sha256']
+   renamed.unlink()
+   assert not renamed.exists()
+   print('PJ04 private fixture rename, exact digest and removal verified')
 if __name__=='__main__':main()
