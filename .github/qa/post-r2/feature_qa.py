@@ -24,6 +24,7 @@ TITLE = {
     "functional_retry": "test: retry #146 functional native contracts after PJ04 fixture close",
     "functional_manifest_retry": "test: retry #146 functional native contracts with canonical FluentQt manifest",
     "functional_delivery_diagnostic": "test: diagnose #146 native delivery fallback failure only",
+    "round_storage_guard": "test: verify #146 intake round storage class guard",
 }
 NATIVE = {
     "group1": ("9e66591491f8ec8f7f76d14e63e9a32355b5e398", "854056521fa4cf3f7ec6c104e0ae83397ac942d5"),
@@ -33,6 +34,7 @@ NATIVE = {
     "functional_retry": ("06904f657f32564a238273fe168a0af0972279b3", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
     "functional_manifest_retry": ("06904f657f32564a238273fe168a0af0972279b3", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
     "functional_delivery_diagnostic": ("224fc5e6a329d76b8c59e65a20b9b245ffa5cace", "5fa8bce1fc6486804d2408e03f72dc41a43159b9"),
+    "round_storage_guard": ("c68c8b5bf3123eed1863a9cb2129a57ea0ba2b10", "3a9b40e5526f08ff4a6fd05a148323d3ab47b55c"),
 }
 ALLOWED = {
     "group1": {WORKFLOW, REL+"feature_qa.py", REL+"ctest-expected.json", REL+"gate-lock.json"},
@@ -43,6 +45,7 @@ ALLOWED = {
     "functional_retry": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"functional_ui_compat.py"},
     "functional_manifest_retry": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py"},
     "functional_delivery_diagnostic": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"functional_ui_compat.py"},
+    "round_storage_guard": {WORKFLOW, REL+"gate-lock.json", REL+"feature_qa.py", REL+"ctest-expected.json", REL+"functional_ui_compat.py"},
 }
 GUARD_PREVIOUS_B = {'head': '428b9fd5aeca818e9321db6a5e4ff4622a77b933', 'head_tree': '62b26a24db6dd50971b7b852a146dfa61a7b89e3', 'signed_merge': '4977bb437c1eb0ff4fbca5a8407373a3894aea44', 'signed_merge_tree': '625df955528d087108d40785caac977dee7c2532'}
 GUARD_PRODUCT_TREE = "755607ad15f277cc20c73b6f96fb47d6e9ecdab4"
@@ -303,8 +306,72 @@ def verify_functional_delivery_diagnostic_product(repo,cfg):
         need(g(repo,"rev-parse",before["head"]+":"+name)==g(repo,"rev-parse",product+":"+name),
              "delivery diagnostic changed product/Python path: "+name)
 
+# Next independent narrow product guard; prior actual delivery diagnostic and
+# ordinary RED are evidence, not a fix, and remain in the previous immutable marker.
+ROUND_PREVIOUS = {'head': '41c6ac411b35cf8890f5b36990a815444b69bb85', 'head_tree': 'ead8d447865e00bb450f91728eebd03593dd34ae', 'signed_merge': '0d57e9d74fc3793c7e3e589bb803b8efb3f94cae', 'signed_merge_tree': '6381309ea5b7401544deb0144302fabfcc449457', 'gate_lock_sha256': '71eadb4e41e2ae57dd7805328bf9151424380b10e655eea784b1f27c9ee0a57d', 'material_diagnostic': {'run': '51706702988', 'job': '159845845226', 'actual_passed': 52, 'actual_total': 52, 'prior_failed_case': 'cpp_delivery_board_fallback', 'result': 'not_reproduced_not_fixed', 'diagnostic_artifact': {'id': 17817538913, 'size': 32312, 'digest': 'sha256:76f02fb6119b8f5de4a3d98f4475aa7c600f08e6ebb19565a7e207e6f374bc37'}, 'raw_log_sha256': 'd475973f1bbd20e84aa0273e496a8f9984c5ad84653c99d94e2703a2f2a94aac'}, 'ordinary_red': {'run': '51706703022', 'job': '159840723826', 'actual_jobs_passed': 5, 'actual_jobs_total': 6, 'failed_case': 'tests/team_delivery/test_live_site_gateway.py::test_desktop_timer_updates_own_tasks_without_manual_refresh', 'actual_failed_shard_passed': 1157, 'actual_failed_shard_total': 1158, 'artifact': {'id': 17817427613, 'size': 28463, 'digest': 'sha256:992f50eb5fbf7192ad8abd391bcab816292130c436ecc18cac334dcf3ab46365'}, 'raw_log_sha256': 'a9872903c307b7398ee560890876764647e7f9246908f20a366712ed26821723', 'result': 'actual_failure_not_fixed'}, 'product_package_sha256': 'd93eea5d47a4ebc3b7f4f5a6b40bec5b16b54da20b38cc034272b9d40b2257f6', 'independent_review_zip_sha256': '160c07e8ffda2150b45bdea46542a2e26532bdc7da1fcf5250b82bcabe419db9'}
+ROUND_PRODUCT_TREE = '6560d5c3630c358fc08d60523b3bb912c417ccff'
+ROUND_PRODUCT_PATHS = {'desktop-cpp/CMakeLists.txt': ('c460622f08d994bb3139ff355399868d570f8606', '979e5f56f6a2efb4ec8922e3bfaa632855d289a5'), 'desktop-cpp/src/project_store.cpp': ('7d654e0e7cfa1bfc8855146c8426b21d44ce0509', '8d388a4109335ae1453e8832517d0b69ea862eaa'), 'desktop-cpp/tests/project_intake_round_storage_class_test.cpp': (None, '7aef2c48dfef923d92ba2997c8aec90f051b6ffd'), 'desktop-cpp/tests/run_project_intake_round_storage_class.py': (None, 'ea1b9298711d8ed8b18d2dbe9aef35e2916c5b7f')}
+ROUND_GATE = "round_storage_guard"
+ROUND_TEST = "cpp_project_intake_round_storage_class"
+ROUND_CTEST = {'round_storage_guard_default': ('functional_default', 51), 'round_storage_guard_xlsx_on': ('functional_xlsx_on', 53), 'round_storage_guard_material_on': ('functional_material_on', 53), 'round_storage_guard_fluent_on': ('functional_fluent_on', 52), 'round_storage_guard_datagrid_on': ('functional_datagrid_on', 53)}
+ROUND_OLD_INVENTORY_SHA256 = '700d43083db48a6792996f728842c362477c7d6fb52efa21fdfe66b1b8bd238e'
+ROUND_BIND_RECEIPT = "prior_review_disposition_sha256"
+ROUND_ORDINARY_CI_BLOB = "3d8c47635553d0ede7485ad3d8f0a394a672259d"
+
+def verify_round_storage_guard_product(repo,cfg):
+    before=ROUND_PREVIOUS
+    product=cfg.get("product_sha")
+    need(cfg.get("bound") is True and isinstance(product,str) and SHA40.fullmatch(product) and
+         isinstance(cfg.get(ROUND_BIND_RECEIPT),str) and SHA64.fullmatch(cfg[ROUND_BIND_RECEIPT]),
+         "unbound round guard or absent independently reviewed prior failure disposition receipt")
+    need(cfg.get("previous_round_parent")==before and cfg["product_parent_sha"]==before["head"] and
+         cfg["product_parent_tree"]==before["head_tree"] and cfg["product_tree"]==ROUND_PRODUCT_TREE and
+         (cfg["desktop_cpp_tree"],cfg["src_tree"])==NATIVE[ROUND_GATE] and
+         cfg["actual_base"]==GUARD_ACTUAL_BASE and cfg["allowed_event_bases"]==GUARD_EVENT_BASES and
+         cfg.get("claims_prior_failures_fixed") is False,
+         "not exact reviewed round-storage product successor or prior evidence changed")
+    prior_raw=git(repo,"show",before["head"]+":"+REL+"gate-lock.json")
+    need(hashlib.sha256(prior_raw).hexdigest()==before["gate_lock_sha256"],
+         "previous actual diagnostic marker lock differs")
+    prior=json.loads(prior_raw)
+    need(prior.get("bound") is True and prior.get("mode")=="functional_delivery_diagnostic" and
+         prior.get("diagnostic_only") is True and prior["functional_chain"]==cfg["functional_chain"] and
+         all(prior[key]==cfg[key] for key in ("actual_base","allowed_event_bases","workbox_tree","requirements_blob")),
+         "old functional/PJ04/Fluent/delivery evidence and official Python must remain exact")
+    verify_functional_delivery_diagnostic_product(repo,prior)
+    need(parents(repo,before["head"])==[prior["product_sha"]] and
+         g(repo,"rev-parse",before["head"]+"^{tree}")==before["head_tree"] and
+         (g(repo,"rev-parse",before["head"]+":desktop-cpp"),g(repo,"rev-parse",before["head"]+":desktop-cpp/src"))==
+         (prior["desktop_cpp_tree"],prior["src_tree"]),
+         "actual previous diagnostic history/native tree differs")
+    need(parents(repo,product)==[before["head"]] and g(repo,"rev-parse",product+"^{tree}")==ROUND_PRODUCT_TREE and
+         (g(repo,"rev-parse",product+":desktop-cpp"),g(repo,"rev-parse",product+":desktop-cpp/src"))==NATIVE[ROUND_GATE],
+         "round guard product not exact direct four-path successor")
+    changed=set(git(repo,"diff","--no-renames","--name-only","-z",before["head"],product,"--").decode("utf-8").split("\0"))-{""}
+    need(changed==set(ROUND_PRODUCT_PATHS),"round guard changed outside reviewed four paths")
+    for path,(old_blob,new_blob) in ROUND_PRODUCT_PATHS.items():
+        for ref,oid in ((before["head"],old_blob),(product,new_blob)):
+            want=b"" if oid is None else ("100644 blob "+oid+"\t"+path+"\0").encode("utf-8")
+            need(git(repo,"ls-tree","-z",ref,"--",path)==want,"round guard previous/new raw blob differs: "+path)
+
+def round_compat_mode(mode):
+    return ROUND_CTEST[mode][0] if mode in ROUND_CTEST else mode
+
 def expected_names(mode,inventory=None):
     values=json_read(HERE/"ctest-expected.json") if inventory is None else inventory
+    if mode in ROUND_CTEST:
+        older={k:v for k,v in values.items() if k not in ROUND_CTEST}
+        need(hashlib.sha256(json.dumps(older,sort_keys=True,separators=(",",":")).encode()).hexdigest()==ROUND_OLD_INVENTORY_SHA256,
+             "original sixteen CTest name inventories changed")
+        need(set(values)==set(older)|set(ROUND_CTEST),"missing independent round suite inventories")
+        for current,(base,count) in ROUND_CTEST.items():
+            before=expected_names(base,older)
+            expected=values[current]
+            need(len(before)==len(set(before))==count-1 and ROUND_TEST not in before and
+                 expected==sorted(before+[ROUND_TEST]) and len(expected)==len(set(expected))==count,
+                 "round guard must add the one reviewed test to every original native inventory")
+        return values[mode]
+    values={k:v for k,v in values.items() if k not in ROUND_CTEST}
     expected=values[mode]
     if mode in FUNCTIONAL_CTEST:
         prior={k:v for k,v in values.items() if k not in FUNCTIONAL_CTEST}
@@ -338,17 +405,21 @@ def expected_names(mode,inventory=None):
     return expected
 
 def verify_same_default(mode,module,head,merge,env):
-    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode in ("functional","functional_retry","functional_manifest_retry","functional_delivery_diagnostic") and module in ("xlsx","material","fluent","datagrid")
+    allowed=module in ("xlsx","material") if mode in ("final","merge_guard") else mode in ("functional","functional_retry","functional_manifest_retry","functional_delivery_diagnostic",ROUND_GATE) and module in ("xlsx","material","fluent","datagrid")
     need(allowed and env.get("POST_R2_DEFAULT_VERIFIED")=="true" and
          env.get("POST_R2_DEFAULT_MERGE")==merge and env.get("POST_R2_DEFAULT_HEAD")==head,
          "same-sha ordinary default job not verified")
-    if mode in ("merge_guard","functional","functional_retry","functional_manifest_retry","functional_delivery_diagnostic"):
+    if mode in ("merge_guard","functional","functional_retry","functional_manifest_retry","functional_delivery_diagnostic",ROUND_GATE):
         need(env.get("POST_R2_DEFAULT_MODE")==mode,"same exact default mode not verified")
 
 def suite_mode(feature,module=None):
     # Same exact existing six-new 50/52/52/51/52 inventories; mode and
     # actual bound receipt remain functional_retry and cannot use prior output.
     if feature in ("functional_retry","functional_manifest_retry","functional_delivery_diagnostic"):feature="functional"
+    if feature==ROUND_GATE:
+        if module is None:return ROUND_GATE+"_default"
+        need(module in ("xlsx","material","fluent","datagrid"),"invalid round guard mode")
+        return ROUND_GATE+"_"+module+"_on"
     if module is None:
         return {"group1":"group1_default","final":"final_default","merge_guard":"merge_guard_default","functional":"functional_default"}[feature]
     allowed=module in ("xlsx","material") if feature in ("final","merge_guard") else feature=="functional" and module in ("xlsx","material","fluent","datagrid")
@@ -427,6 +498,10 @@ def inspect(kind, module=None):
     if mode=="functional_retry":verify_functional_retry_product(repo,cfg)
     if mode=="functional_manifest_retry":verify_functional_manifest_retry_product(repo,cfg)
     if mode=="functional_delivery_diagnostic":verify_functional_delivery_diagnostic_product(repo,cfg)
+    if mode==ROUND_GATE:
+        verify_round_storage_guard_product(repo,cfg)
+        for ref in (cfg["actual_base"],cfg["product_parent_sha"],cfg["product_sha"],head,merge):
+            need(g(repo,"rev-parse",ref+":.github/workflows/ci.yml")==ROUND_ORDINARY_CI_BLOB,"original ordinary six-job CI changed")
     changed=set(git(repo,"diff","--no-renames","--name-only","-z",cfg["product_sha"],head,"--").decode("utf-8").split("\0"))-{""}
     need(changed==ALLOWED[mode],"marker changed outside exact test-only path set")
     for path in ALLOWED[mode]:
@@ -459,6 +534,10 @@ def inspect(kind, module=None):
     if mode=="functional_delivery_diagnostic":
         state.update(diagnostic_only=True,previous_actual_failure=DELIVERY_DIAGNOSTIC_PREVIOUS,
                      diagnostic_scope="A repeat success alone does not prove a fix of either prior failure.")
+    if mode==ROUND_GATE:
+        state.update(previous_round_parent=ROUND_PREVIOUS,claims_prior_failures_fixed=False,
+                     prior_review_disposition_sha256=cfg[ROUND_BIND_RECEIPT],
+                     candidate_scope="Only the reviewed intake round guard; prior diagnostic non-reproduction and ordinary RED remain evidence.")
     return state
 
 def output(**values):
@@ -492,6 +571,7 @@ def same_path(a,b):
     return os.path.normcase(str(Path(a).resolve(strict=True)))==os.path.normcase(str(Path(b).resolve(strict=True)))
 
 def validate_cache(build,repo,qt,python,mode):
+    mode=round_compat_mode(mode)
     vals=cache_values(build)
     need(same_path(vals["CMAKE_HOME_DIRECTORY"],repo/"desktop-cpp") and vals["CMAKE_GENERATOR"]=="Visual Studio 18 2026" and
          vals.get("CMAKE_GENERATOR_PLATFORM","").lower()=="x64" and vals.get("BUILD_TESTING")=="ON" and
@@ -524,6 +604,8 @@ def qt_proof(qt,archive):
 def exe_hashes(build,mode):
     paths=sorted((Path(build)/"Release").glob("*.exe"))
     names={p.name.lower() for p in paths}
+    is_round=mode in ROUND_CTEST
+    mode=round_compat_mode(mode)
     required={"workboxcppprototype.exe","project_window_test.exe","delivery_history_test.exe",
               "delivery_history_window_test.exe","word_material_tail_test.exe","board_cross_lane_selection_test.exe"}
     if mode in GUARD_CTEST or mode in FUNCTIONAL_CTEST:required.add("project_store_merge_cycle_test.exe")
@@ -534,6 +616,7 @@ def exe_hashes(build,mode):
     if mode in ("final_material_on","merge_guard_material_on","functional_material_on"):required|={"material_check_window_test.exe","empty_delivery_review_window_test.exe"}
     if mode in ("functional_fluent_on","functional_datagrid_on"):required.add("fluent_workspace_product_test.exe")
     if mode=="functional_datagrid_on":required.add("fluent_datagrid_product_test.exe")
+    if is_round:required.add("project_intake_round_storage_class_test.exe")
     need(required<=names,"native target executables missing: "+str(sorted(required-names)))
     return {p.name:sha(p) for p in paths}
 
@@ -547,6 +630,16 @@ def verify_inventory(raw,expected):
          "missing command/executable in actual built CTest inventory")
     need(all(not any(p.get("name")=="DISABLED" and p.get("value") for p in x.get("properties",[])) for x in tests),
          "disabled configured CTest")
+
+def verify_round_test_command(raw,repo,build,python):
+    tests=json.loads(raw)["tests"]
+    entries=[item for item in tests if item.get("name")==ROUND_TEST]
+    need(len(entries)==1,"missing exact round fixture test")
+    argv=entries[0].get("command")
+    need(isinstance(argv,list) and len(argv)==4 and argv[1]=="-B" and
+         same_path(argv[0],python) and same_path(argv[2],Path(repo)/"desktop-cpp/tests/run_project_intake_round_storage_class.py") and
+         same_path(argv[3],Path(build)/"Release/project_intake_round_storage_class_test.exe"),
+         "new actual round CTest does not invoke the reviewed fixture runner and native binary")
 
 def verify_junit(path,expected):
     root=ET.parse(path).getroot();cases=root.findall(".//testcase");names=[c.get("name") for c in cases]
@@ -571,6 +664,7 @@ def suite(state,build,qt,qt_archive,python,mode,env=None):
     raw=subprocess.check_output(command+["--show-only=json-v1"],env=env)
     with inv.open("xb") as f:f.write(raw)
     verify_inventory(raw,expected)
+    if mode in ROUND_CTEST:verify_round_test_command(raw,repo,build,python)
     shutil.copyfile(build/"CMakeCache.txt",evidence/"CMakeCache.txt")
     print("Actual native CTest inventory:",mode,len(expected))
     result=subprocess.run(command+["--verbose","--no-tests=error","--output-junit",str(xml)],env=env)
