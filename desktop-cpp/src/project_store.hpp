@@ -126,6 +126,14 @@ struct ProjectCreatedDateRange {
     bool unknownOnly = false;
 };
 
+// Python's ordinary deadline filters apply to local, not yet delivered rows.
+// The caller supplies its local-calendar date; the store validates it.
+enum class ProjectDueKind { overdue, today, week, unscheduled };
+struct ProjectDueFilter {
+    ProjectDueKind kind;
+    std::string today;
+};
+
 // Only a caller with an independently verified account and work-list snapshot may provide this.
 struct SiteBoardScope {
     std::string_view account;
@@ -350,7 +358,8 @@ public:
                                 bool archivedOnly = false,
                                 std::optional<std::int64_t> receiptId = std::nullopt,
                                 const SiteBoardScope* scope = nullptr,
-                                const ProjectCreatedDateRange* created = nullptr) const;
+                                const ProjectCreatedDateRange* created = nullptr,
+                                const ProjectDueFilter* due = nullptr) const;
     // Read-only preflight. Filtered and selected modes require the caller's frozen
     // visible IDs. Only the explicit all-pending command can omit them.
     std::optional<std::vector<std::int64_t>> scopedProjectExportIds(

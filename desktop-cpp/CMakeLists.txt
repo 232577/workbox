@@ -696,6 +696,17 @@ if(BUILD_TESTING)
 
         add_executable(project_window_test tests/project_window_test.cpp)
         target_link_libraries(project_window_test PRIVATE workbox_prototype_window Qt6::Test)
+        add_executable(pj04_due_filter_window_test tests/pj04_due_filter_window_test.cpp)
+        target_link_libraries(pj04_due_filter_window_test PRIVATE workbox_prototype_window Qt6::Test)
+        add_executable(pj04_due_filter_store_test tests/pj04_due_filter_store_test.cpp)
+        target_link_libraries(pj04_due_filter_store_test PRIVATE workbox_project_store Qt6::Core)
+        if(MSVC)
+            target_compile_options(pj04_due_filter_window_test PRIVATE /utf-8)
+            target_compile_options(pj04_due_filter_store_test PRIVATE /utf-8)
+        endif()
+        add_test(NAME cpp_project_due_filter_contract COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_pj04_due_filter.py" --ui "$<TARGET_FILE:pj04_due_filter_window_test>" --store "$<TARGET_FILE:pj04_due_filter_store_test>")
+        set_tests_properties(cpp_project_due_filter_contract PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
         add_executable(board_cross_lane_selection_test tests/board_cross_lane_selection_test.cpp)
         target_link_libraries(board_cross_lane_selection_test PRIVATE workbox_prototype_window Qt6::Test)
         add_test(NAME cpp_board_native_cross_lane_selection COMMAND "${Python3_EXECUTABLE}" -B

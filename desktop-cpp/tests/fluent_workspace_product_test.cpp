@@ -60,7 +60,14 @@ QList<QWidget*> styledControls(QWidget& window)
     QList<QWidget*> controls;
     controls.append(&control<fluent::textfields::LineEdit>(window,QStringLiteral("搜索项目")));
     const auto combos=window.findChildren<fluent::basicinput::ComboBox*>();
-    check(combos.size()==5,"Five actual upstream ComboBox controls present");
+    check(combos.size()==6,"Five original upstream ComboBox controls plus the actual deadline filter present");
+    for(const auto& label:{QStringLiteral("按状态筛选"),QStringLiteral("归档范围"),
+                          QStringLiteral("收件回执筛选"),QStringLiteral("项目视图"),
+                          QStringLiteral("设置选中项目的状态"),QStringLiteral("截止日期筛选")}) {
+        int matches=0;
+        for(auto* c:combos)if(c->accessibleName()==label)++matches;
+        check(matches==1,"Each of the five original plus deadline source controls remains present exactly once");
+    }
     for(auto* c:combos)controls.append(c);
     int buttons=0;
     for(auto* b:window.findChildren<fluent::basicinput::Button*>()) if(!b->text().isEmpty()){

@@ -805,7 +805,8 @@ RegisteredMaterials ProjectStore::listRegisteredMaterials(std::int64_t projectId
 
 ProjectListing ProjectStore::listProjects(std::string_view search, std::optional<Status> status,
                                          bool archivedOnly, std::optional<std::int64_t> receiptId,
-                                         const SiteBoardScope* scope, const ProjectCreatedDateRange* created) const {
+                                         const SiteBoardScope* scope, const ProjectCreatedDateRange* created,
+                                         const ProjectDueFilter* due) const {
 #ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
     workbox::startup_perf::mark(workbox::startup_perf::Event::queryBegin);
 #endif
@@ -820,6 +821,47 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
         if (created->unknownOnly ? (!created->first.empty() || !created->last.empty())
                                  : (!validDay(created->first) || !validDay(created->last) || created->first > created->last))
             throw std::invalid_argument("新增日期必须按 YYYY-MM-DD 提供，开始日期不能晚于结束日期。");
+    }
+    // The unfiltered query remains byte-for-byte the old default. SQL does
+    // the actual optional deadline comparison, retaining NULL versus legacy
+    // empty text, and leaves the creation-batch totals CTE independent.
+    std::string dueSql;
+    std::string weekEnd;
+    if (due) {
+        if (due->today.size()!=10 || projectExportBeijingDate(due->today+"T00:00Z")!=due->today)
+            throw std::invalid_argument("截止日期筛选基准日期无效。");
+        const char* predicate=nullptr;
+        switch(due->kind) {
+        case ProjectDueKind::overdue: predicate="d.due_date < ?3";break;
+        case ProjectDueKind::today: predicate="d.due_date = ?3";break;
+        case ProjectDueKind::unscheduled: predicate="d.due_date IS NULL";break;
+        case ProjectDueKind::week: {
+            using namespace std::chrono;
+            const auto number=[&](std::size_t offset,std::size_t length) {
+                int result=0;
+                const auto first=due->today.data()+offset;
+                const auto parsed=std::from_chars(first,first+length,result);
+                if(parsed.ec!=std::errc{} || parsed.ptr!=first+length)
+                    throw std::invalid_argument("截止日期筛选基准日期无效。");
+                return result;
+            };
+            const year_month_day start{year{number(0,4)},month{static_cast<unsigned>(number(5,2))},
+                                       day{static_cast<unsigned>(number(8,2))}};
+            const year_month_day end{sys_days{start}+days{6}};
+            const int y=static_cast<int>(end.year());
+            std::array<char,11> iso{};
+            if(!start.ok() || y<1 || y>9999 || std::snprintf(iso.data(),iso.size(),"%04d-%02u-%02u",y,
+                static_cast<unsigned>(end.month()),static_cast<unsigned>(end.day()))!=10)
+                throw std::invalid_argument("截止日期筛选超出允许的日期范围。");
+            weekEnd=iso.data();
+            predicate="d.due_date BETWEEN ?3 AND ?4";break;
+        }
+        default: throw std::invalid_argument("无效的截止日期筛选。");
+        }
+        dueSql=listingSql;
+        const auto order=dueSql.find("    ORDER BY p.urgent");
+        if(order==std::string::npos) throw std::logic_error("原项目排序查询结构不匹配。");
+        dueSql.insert(order,std::string("    AND p.status!='已交付' AND ")+predicate+"\n");
     }
     if (scope && receiptId) return {};
     const auto eligible = scope
@@ -884,9 +926,11 @@ ProjectListing ProjectStore::listProjects(std::string_view search, std::optional
                 batches.text(1), batches.text(2), batches.integer(3), batches.integer(4), batches.integer(5)});
         }
     }
-    Statement statement(connection_.get(), listingSql);
+    Statement statement(connection_.get(), due ? dueSql : listingSql);
     statement.bind(1, search);
     statement.bind(2, static_cast<std::int64_t>(archivedOnly));
+    if(due && due->kind!=ProjectDueKind::unscheduled) statement.bind(3,due->today);
+    if(due && due->kind==ProjectDueKind::week) statement.bind(4,weekEnd);
     ProjectListing result;
     ReceiptMemberships receipts;
     try {

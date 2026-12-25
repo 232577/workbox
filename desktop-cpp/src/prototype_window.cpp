@@ -28,8 +28,8 @@
 #include <QDateTime>
 #include <QDateEdit>
 #include <QDialog>
-#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
 #include <QScopedValueRollback>
+#ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
 namespace workbox::prototype { bool anonymousWordBoardTestBreakReloadQuery() noexcept; }
 #endif
 #include <QDialogButtonBox>
@@ -994,6 +994,20 @@ public:
         updateCreatedFilter();
         filters->addWidget(createdFilter_);
         connect(createdFilter_, &QToolButton::clicked, this, [this] { selectCreatedDates(); });
+        dueFilter_=new WorkspaceComboBox;
+        dueFilter_->setAccessibleName(QStringLiteral("截止日期筛选"));
+        dueFilter_->setToolTip(dueFilter_->accessibleName());
+        dueFilter_->addItems({QStringLiteral("所有日期"),QStringLiteral("已逾期"),
+                              QStringLiteral("今天截止"),QStringLiteral("未来7天"),QStringLiteral("未设日期")});
+        auto* dueLabel=new QLabel(QStringLiteral("截止日期"));
+        dueLabel->setBuddy(dueFilter_);
+        // Keep the original crowded filter strip intact at 660/760px:
+        // use the existing spare navigation/secondary-row space. The actual
+        // source ComboBox reserves its own text, padding and chevron geometry.
+        if(navigation) {
+            navigation->addWidget(dueLabel);
+            navigation->addWidget(dueFilter_);
+        }
         auto* resetFilters = new QToolButton;
         resetFilters->setText(QStringLiteral("重置筛选"));
         resetFilters->setToolButtonStyle(Qt::ToolButtonTextOnly);
@@ -1001,21 +1015,26 @@ public:
         filters->addWidget(resetFilters);
         connect(resetFilters, &QToolButton::clicked, this, [this] {
             if (search_->text().isEmpty() && filter_->currentIndex() == 0 &&
-                    archiveFilter_->currentIndex() == 0 && receiptFilter_->currentIndex() == 0 && !createdRange_) return;
+                    archiveFilter_->currentIndex() == 0 && receiptFilter_->currentIndex() == 0 && !createdRange_ &&
+                    dueFilter_->currentIndex()==0) return;
+            const bool dueChanged=dueFilter_->currentIndex()!=0;
             searchTimer_.stop();
             {
                 const QSignalBlocker searchSignals(search_);
                 const QSignalBlocker statusSignals(filter_);
                 const QSignalBlocker archiveSignals(archiveFilter_);
                 const QSignalBlocker receiptSignals(receiptFilter_);
+                const QSignalBlocker dueSignals(dueFilter_);
                 search_->clear();
                 filter_->setCurrentIndex(0);
                 archiveFilter_->setCurrentIndex(0);
                 receiptFilter_->setCurrentIndex(0);
+                dueFilter_->setCurrentIndex(0);
                 createdRange_.reset();
                 updateCreatedFilter();
             }
-            reload();
+            if(dueChanged) reloadDueScope();
+            else reload();
         });
         view_ = new WorkspaceComboBox;
         view_->setAccessibleName(QStringLiteral("项目视图"));
@@ -1056,6 +1075,8 @@ public:
             appearanceButton->setMenu(appearanceMenu);
             navigation->insertWidget(navigation->count() - 1, appearanceButton);
         } else {
+            appearance->addWidget(dueLabel);
+            appearance->addWidget(dueFilter_);
             layout->addWidget(appearancePanel);
         }
         if (startupStore) {
@@ -1301,6 +1322,10 @@ public:
         connect(receiptFilter_, &QComboBox::currentIndexChanged, this, [this] {
             searchTimer_.stop();
             reload();
+        });
+        connect(dueFilter_, &QComboBox::currentIndexChanged, this, [this] {
+            searchTimer_.stop();
+            reloadDueScope();
         });
         connect(table_->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] { updateDetails(); });
         connect(table_->selectionModel(), &QItemSelectionModel::currentRowChanged, this, [this] { updateDetails(); });
@@ -2313,7 +2338,56 @@ private:
         reload();
     }
 
-    bool reload()
+    std::optional<ProjectDueFilter> selectedDueFilter() const
+    {
+        if(dueFilter_->currentIndex()==0)return {};
+        const std::array kinds{ProjectDueKind::overdue,ProjectDueKind::today,
+                              ProjectDueKind::week,ProjectDueKind::unscheduled};
+        const auto index=dueFilter_->currentIndex()-1;
+        if(index<0||static_cast<std::size_t>(index)>=kinds.size())
+            throw std::invalid_argument("无效的截止日期筛选。");
+        return ProjectDueFilter{kinds[static_cast<std::size_t>(index)],QDate::currentDate().toString(Qt::ISODate).toStdString()};
+    }
+
+    void failDueScope()
+    {
+        dueReadFailed_=true;
+        render(ProjectListing{});
+        message_->setText(QStringLiteral("截止日期筛选读取失败，未沿用旧项目。请重新筛选。"));
+    }
+
+    void clearDueReadFailure()
+    {
+        if(!dueReadFailed_)return;
+        dueReadFailed_=false;
+        message_->setText(store_.canEdit()&&!importTrial_
+            ? QStringLiteral("已加载原数据的内存副本。本次操作只影响这个窗口。")
+            : QStringLiteral("此数据库未标记版本，暂仅浏览；不会修改原文件。"));
+    }
+
+    void reloadDueScope()
+    {
+        applyDueScope(++dueScopeGeneration_);
+    }
+
+    void applyDueScope(std::uint64_t generation)
+    {
+        if(generation!=dueScopeGeneration_)return;
+        // A real modelReset callback may synchronously change the control.
+        // Apply only the last scope after render, using current authority and
+        // current filters, never a captured account, ID list or stale store.
+        if(renderingProjectListing_) {
+            deferredDueGeneration_=generation;
+            return;
+        }
+        // Python clears the whole previous scope, not just the invisible IDs.
+        // The canonical table selection drives every lane and old detail action.
+        {const QSignalBlocker block(table_->selectionModel());table_->selectionModel()->clear();}
+        updateDetails();
+        if(generation==dueScopeGeneration_)reload(true);
+    }
+
+    bool reload(bool dueScopeChange=false)
     {
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
         // No synchronous callback from modelReset may nest another reset.
@@ -2342,6 +2416,8 @@ private:
                                        siteBoardTrial_ ? siteBoardTrial_->sessionGeneration : std::nullopt};
             const auto* verifiedScope = siteBoardTrial_ ? &scope : nullptr;
             const auto* created = createdRange_ ? &*createdRange_ : nullptr;
+            const auto due = selectedDueFilter();
+            const auto* dueScope=due ? &*due : nullptr;
             const auto completed = verifiedScope && !archive ? store_.websiteCompletedProjectIds(scope)
                                                              : std::vector<std::int64_t>{};
             if (pendingDelivery_.empty() && unverifiedDelivery_.empty() && completed.empty()
@@ -2349,13 +2425,14 @@ private:
                 && anonymousWordBoardMasked_.empty()
 #endif
                 ) {
-                render(store_.listProjects(search, status, archive, receipt, verifiedScope, created));
+                render(store_.listProjects(search, status, archive, receipt, verifiedScope, created,dueScope));
+                clearDueReadFailure();
                 return true;
             }
             // A fresh snapshot can contain a later commit whose result this window
             // has not verified. Keep its display state (and status-filter counts)
             // pending until its own proof succeeds. Do not alter the snapshot.
-            auto listing = store_.listProjects(search, std::nullopt, archive, receipt, verifiedScope, created);
+            auto listing = store_.listProjects(search, std::nullopt, archive, receipt, verifiedScope, created,dueScope);
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
             // A different committed-but-unacknowledged op may be in this
             // fresh snapshot. Its card/materials are not presented by another
@@ -2384,6 +2461,7 @@ private:
                 return row.websiteCompleted || row.status != *status;
             });
             render(std::move(listing));
+            clearDueReadFailure();
             return true;
         } catch (const std::exception& error) {
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
@@ -2408,7 +2486,8 @@ private:
             if(emptyDeliveryReviewDialog_)emptyDeliveryReviewDialog_->reject();
             clearEmptyDeliveryReviewStatus();
 #endif
-            if (siteBoardTrial_) render(ProjectListing{});
+            if(dueScopeChange||dueFilter_->currentIndex()!=0)failDueScope();
+            else if (siteBoardTrial_) render(ProjectListing{});
             showError(this, QStringLiteral("无法刷新项目清单"), error);
             return false;
         }
@@ -2422,6 +2501,8 @@ private:
 #ifdef WORKBOX_ANONYMOUS_WORD_BOARD_FIXTURE
         QScopedValueRollback<bool> rendering(anonymousWordBoardRendering_,true);
 #endif
+        QScopedValueRollback<bool> dueRenderGuard(renderingProjectListing_,true);
+        const auto renderingDueGeneration=dueScopeGeneration_;
         updateReceiptFilter(listing.receiptOptions);
         auto* selectionModel = table_->selectionModel();
         std::unordered_set<std::int64_t> selectedIds;
@@ -2439,6 +2520,7 @@ private:
         {
             const QSignalBlocker blockSelection(selectionModel);
             model_->replace(std::move(listing.projects), selectedReceipt());
+            if(renderingDueGeneration!=dueScopeGeneration_ || deferredDueGeneration_)selectedIds.clear();
             QItemSelection restored;
             QModelIndex firstSelected;
             QModelIndex currentIndex;
@@ -2460,7 +2542,8 @@ private:
                 }
             }
             selectionModel->select(restored, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-            selectionModel->setCurrentIndex(currentIndex.isValid() ? currentIndex : firstSelected,
+            selectionModel->setCurrentIndex(renderingDueGeneration!=dueScopeGeneration_ || deferredDueGeneration_ ? QModelIndex{}
+                                            : currentIndex.isValid() ? currentIndex : firstSelected,
                                             QItemSelectionModel::NoUpdate);
             if (topIndex.isValid()) {
                 table_->scrollTo(topIndex, QAbstractItemView::PositionAtTop);
@@ -2485,6 +2568,13 @@ private:
             counts_->setText(counts_->text() + QStringLiteral("  ·  有收件回执无法核实，保留已确认的批次依据"));
         }
         updateDetails();
+        if(deferredDueGeneration_) {
+            {const QSignalBlocker block(selectionModel);selectionModel->clear();}
+            updateDetails();
+            const auto generation=*deferredDueGeneration_;
+            deferredDueGeneration_.reset();
+            QTimer::singleShot(0,this,[this,generation]{applyDueScope(generation);});
+        }
 #ifdef WORKBOX_CPP_STARTUP_PERF_FIXTURE
     workbox::startup_perf::mark(workbox::startup_perf::Event::renderDone);
 #endif
@@ -3138,6 +3228,11 @@ private:
     QComboBox* filter_{};
     QComboBox* archiveFilter_{};
     QComboBox* receiptFilter_{};
+    QComboBox* dueFilter_{};
+    bool dueReadFailed_=false;
+    bool renderingProjectListing_=false;
+    std::uint64_t dueScopeGeneration_{};
+    std::optional<std::uint64_t> deferredDueGeneration_;
     QComboBox* view_{};
     QStackedWidget* projectViews_{};
     QWidget* detailsPane_{};
